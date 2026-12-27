@@ -15,8 +15,8 @@ android {
         applicationId = "io.github.tokumeiesu.expressllama"
         minSdk = 28
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = (project.findProperty("appVersionCode") as String?)?.toIntOrNull() ?: 1
+        versionName = (project.findProperty("appVersionName") as String?)?.takeIf { it.isNotBlank() } ?: "0.1.0"
 
         buildConfigField("String", "DEFAULT_GITHUB_REPO", "\"tokumeiesu/ExpressLlama\"")
         buildConfigField("String", "DEFAULT_SHARED_MODELS_DIR", "\"/storage/emulated/0/Download/ExpressLlama/models\"")
