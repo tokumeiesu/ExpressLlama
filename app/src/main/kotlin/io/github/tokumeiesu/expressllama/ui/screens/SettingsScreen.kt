@@ -272,6 +272,85 @@ fun SettingsScreen(
             }
         }
 
+        // System prompt & generation parameters
+        item {
+            var sysPromptInput by remember(settings.systemPrompt) { mutableStateOf(settings.systemPrompt) }
+            var tempInput by remember(settings.temperature) { mutableStateOf(settings.temperature) }
+            var maxTokensInput by remember(settings.maxTokens) { mutableStateOf(settings.maxTokens.toString()) }
+
+            ElevatedCard(shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("生成パラメータ・システムプロンプト", style = MaterialTheme.typography.titleMedium)
+                    OutlinedTextField(
+                        value = sysPromptInput,
+                        onValueChange = { sysPromptInput = it },
+                        label = { Text("システムプロンプト") },
+                        minLines = 2,
+                        maxLines = 4,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Text("Temperature: ${"%.2f".format(tempInput)}", style = MaterialTheme.typography.labelLarge)
+                    androidx.compose.material3.Slider(
+                        value = tempInput,
+                        onValueChange = { tempInput = it },
+                        valueRange = 0f..1.5f,
+                    )
+                    OutlinedTextField(
+                        value = maxTokensInput,
+                        onValueChange = { maxTokensInput = it.filter { ch -> ch.isDigit() } },
+                        label = { Text("最大出力トークン数") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            viewModel.updateSettings {
+                                it.copy(
+                                    systemPrompt = sysPromptInput,
+                                    temperature = tempInput,
+                                    maxTokens = maxTokensInput.toIntOrNull()?.coerceIn(64, 16384) ?: 2048,
+                                )
+                            }
+                            viewModel.notify("生成設定を保存しました")
+                        },
+                    ) {
+                        Text("生成設定を保存")
+                    }
+                }
+            }
+        }
+
+        // Diagnostics & fallback reset
+        item {
+            ElevatedCard(shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("診断・トラブルシューティング", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        "記録済みフォールバック履歴: ${settings.failureHistory.size}件（エンジン更新時に自動リセットされます）",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = {
+                                clipboard.setText(AnnotatedString(viewModel.buildDiagnosticReport()))
+                                viewModel.notify("診断レポートをコピーしました（トークン除外済）")
+                            },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("診断レポートをコピー")
+                        }
+                        OutlinedButton(
+                            onClick = { viewModel.clearFailureHistory() },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("履歴リセット")
+                        }
+                    }
+                }
+            }
+        }
+
         // Hugging Face token & appearance
         item {
             ElevatedCard(shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth()) {

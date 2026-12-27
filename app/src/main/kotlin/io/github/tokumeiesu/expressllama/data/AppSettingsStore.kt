@@ -41,6 +41,9 @@ data class AppSettings(
     val failureHistory: List<AccelerationFailureRecord> = emptyList(),
     val activeModelId: String? = null,
     val systemPrompt: String = "あなたは親切で正確なAIアシスタントです。日本語で分かりやすく回答してください。",
+    val temperature: Float = 0.7f,
+    val maxTokens: Int = 2048,
+    val lastSeenEngineBuild: Int = 0,
 )
 
 @Singleton
@@ -66,6 +69,9 @@ class AppSettingsStore @Inject constructor(
         val FAILURE_HISTORY = stringPreferencesKey("failure_history")
         val ACTIVE_MODEL_ID = stringPreferencesKey("active_model_id")
         val SYSTEM_PROMPT = stringPreferencesKey("system_prompt")
+        val TEMPERATURE = androidx.datastore.preferences.core.floatPreferencesKey("temperature")
+        val MAX_TOKENS = androidx.datastore.preferences.core.intPreferencesKey("max_tokens")
+        val LAST_SEEN_ENGINE_BUILD = androidx.datastore.preferences.core.intPreferencesKey("last_seen_engine_build")
     }
 
     val settingsFlow: Flow<AppSettings> = context.expressPrefs.data.map { p -> readFrom(p) }
@@ -95,6 +101,9 @@ class AppSettingsStore @Inject constructor(
             prefs[Keys.FAILURE_HISTORY] = json.encodeToString(next.failureHistory.takeLast(64))
             if (next.activeModelId != null) prefs[Keys.ACTIVE_MODEL_ID] = next.activeModelId
             prefs[Keys.SYSTEM_PROMPT] = next.systemPrompt
+            prefs[Keys.TEMPERATURE] = next.temperature.coerceIn(0f, 2f)
+            prefs[Keys.MAX_TOKENS] = next.maxTokens.coerceIn(64, 16384)
+            prefs[Keys.LAST_SEEN_ENGINE_BUILD] = next.lastSeenEngineBuild
         }
     }
 
@@ -126,5 +135,8 @@ class AppSettingsStore @Inject constructor(
         activeModelId = p[Keys.ACTIVE_MODEL_ID],
         systemPrompt = p[Keys.SYSTEM_PROMPT]
             ?: "あなたは親切で正確なAIアシスタントです。日本語で分かりやすく回答してください。",
+        temperature = p[Keys.TEMPERATURE] ?: 0.7f,
+        maxTokens = p[Keys.MAX_TOKENS] ?: 2048,
+        lastSeenEngineBuild = p[Keys.LAST_SEEN_ENGINE_BUILD] ?: 0,
     )
 }

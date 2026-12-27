@@ -22,7 +22,9 @@ jobs:
           java-version: "21"
           distribution: temurin
 
-      - uses: android-actions/setup-android@v3
+      - uses: android-actions/setup-android@v4
+        with:
+          log-accepted-android-sdk-licenses: false
 
       - name: Restore signing keystore (optional secret)
         env:

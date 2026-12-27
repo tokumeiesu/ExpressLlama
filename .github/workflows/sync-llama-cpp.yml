@@ -79,7 +79,9 @@ jobs:
           java-version: "21"
           distribution: temurin
 
-      - uses: android-actions/setup-android@v3
+      - uses: android-actions/setup-android@v4
+        with:
+          log-accepted-android-sdk-licenses: false
 
       - name: Restore signing keystore (optional secret)
         id: keystore
@@ -186,12 +188,14 @@ jobs:
           java-version: "21"
           distribution: temurin
 
-      - uses: android-actions/setup-android@v3
+      - uses: android-actions/setup-android@v4
+        with:
+          log-accepted-android-sdk-licenses: false
 
       - name: Install NDK r29 and build tools
         run: |
-          sdkmanager "ndk;29.0.14206865" "cmake;3.31.6" "ninja-build" || sdkmanager "ndk;29.0.14206865"
-          sudo apt-get update && sudo apt-get install -y --no-install-recommends ninja-build libvulkan-dev
+          sdkmanager "ndk;29.0.14206865"
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends ninja-build cmake libvulkan-dev
           echo "ANDROID_NDK=${ANDROID_HOME}/ndk/29.0.14206865" >> "$GITHUB_ENV"
 
       - name: Install LunarG Vulkan SDK (modern glslc with GL_KHR_cooperative_matrix)

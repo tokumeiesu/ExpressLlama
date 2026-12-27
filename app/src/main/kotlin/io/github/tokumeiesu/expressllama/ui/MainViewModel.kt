@@ -250,6 +250,16 @@ class MainViewModel @Inject constructor(
         viewModelScope.launch {
             val engines = pluginLocator.findAll()
             _installedEngines.value = engines
+            val maxBuild = engines.maxOfOrNull { it.llamaBuild } ?: 0
+            val currentSettings = settingsStore.settingsFlow.first()
+            if (maxBuild > currentSettings.lastSeenEngineBuild && maxBuild > 0) {
+                settingsStore.update {
+                    it.copy(
+                        lastSeenEngineBuild = maxBuild,
+                        failureHistory = emptyList(),
+                    )
+                }
+            }
             val base = hardwareDetector.detectBaseProfile()
             val preferred = engines.firstOrNull { it.variant == base.preferredEngineVariant } ?: engines.firstOrNull()
             _hardware.value = if (preferred != null) {
@@ -466,7 +476,14 @@ class MainViewModel @Inject constructor(
             var tps: Double? = null
             var accept: Double? = null
 
-            sseClient.streamChat(running.port, currentApiKey(settings.value), history)
+            val curSettings = settings.value
+            sseClient.streamChat(
+                port = running.port,
+                apiKey = currentApiKey(curSettings),
+                messages = history,
+                temperature = curSettings.temperature.toDouble(),
+                maxTokens = curSettings.maxTokens,
+            )
                 .catch { e ->
                     val errText = rawContent.ifBlank { "応答エラー: ${e.message}" }
                     _messages.update { list ->
@@ -798,6 +815,50 @@ class MainViewModel @Inject constructor(
 
     fun removeExtraScanDir(path: String) {
         updateSettings { s -> s.copy(extraScanDirs = s.extraScanDirs.filterNot { it == path }) }
+    }
+
+    fun clearFailureHistory() {
+        updateSettings { it.copy(failureHistory = emptyList()) }
+        _statusMessage.value = "自動フォールバック履歴をリセットしました"
+    }
+
+    fun buildDiagnosticReport(): String {
+        val hw = _hardware.value
+        val engs = _installedEngines.value
+        val s = settings.value
+        val state = serverState.value
+        return buildString {
+            appendLine("=== ExpressLlama Diagnostic Report ===")
+            appendLine("App: v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
+            appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} / Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
+            appendLine("SoC: ${hw.socManufacturer} ${hw.socModel} (hw=${hw.hardwareName})")
+            appendLine("GPU: ${hw.gpuVendor} / ${hw.gpuName}")
+            appendLine("RAM: total=${formatBytes(hw.totalRamBytes)} avail=${formatBytes(hw.availableRamBytes)} cores=${hw.cpuCores}")
+            appendLine("Probe: HTP=${hw.hexagonProbeOk}(${hw.htpArch ?: "-"}) OpenCL=${hw.openClProbeOk} Vulkan=${hw.vulkanProbeOk} coopmatDisabled=${hw.vulkanCoopmatDisabled}")
+            appendLine("Installed Engines:")
+            if (engs.isEmpty()) {
+                appendLine("  (none)")
+            } else {
+                engs.forEach { e ->
+                    appendLine("  - ${e.variant.id}: ${e.llamaTag} (build=${e.llamaBuild}, backends=${e.backends.joinToString(",")}, htp=${e.availableHtpArches.joinToString(",")})")
+                }
+            }
+            appendLine("Shared Models Dir: ${s.modelsDir} (allFilesAccess=${hasAllFilesAccess()})")
+            appendLine("Models Found: ${_models.value.size}")
+            appendLine("Server State: ${state::class.simpleName}")
+            if (state is ServerState.Running) {
+                appendLine("Active Config: badge=${state.config.badgeLabel}, device=${state.config.deviceArg}, spec=${state.config.speculative}, load=${state.config.loadMode}, lazy=${state.config.lazyMode}")
+            }
+            appendLine("Failure History (${s.failureHistory.size}):")
+            s.failureHistory.takeLast(10).forEach { f ->
+                appendLine("  - ${f.modelId}: ${f.backend} / ${f.speculative} (${f.reason})")
+            }
+            val logs = processManager.recentLogs().takeLast(30)
+            if (logs.isNotEmpty()) {
+                appendLine("--- Recent llama-server logs ---")
+                logs.forEach { appendLine(it) }
+            }
+        }
     }
 
     fun notify(message: String) {
