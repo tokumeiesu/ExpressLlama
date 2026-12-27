@@ -29,11 +29,35 @@ object AutoAcceleratorSelector {
             .toSet()
 
         val backend = chooseBackend(hardware, model, overrides, installedVariant, failedPairs)
+        val dynamicSpecOverride = overrides.speculativeTypeId
+            .trim()
+            .lowercase()
+            .takeIf { it.isNotEmpty() && it != "auto" }
+
         val (specMode, draftPath) = if (engineCapabilities.isProbed && !engineCapabilities.supportsSpecType && !engineCapabilities.supportsDraftModel) {
             SpeculativeMode.NONE to null
+        } else if (dynamicSpecOverride == "none") {
+            SpeculativeMode.NONE to null
+        } else if (dynamicSpecOverride != null) {
+            val matchedDraft = model.sidecars.firstOrNull { sc ->
+                sc.fileName.contains(dynamicSpecOverride.removePrefix("draft-"), ignoreCase = true)
+            }?.filePath
+            SpeculativeMode.AUTO to matchedDraft
         } else {
             chooseSpeculative(hardware, model, backend, overrides, failedPairs)
         }
+        val activeSpecTypeValue: String? = when {
+            dynamicSpecOverride == "none" -> null
+            dynamicSpecOverride != null -> dynamicSpecOverride
+            else -> when (specMode) {
+                SpeculativeMode.DRAFT_DFLASH2 -> "draft-dflash2"
+                SpeculativeMode.DRAFT_DFLASH -> "draft-dflash"
+                SpeculativeMode.DRAFT_DSPARK -> "draft-dspark"
+                SpeculativeMode.DRAFT_MTP -> "draft-mtp"
+                else -> null
+            }
+        }?.takeIf { engineCapabilities.supportsSpecTypeValue(it) }
+
         val deviceArg = buildDeviceArg(backend, model, hardware, overrides)
         val (loadMode, lazyMode) = chooseLoadModes(backend, model, overrides)
         val contextSize = chooseContextSize(hardware, model, overrides)
@@ -46,7 +70,7 @@ object AutoAcceleratorSelector {
 
         val (kvK, kvV) = chooseKvCacheTypes(backend, overrides)
         val draftMax = chooseDraftMax(backend, specMode, overrides)
-        val draftPMin = if (specMode == SpeculativeMode.DRAFT_DFLASH2 || specMode == SpeculativeMode.DRAFT_DSPARK) {
+        val draftPMin = if (activeSpecTypeValue == "draft-dflash2" || activeSpecTypeValue == "draft-dspark") {
             0.0f
         } else {
             null
@@ -75,7 +99,7 @@ object AutoAcceleratorSelector {
             model = model,
             deviceArg = deviceArg,
             backend = backend,
-            specMode = specMode,
+            specTypeValue = activeSpecTypeValue,
             draftModelPath = draftPath,
             mmprojPath = mmprojPath,
             draftMaxTokens = draftMax,
@@ -95,8 +119,8 @@ object AutoAcceleratorSelector {
             extraCompanionArgs = extraCompanionArgs,
         )
 
-        val badge = buildBadgeLabel(backend, hardware, specMode, appliedCompanions.size)
-        val reason = buildReasonSummary(backend, hardware, model, specMode, appliedCompanions)
+        val badge = buildBadgeLabel(backend, hardware, activeSpecTypeValue, appliedCompanions.size)
+        val reason = buildReasonSummary(backend, hardware, model, activeSpecTypeValue, appliedCompanions)
 
         return ResolvedLaunchConfig(
             backend = backend,
@@ -420,7 +444,7 @@ object AutoAcceleratorSelector {
         model: ModelAsset,
         deviceArg: String?,
         backend: BackendType,
-        specMode: SpeculativeMode,
+        specTypeValue: String?,
         draftModelPath: String?,
         mmprojPath: String?,
         draftMaxTokens: Int,
@@ -468,26 +492,17 @@ object AutoAcceleratorSelector {
         if (extraCompanionArgs.isNotEmpty()) {
             addAll(extraCompanionArgs)
         }
-        if (specMode != SpeculativeMode.NONE) {
-            val specArg = when (specMode) {
-                SpeculativeMode.DRAFT_DFLASH2 -> "draft-dflash2"
-                SpeculativeMode.DRAFT_DFLASH -> "draft-dflash"
-                SpeculativeMode.DRAFT_DSPARK -> "draft-dspark"
-                SpeculativeMode.DRAFT_MTP -> "draft-mtp"
-                else -> ""
+        if (!specTypeValue.isNullOrBlank() && engineCapabilities.supportsSpecType) {
+            add("--spec-type"); add(specTypeValue)
+            if (!draftModelPath.isNullOrBlank() && engineCapabilities.supportsDraftModel) {
+                add("-md"); add(draftModelPath)
+                add("-ngld"); add(if (backend == BackendType.CPU) "0" else "99")
             }
-            if (specArg.isNotEmpty() && engineCapabilities.supportsSpecType) {
-                add("--spec-type"); add(specArg)
-                if (!draftModelPath.isNullOrBlank() && engineCapabilities.supportsDraftModel) {
-                    add("-md"); add(draftModelPath)
-                    add("-ngld"); add(if (backend == BackendType.CPU) "0" else "99")
-                }
-                if (draftMaxTokens > 0 && engineCapabilities.supportsFlag("--spec-draft-n-max")) {
-                    add("--spec-draft-n-max"); add(draftMaxTokens.toString())
-                }
-                if (draftPMin != null && draftPMin > 0f && engineCapabilities.supportsFlag("--spec-draft-p-min")) {
-                    add("--spec-draft-p-min"); add(draftPMin.toString())
-                }
+            if (draftMaxTokens > 0 && engineCapabilities.supportsFlag("--spec-draft-n-max")) {
+                add("--spec-draft-n-max"); add(draftMaxTokens.toString())
+            }
+            if (draftPMin != null && draftPMin > 0f && engineCapabilities.supportsFlag("--spec-draft-p-min")) {
+                add("--spec-draft-p-min"); add(draftPMin.toString())
             }
         }
         if (!apiKey.isNullOrBlank()) {
@@ -501,7 +516,7 @@ object AutoAcceleratorSelector {
     private fun buildBadgeLabel(
         backend: BackendType,
         hardware: HardwareProfile,
-        specMode: SpeculativeMode,
+        specTypeValue: String?,
         companionCount: Int,
     ): String {
         val hwLabel = when (backend) {
@@ -514,13 +529,8 @@ object AutoAcceleratorSelector {
             }
             BackendType.CPU, BackendType.AUTO -> if (hardware.isSnapdragon8Elite) "Oryon CPU" else "CPU"
         }
-        val specLabel = when (specMode) {
-            SpeculativeMode.DRAFT_DFLASH2 -> "DFlash2"
-            SpeculativeMode.DRAFT_DFLASH -> "DFlash"
-            SpeculativeMode.DRAFT_DSPARK -> "DSpark"
-            SpeculativeMode.DRAFT_MTP -> "MTP"
-            else -> null
-        }
+        val specLabel = specTypeValue?.takeIf { it.isNotBlank() && it != "none" }
+            ?.let { EngineCapabilities.formatSpecDisplayName(it) }
         return buildList {
             add(hwLabel)
             if (specLabel != null) add(specLabel)
@@ -532,7 +542,7 @@ object AutoAcceleratorSelector {
         backend: BackendType,
         hardware: HardwareProfile,
         model: ModelAsset,
-        specMode: SpeculativeMode,
+        specTypeValue: String?,
         appliedCompanions: List<String>,
     ): String {
         val parts = mutableListOf<String>()
@@ -542,12 +552,8 @@ object AutoAcceleratorSelector {
             BackendType.VULKAN -> parts += "${hardware.gpuName.ifBlank { "Vulkan GPU" }} を自動選択"
             BackendType.CPU, BackendType.AUTO -> parts += "互換性優先のため ARM64 CPU を自動選択"
         }
-        when (specMode) {
-            SpeculativeMode.DRAFT_DFLASH2 -> parts += "最新の DFlash2 を適用"
-            SpeculativeMode.DRAFT_DFLASH -> parts += "DFlash ブロック拡散デコードを適用"
-            SpeculativeMode.DRAFT_DSPARK -> parts += "DSpark を適用"
-            SpeculativeMode.DRAFT_MTP -> parts += "MTP マルチトークン予測を適用"
-            else -> Unit
+        specTypeValue?.takeIf { it.isNotBlank() && it != "none" }?.let { st ->
+            parts += "${EngineCapabilities.formatSpecDisplayName(st)} ($st) を適用"
         }
         if (appliedCompanions.isNotEmpty()) {
             parts += "連携: ${appliedCompanions.joinToString(", ")}"

@@ -128,6 +128,7 @@ class SharedModelScanner {
             quantLabel = quantLabel,
             quantKind = StoragePaths.classifyQuantKind(primary.name),
             architecture = header?.architecture,
+            maxContextLength = header?.contextLength ?: 0,
             hasEmbeddedMtp = header?.hasEmbeddedMtp == true,
             hasPerLayerEmbeddingsOrEngram = header?.hasPerLayerEmbeddingOrEngram == true,
             sidecars = sidecars.sortedWith(compareBy({ it.kind.ordinal }, { it.fileName.lowercase() })),

@@ -37,6 +37,7 @@ data class AppSettings(
     val cachedSidecarIndexJson: String = "",
     val defaultBackend: BackendType = BackendType.AUTO,
     val defaultSpeculative: SpeculativeMode = SpeculativeMode.AUTO,
+    val defaultSpeculativeTypeId: String = "auto",
     val modelOverrides: Map<String, ModelLaunchOverrides> = emptyMap(),
     val failureHistory: List<AccelerationFailureRecord> = emptyList(),
     val activeModelId: String? = null,
@@ -65,6 +66,7 @@ class AppSettingsStore @Inject constructor(
         val CACHED_SIDECAR_INDEX = stringPreferencesKey("cached_sidecar_index_json")
         val DEFAULT_BACKEND = stringPreferencesKey("default_backend")
         val DEFAULT_SPEC = stringPreferencesKey("default_spec")
+        val DEFAULT_SPEC_ID = stringPreferencesKey("default_spec_type_id")
         val MODEL_OVERRIDES = stringPreferencesKey("model_overrides")
         val FAILURE_HISTORY = stringPreferencesKey("failure_history")
         val ACTIVE_MODEL_ID = stringPreferencesKey("active_model_id")
@@ -97,12 +99,13 @@ class AppSettingsStore @Inject constructor(
             prefs[Keys.CACHED_SIDECAR_INDEX] = next.cachedSidecarIndexJson
             prefs[Keys.DEFAULT_BACKEND] = next.defaultBackend.name
             prefs[Keys.DEFAULT_SPEC] = next.defaultSpeculative.name
+            prefs[Keys.DEFAULT_SPEC_ID] = next.defaultSpeculativeTypeId
             prefs[Keys.MODEL_OVERRIDES] = json.encodeToString(next.modelOverrides)
             prefs[Keys.FAILURE_HISTORY] = json.encodeToString(next.failureHistory.takeLast(64))
             if (next.activeModelId != null) prefs[Keys.ACTIVE_MODEL_ID] = next.activeModelId
             prefs[Keys.SYSTEM_PROMPT] = next.systemPrompt
             prefs[Keys.TEMPERATURE] = next.temperature.coerceIn(0f, 2f)
-            prefs[Keys.MAX_TOKENS] = next.maxTokens.coerceIn(64, 16384)
+            prefs[Keys.MAX_TOKENS] = next.maxTokens.coerceIn(64, 2_000_000)
             prefs[Keys.LAST_SEEN_ENGINE_BUILD] = next.lastSeenEngineBuild
         }
     }
@@ -126,6 +129,7 @@ class AppSettingsStore @Inject constructor(
         defaultSpeculative = p[Keys.DEFAULT_SPEC]
             ?.let { runCatching { SpeculativeMode.valueOf(it) }.getOrNull() }
             ?: SpeculativeMode.AUTO,
+        defaultSpeculativeTypeId = p[Keys.DEFAULT_SPEC_ID] ?: "auto",
         modelOverrides = p[Keys.MODEL_OVERRIDES]
             ?.let { runCatching { json.decodeFromString<Map<String, ModelLaunchOverrides>>(it) }.getOrNull() }
             ?: emptyMap(),

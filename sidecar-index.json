@@ -1,6 +1,65 @@
 {
-  "schema": 2,
-  "updatedAt": "2026-12-27T17:25:00Z",
+  "schema": 3,
+  "updatedAt": "2026-12-27T18:10:00Z",
+  "featureDefinitions": [
+    {
+      "id": "ud",
+      "displayName": "UD",
+      "category": "QUANTIZATION",
+      "searchQueryToken": "UD",
+      "matchKeywords": ["unsloth", "dynamic", "ud-"],
+      "priority": 98,
+      "source": "index_rule",
+      "showAsFilterChip": true
+    },
+    {
+      "id": "draft-dflash2",
+      "displayName": "DFlash2",
+      "category": "SPECULATIVE",
+      "cliFlag": "--spec-type",
+      "specTypeValue": "draft-dflash2",
+      "searchQueryToken": "DFlash2",
+      "matchKeywords": ["dflash2", "dflash-2"],
+      "priority": 100,
+      "source": "index_rule",
+      "showAsFilterChip": true
+    },
+    {
+      "id": "draft-dflash",
+      "displayName": "DFlash",
+      "category": "SPECULATIVE",
+      "cliFlag": "--spec-type",
+      "specTypeValue": "draft-dflash",
+      "searchQueryToken": "DFlash",
+      "matchKeywords": ["dflash"],
+      "priority": 95,
+      "source": "index_rule",
+      "showAsFilterChip": true
+    },
+    {
+      "id": "mmproj",
+      "displayName": "Vision",
+      "category": "MULTIMODAL",
+      "cliFlag": "--mmproj",
+      "searchQueryToken": "vision",
+      "matchKeywords": ["vision", "image-text", "mmproj", "vl", "gemma-4"],
+      "priority": 90,
+      "source": "index_rule",
+      "showAsFilterChip": true
+    },
+    {
+      "id": "draft-mtp",
+      "displayName": "MTP",
+      "category": "SPECULATIVE",
+      "cliFlag": "--spec-type",
+      "specTypeValue": "draft-mtp",
+      "searchQueryToken": "MTP",
+      "matchKeywords": ["mtp"],
+      "priority": 80,
+      "source": "index_rule",
+      "showAsFilterChip": true
+    }
+  ],
   "companionRules": [
     {
       "id": "repair-lora",

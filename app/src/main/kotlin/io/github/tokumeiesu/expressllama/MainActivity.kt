@@ -92,6 +92,12 @@ import io.github.tokumeiesu.expressllama.ui.screens.SettingsScreen
 import io.github.tokumeiesu.expressllama.ui.theme.ExpressLlamaTheme
 import kotlinx.coroutines.launch
 
+import androidx.activity.SystemBarStyle
+import androidx.compose.foundation.background
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.runtime.DisposableEffect
+import android.graphics.Color as AndroidColor
+
 @AndroidEntryPoint
 class MainActivity : ComponentActivity() {
     private val viewModel: MainViewModel by viewModels()
@@ -101,7 +107,23 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         setContent {
             val settings by viewModel.settings.collectAsState()
-            ExpressLlamaTheme(dynamicColor = settings.dynamicColor) {
+            val darkTheme = isSystemInDarkTheme()
+            DisposableEffect(darkTheme) {
+                enableEdgeToEdge(
+                    statusBarStyle = if (darkTheme) {
+                        SystemBarStyle.dark(AndroidColor.TRANSPARENT)
+                    } else {
+                        SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT)
+                    },
+                    navigationBarStyle = if (darkTheme) {
+                        SystemBarStyle.dark(AndroidColor.TRANSPARENT)
+                    } else {
+                        SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT)
+                    },
+                )
+                onDispose {}
+            }
+            ExpressLlamaTheme(darkTheme = darkTheme, dynamicColor = settings.dynamicColor) {
                 ExpressLlamaRoot(viewModel)
             }
         }
@@ -119,6 +141,7 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
     val hardware by viewModel.hardware.collectAsState()
     val engines by viewModel.installedEngines.collectAsState()
     val capabilities by viewModel.engineCapabilities.collectAsState()
+    val activeFeatures by viewModel.activeFeatures.collectAsState()
     val models by viewModel.models.collectAsState()
     val conversations by viewModel.conversations.collectAsState()
     val activeConversationId by viewModel.activeConversationId.collectAsState()
@@ -132,7 +155,7 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
     val updateProgress by viewModel.updateProgress.collectAsState()
     val permissionUpdate by viewModel.pendingPermissionUpdate.collectAsState()
     val hfQuery by viewModel.hfQuery.collectAsState()
-    val hfFilter by viewModel.hfFilter.collectAsState()
+    val selectedFeatureFilterId by viewModel.selectedFeatureFilterId.collectAsState()
     val hfResults by viewModel.hfResults.collectAsState()
     val isSearchingHf by viewModel.isSearchingHf.collectAsState()
     val exploreSheet by viewModel.exploreSheet.collectAsState()
@@ -151,7 +174,11 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
         }
     }
 
-    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+    BoxWithConstraints(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background),
+    ) {
         val isWideScreen = maxWidth >= 720.dp
 
         val openOrToggleSidebar: () -> Unit = {
@@ -288,6 +315,7 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
                                 activeModelId = settings.activeModelId,
                                 serverState = serverState,
                                 telemetry = telemetry,
+                                engineCapabilities = capabilities,
                                 messages = messages,
                                 pendingAttachment = pendingAttachment,
                                 pendingFileAttachments = pendingFileAttachments,
@@ -298,7 +326,8 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
                             )
                             1 -> ExploreScreen(
                                 query = hfQuery,
-                                filter = hfFilter,
+                                activeFeatures = activeFeatures,
+                                selectedFeatureFilterId = selectedFeatureFilterId,
                                 results = hfResults,
                                 isSearching = isSearchingHf,
                                 hardware = hardware,
@@ -317,8 +346,10 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
                             )
                             else -> SettingsScreen(
                                 settings = settings,
+                                models = models,
                                 hardware = hardware,
                                 installedEngines = engines,
+                                engineCapabilities = capabilities,
                                 updates = updates,
                                 viewModel = viewModel,
                             )
@@ -335,14 +366,20 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
                     enter = expandHorizontally() + fadeIn(),
                     exit = shrinkHorizontally() + fadeOut(),
                 ) {
+                    // Surface spans full vertical height edge-to-edge so status/nav bar areas match sidebar color.
                     Surface(
                         color = MaterialTheme.colorScheme.surfaceContainerLow,
                         modifier = Modifier
                             .width(292.dp)
-                            .fillMaxHeight()
-                            .windowInsetsPadding(WindowInsets.systemBars.only(WindowInsetsSides.Vertical + WindowInsetsSides.Start)),
+                            .fillMaxHeight(),
                     ) {
-                        sidebarContent { tabletSidebarOpen = false }
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .windowInsetsPadding(WindowInsets.systemBars.only(WindowInsetsSides.Vertical + WindowInsetsSides.Start)),
+                        ) {
+                            sidebarContent { tabletSidebarOpen = false }
+                        }
                     }
                 }
                 Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
@@ -356,8 +393,15 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
                     ModalDrawerSheet(
                         modifier = Modifier.width(292.dp),
                         drawerContainerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                        windowInsets = WindowInsets(0),
                     ) {
-                        sidebarContent { scope.launch { drawerState.close() } }
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .windowInsetsPadding(WindowInsets.systemBars.only(WindowInsetsSides.Vertical + WindowInsetsSides.Start)),
+                        ) {
+                            sidebarContent { scope.launch { drawerState.close() } }
+                        }
                     }
                 },
             ) {

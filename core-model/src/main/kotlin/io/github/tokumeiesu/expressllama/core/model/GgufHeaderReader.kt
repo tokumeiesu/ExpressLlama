@@ -16,6 +16,7 @@ data class GgufMetadata(
     val fileType: Int? = null,
     val nextnPredictLayers: Int = 0,
     val blockCount: Int = 0,
+    val contextLength: Int = 0,
     val vocabSize: Int? = null,
     val tokenizerModel: String? = null,
     val hasDFlashKeys: Boolean = false,
@@ -101,6 +102,7 @@ object GgufHeaderReader {
         var fileType: Int? = null
         var nextnPredictLayers = 0
         var blockCount = 0
+        var contextLength = 0
         var vocabSize: Int? = null
         var tokenizerModel: String? = null
         var hasDFlashKeys = false
@@ -174,6 +176,7 @@ object GgufHeaderReader {
                             nextnPredictLayers = maxOf(nextnPredictLayers, v)
                         }
                         lowerKey.endsWith(".block_count") -> blockCount = v
+                        lowerKey.endsWith(".context_length") && v > 0 -> contextLength = maxOf(contextLength, v)
                         lowerKey.endsWith(".vocab_size") -> vocabSize = v
                     }
                 }
@@ -184,10 +187,10 @@ object GgufHeaderReader {
                         break
                     }
                     val v = buf.long
-                    if (lowerKey.endsWith(".nextn_predict_layers")) {
-                        nextnPredictLayers = maxOf(nextnPredictLayers, v.toInt())
-                    } else if (lowerKey.endsWith(".vocab_size")) {
-                        vocabSize = v.toInt()
+                    when {
+                        lowerKey.endsWith(".nextn_predict_layers") -> nextnPredictLayers = maxOf(nextnPredictLayers, v.toInt())
+                        lowerKey.endsWith(".context_length") && v in 1L..2_000_000L -> contextLength = maxOf(contextLength, v.toInt())
+                        lowerKey.endsWith(".vocab_size") -> vocabSize = v.toInt()
                     }
                 }
 
@@ -229,6 +232,7 @@ object GgufHeaderReader {
             fileType = fileType,
             nextnPredictLayers = nextnPredictLayers,
             blockCount = blockCount,
+            contextLength = contextLength,
             vocabSize = vocabSize,
             tokenizerModel = tokenizerModel,
             hasDFlashKeys = hasDFlashKeys,

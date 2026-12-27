@@ -54,9 +54,9 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.tokumeiesu.expressllama.core.hf.HfModelSummary
-import io.github.tokumeiesu.expressllama.core.hf.HfSearchFilter
 import io.github.tokumeiesu.expressllama.core.hf.ResolvedSidecar
 import io.github.tokumeiesu.expressllama.core.model.EngineCapabilities
+import io.github.tokumeiesu.expressllama.core.model.FeatureDefinition
 import io.github.tokumeiesu.expressllama.core.model.HardwareProfile
 import io.github.tokumeiesu.expressllama.core.model.RamFitLevel
 import io.github.tokumeiesu.expressllama.core.model.SidecarKind
@@ -68,7 +68,8 @@ import io.github.tokumeiesu.expressllama.ui.formatBytes
 @Composable
 fun ExploreScreen(
     query: String,
-    filter: HfSearchFilter,
+    activeFeatures: List<FeatureDefinition>,
+    selectedFeatureFilterId: String?,
     results: List<HfModelSummary>,
     isSearching: Boolean,
     hardware: HardwareProfile,
@@ -77,6 +78,8 @@ fun ExploreScreen(
     exploreSheet: ExploreSheetState?,
     viewModel: MainViewModel,
 ) {
+    val filterChips = activeFeatures.filter { it.showAsFilterChip && !it.searchQueryToken.isNullOrBlank() }
+
     LaunchedEffect(Unit) {
         if (results.isEmpty()) viewModel.searchHuggingFace()
     }
@@ -88,7 +91,7 @@ fun ExploreScreen(
             OutlinedTextField(
                 value = query,
                 onValueChange = { viewModel.updateHfQuery(it) },
-                placeholder = { Text("Qwen4 / Gemma 4 / UD-Q4_K_XL など") },
+                placeholder = { Text("Qwen4 / Gemma 4 / モデル名など") },
                 singleLine = true,
                 shape = RoundedCornerShape(24.dp),
                 trailingIcon = {
@@ -105,11 +108,16 @@ fun ExploreScreen(
                 modifier = Modifier.horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                HfSearchFilter.entries.forEach { f ->
+                FilterChip(
+                    selected = selectedFeatureFilterId == null,
+                    onClick = { viewModel.selectHfFeatureFilter(null) },
+                    label = { Text("すべて") },
+                )
+                filterChips.forEach { feat ->
                     FilterChip(
-                        selected = filter == f,
-                        onClick = { viewModel.updateHfFilter(f) },
-                        label = { Text(f.label) },
+                        selected = selectedFeatureFilterId == feat.id,
+                        onClick = { viewModel.selectHfFeatureFilter(feat.id) },
+                        label = { Text(feat.displayName) },
                     )
                 }
             }
@@ -125,6 +133,7 @@ fun ExploreScreen(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 items(results, key = { it.id }) { item ->
+                    val badges = item.matchedBadges(activeFeatures)
                     ElevatedCard(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -140,6 +149,7 @@ fun ExploreScreen(
                             )
                             Spacer(Modifier.height(6.dp))
                             Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
@@ -148,10 +158,7 @@ fun ExploreScreen(
                                     style = MaterialTheme.typography.labelMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
-                                if (item.isUnslothDynamic) MiniBadge("UD")
-                                if (item.hintsDFlash) MiniBadge("DFlash")
-                                if (item.hintsMtp) MiniBadge("MTP")
-                                if (item.hintsVision) MiniBadge("Vision")
+                                badges.forEach { MiniBadge(it) }
                             }
                         }
                     }
@@ -267,7 +274,7 @@ fun ExploreScreen(
                         if (exploreSheet.isResolvingSidecars) {
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                 LoadingIndicator(modifier = Modifier.size(22.dp))
-                                Text("DFlash2 / MTP / LoRA / Control Vector / mmproj を探索中…", style = MaterialTheme.typography.bodyMedium)
+                                Text("対応ファイル（${engineCapabilities.displaySummary()}）を探索中…", style = MaterialTheme.typography.bodyMedium)
                             }
                         } else {
                             val plan = exploreSheet.downloadPlan
@@ -288,6 +295,7 @@ fun ExploreScreen(
                             plan?.sidecars?.forEach { sc ->
                                 CompanionDownloadRow(
                                     sc = sc,
+                                    isCrossRepo = sc.repoId != exploreSheet.repoId,
                                     checked = sc.file.downloadUrl in exploreSheet.selectedSidecarPaths,
                                     supported = engineCapabilities.supportsSidecar(sc.kind, sc.cliFlag),
                                     onToggle = { viewModel.toggleExploreSidecar(sc) },
@@ -321,6 +329,7 @@ fun ExploreScreen(
 @Composable
 private fun CompanionDownloadRow(
     sc: ResolvedSidecar,
+    isCrossRepo: Boolean = false,
     checked: Boolean,
     supported: Boolean,
     onToggle: () -> Unit,
@@ -357,6 +366,9 @@ private fun CompanionDownloadRow(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false),
                 )
+                if (isCrossRepo) {
+                    MiniBadge("別リポ・任意")
+                }
                 if (!supported) {
                     MiniBadge("エンジン未対応")
                 } else if (!sc.cliFlag.isNullOrBlank()) {

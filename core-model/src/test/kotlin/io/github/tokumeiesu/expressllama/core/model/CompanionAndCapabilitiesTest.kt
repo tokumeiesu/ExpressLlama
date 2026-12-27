@@ -189,6 +189,77 @@ class CompanionAndCapabilitiesTest {
         assertFalse(cfgLimited.cliArgs.contains("--future-aux-file"))
     }
 
+    @Test
+    fun `discovers dynamic spec-type algorithms and merges with index definitions`() {
+        val help = """
+            --mmproj FILE           multimodal projector
+            --lora FNAME            LoRA adapter
+            --spec-type TYPE        choices: [none, draft-simple, draft-dflash2, draft-eagle3, draft-lilicorr, draft-hypernext, ngram-mod]
+        """.trimIndent()
+        val caps = EngineCapabilities.parseHelpOutput(help, engineBuild = 14000)
+        assertTrue(caps.speculativeTypes.contains("draft-eagle3"))
+        assertTrue(caps.speculativeTypes.contains("draft-lilicorr"))
+        assertTrue(caps.speculativeTypes.contains("draft-hypernext"))
+        assertTrue(caps.discoveredFeatures.any { it.id == "draft-hypernext" && it.showAsFilterChip })
+
+        val merged = EngineCapabilities.mergeFeatureDefinitions(
+            engineFeatures = caps.discoveredFeatures,
+            indexFeatures = listOf(
+                FeatureDefinition(
+                    id = "ud",
+                    displayName = "UD",
+                    category = FeatureCategory.QUANTIZATION,
+                    searchQueryToken = "UD",
+                    matchKeywords = listOf("unsloth", "ud-"),
+                    priority = 98,
+                    source = "index_rule",
+                ),
+            ),
+        )
+        assertTrue(merged.any { it.id == "ud" })
+        assertTrue(merged.any { it.id == "draft-hypernext" })
+
+        val hw = HardwareProfile(
+            socManufacturer = "QUALCOMM",
+            socModel = "SM8750",
+            gpuVendor = GpuVendor.QUALCOMM_ADRENO,
+            totalRamBytes = 16L * 1024 * 1024 * 1024,
+            openClProbeOk = true,
+        )
+        val model = ModelAsset(
+            id = "m2",
+            displayName = "Model",
+            repoId = "a/b",
+            primaryFilePath = "/models/m.gguf",
+            totalSizeBytes = 2L * 1024 * 1024 * 1024,
+            quantLabel = "Q4_0",
+            quantKind = GgufQuantKind.Q4_0,
+            maxContextLength = 131072,
+        )
+        val cfg = AutoAcceleratorSelector.resolve(
+            hardware = hw,
+            model = model,
+            overrides = ModelLaunchOverrides(speculativeTypeId = "draft-hypernext"),
+            engineNativeLibDir = "/lib",
+            installedVariant = EngineVariant.SNAPDRAGON,
+            engineCapabilities = caps,
+        )
+        val idx = cfg.cliArgs.indexOf("--spec-type")
+        assertTrue(idx >= 0)
+        assertEquals("draft-hypernext", cfg.cliArgs[idx + 1])
+    }
+
+    @Test
+    fun `GgufHeaderReader extracts architecture context_length`() {
+        val bytes = buildGgufWithKv(
+            "general.architecture" to ("qwen4exp" to 8),
+            "qwen4exp.context_length" to (131072 to 4),
+        )
+        val meta = GgufHeaderReader.parseBytes(bytes)
+        assertNotNull(meta)
+        assertEquals(131072, meta!!.contextLength)
+    }
+
     private fun buildGgufWithKv(vararg entries: Pair<String, Pair<Any, Int>>): ByteArray {
         val buf = ByteBuffer.allocate(2048).order(ByteOrder.LITTLE_ENDIAN)
         buf.putInt(0x46554747) // GGUF
@@ -207,6 +278,7 @@ class CompanionAndCapabilitiesTest {
                     buf.put(vb)
                 }
                 is Float -> buf.putFloat(v)
+                is Int -> buf.putInt(v)
                 else -> error("Unsupported test type")
             }
         }

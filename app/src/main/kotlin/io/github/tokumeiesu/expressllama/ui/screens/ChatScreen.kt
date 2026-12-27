@@ -88,6 +88,7 @@ import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.platform.LocalDensity
+import io.github.tokumeiesu.expressllama.core.model.EngineCapabilities
 import io.github.tokumeiesu.expressllama.ui.PendingFileAttachment
 import kotlinx.coroutines.launch
 
@@ -97,6 +98,7 @@ fun ChatScreen(
     activeModelId: String?,
     serverState: ServerState,
     telemetry: RuntimeTelemetry,
+    engineCapabilities: EngineCapabilities,
     messages: List<UiChatMessage>,
     pendingAttachment: String?,
     pendingFileAttachments: List<PendingFileAttachment>,
@@ -279,7 +281,7 @@ fun ChatScreen(
                     if (models.isEmpty()) {
                         Spacer(Modifier.height(8.dp))
                         Text(
-                            text = "左上のメニュー →「モデル検索」から Hugging Face のモデルと DFlash2 / MTP / LoRA / mmproj をまとめて取得できます。",
+                            text = "左上のメニュー →「モデル検索」から Hugging Face のモデルと対応ファイル（${engineCapabilities.displaySummary()}）を取得できます。",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )

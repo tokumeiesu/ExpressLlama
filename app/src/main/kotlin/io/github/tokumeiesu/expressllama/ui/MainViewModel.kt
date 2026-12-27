@@ -24,6 +24,7 @@ import io.github.tokumeiesu.expressllama.core.model.AccelerationFailureRecord
 import io.github.tokumeiesu.expressllama.core.model.AutoAcceleratorSelector
 import io.github.tokumeiesu.expressllama.core.model.BackendType
 import io.github.tokumeiesu.expressllama.core.model.EngineCapabilities
+import io.github.tokumeiesu.expressllama.core.model.FeatureDefinition
 import io.github.tokumeiesu.expressllama.core.model.EngineVariant
 import io.github.tokumeiesu.expressllama.core.model.HardwareProfile
 import io.github.tokumeiesu.expressllama.core.model.ModelAsset
@@ -178,8 +179,11 @@ class MainViewModel @Inject constructor(
     private val _hfQuery = MutableStateFlow("")
     val hfQuery: StateFlow<String> = _hfQuery.asStateFlow()
 
-    private val _hfFilter = MutableStateFlow(HfSearchFilter.ALL)
-    val hfFilter: StateFlow<HfSearchFilter> = _hfFilter.asStateFlow()
+    private val _selectedFeatureFilterId = MutableStateFlow<String?>(null)
+    val selectedFeatureFilterId: StateFlow<String?> = _selectedFeatureFilterId.asStateFlow()
+
+    private val _activeFeatures = MutableStateFlow<List<FeatureDefinition>>(emptyList())
+    val activeFeatures: StateFlow<List<FeatureDefinition>> = _activeFeatures.asStateFlow()
 
     private val _hfResults = MutableStateFlow<List<HfModelSummary>>(emptyList())
     val hfResults: StateFlow<List<HfModelSummary>> = _hfResults.asStateFlow()
@@ -201,14 +205,21 @@ class MainViewModel @Inject constructor(
 
     init {
         activeSidecarIndex = loadBundledSidecarIndex()
+        refreshActiveFeatures()
         viewModelScope.launch {
             settings.collect { s ->
                 currentHfToken = s.hfToken
                 if (s.cachedSidecarIndexJson.isNotBlank()) {
                     runCatching { json.decodeFromString<SidecarIndex>(s.cachedSidecarIndexJson) }
-                        .onSuccess { activeSidecarIndex = it }
+                        .onSuccess {
+                            activeSidecarIndex = it
+                            refreshActiveFeatures()
+                        }
                 }
             }
+        }
+        viewModelScope.launch {
+            engineCapabilities.collect { refreshActiveFeatures() }
         }
         refreshEnvironmentAndProbe()
         viewModelScope.launch {
@@ -218,6 +229,13 @@ class MainViewModel @Inject constructor(
             restoreLatestConversation()
             if (s.autoCheckUpdates) checkForUpdates(silent = true)
         }
+    }
+
+    private fun refreshActiveFeatures() {
+        _activeFeatures.value = EngineCapabilities.mergeFeatureDefinitions(
+            engineFeatures = engineCapabilities.value.discoveredFeatures,
+            indexFeatures = activeSidecarIndex.featureDefinitions,
+        )
     }
 
     private fun loadBundledSidecarIndex(): SidecarIndex = runCatching {
@@ -349,11 +367,16 @@ class MainViewModel @Inject constructor(
     private fun pickEngineForDevice(): InstalledEngine? =
         pluginLocator.pickPreferred(_hardware.value.preferredEngineVariant)
 
+    fun maxTokensLimitFor(model: ModelAsset?): Int =
+        model?.maxContextLength?.takeIf { it > 0 } ?: 16384
+
     private fun effectiveOverrides(modelId: String, s: AppSettings): ModelLaunchOverrides {
         val perModel = s.modelOverrides[modelId] ?: ModelLaunchOverrides()
+        val specId = if (perModel.speculativeTypeId != "auto") perModel.speculativeTypeId else s.defaultSpeculativeTypeId
         return perModel.copy(
             backend = if (perModel.backend != BackendType.AUTO) perModel.backend else s.defaultBackend,
             speculative = if (perModel.speculative != SpeculativeMode.AUTO) perModel.speculative else s.defaultSpeculative,
+            speculativeTypeId = specId,
         )
     }
 
@@ -586,12 +609,18 @@ class MainViewModel @Inject constructor(
             var accept: Double? = null
 
             val curSettings = settings.value
+            val perModel = activeModel?.id?.let { curSettings.modelOverrides[it] }
+            val modelCap = maxTokensLimitFor(activeModel)
+            val effectiveTemp = (perModel?.temperature ?: curSettings.temperature).toDouble()
+            val effectiveMaxTokens = (perModel?.maxTokens?.takeIf { it > 0 } ?: curSettings.maxTokens)
+                .coerceIn(64, modelCap)
+
             sseClient.streamChat(
                 port = running.port,
                 apiKey = currentApiKey(curSettings),
                 messages = history,
-                temperature = curSettings.temperature.toDouble(),
-                maxTokens = curSettings.maxTokens,
+                temperature = effectiveTemp,
+                maxTokens = effectiveMaxTokens,
             )
                 .catch { e ->
                     val errText = rawContent.ifBlank { "応答エラー: ${e.message}" }
@@ -680,16 +709,19 @@ class MainViewModel @Inject constructor(
         _hfQuery.value = q
     }
 
-    fun updateHfFilter(f: HfSearchFilter) {
-        _hfFilter.value = f
+    fun selectHfFeatureFilter(featureId: String?) {
+        _selectedFeatureFilterId.value = featureId
         searchHuggingFace()
     }
 
     fun searchHuggingFace() {
         viewModelScope.launch {
             _isSearchingHf.value = true
+            val token = _selectedFeatureFilterId.value?.let { fid ->
+                _activeFeatures.value.firstOrNull { it.id == fid }?.searchQueryToken
+            }
             runCatching {
-                createHfClient().searchGgufModels(_hfQuery.value, _hfFilter.value)
+                createHfClient().searchGgufModels(query = _hfQuery.value, searchToken = token)
             }.onSuccess { list ->
                 _hfResults.value = list
             }.onFailure { e ->
@@ -841,9 +873,10 @@ class MainViewModel @Inject constructor(
             }
             result.onSuccess { (raw, parsed) ->
                 activeSidecarIndex = parsed
+                refreshActiveFeatures()
                 settingsStore.update { it.copy(cachedSidecarIndexJson = raw) }
                 scanModels()
-                _statusMessage.value = "サイドカー索引・拡張ルールを更新しました (索引 ${parsed.entries.size}件 / ルール ${parsed.companionRules.size}件)"
+                _statusMessage.value = "機能定義・索引を更新しました (定義 ${parsed.featureDefinitions.size}件 / ルール ${parsed.companionRules.size}件 / 索引 ${parsed.entries.size}件)"
             }.onFailure { e ->
                 _statusMessage.value = "サイドカー索引の更新に失敗しました: ${e.message}"
             }
@@ -980,7 +1013,7 @@ class MainViewModel @Inject constructor(
                 }
             }
             val caps = engineCapabilities.value
-            appendLine("Engine Capabilities: probed=${caps.isProbed} (flags=${caps.supportedFlags.size}) lora=${caps.supportsLora} loraScaled=${caps.supportsLoraScaled} cvec=${caps.supportsControlVector} mmproj=${caps.supportsMmproj} spec=${caps.supportsSpecType} vocoder=${caps.supportsVocoder}")
+            appendLine("Engine Capabilities: probed=${caps.isProbed} (flags=${caps.supportedFlags.size}) specTypes=${caps.speculativeTypes.joinToString(",")} lora=${caps.supportsLora} loraScaled=${caps.supportsLoraScaled} cvec=${caps.supportsControlVector} mmproj=${caps.supportsMmproj} spec=${caps.supportsSpecType} vocoder=${caps.supportsVocoder}")
             appendLine("Shared Models Dir: ${s.modelsDir} (allFilesAccess=${hasAllFilesAccess()})")
             appendLine("Models Found: ${_models.value.size}")
             appendLine("Server State: ${state::class.simpleName}")

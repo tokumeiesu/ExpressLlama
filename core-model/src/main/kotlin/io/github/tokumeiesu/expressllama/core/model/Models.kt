@@ -50,6 +50,42 @@ enum class SidecarKind {
     OTHER_COMPANION,
 }
 
+@Serializable
+enum class FeatureCategory {
+    QUANTIZATION,
+    MULTIMODAL,
+    SPECULATIVE,
+    ADAPTER,
+    AUDIO,
+    COMPANION,
+}
+
+/**
+ * Definition-driven capability descriptor shared across Hugging Face search chips,
+ * result badges, companion classification, and runtime flag wiring.
+ * Produced dynamically from `llama-server --help`, engine release manifest, and remote sidecar-index.json
+ * so new llama.cpp formats/algorithms appear automatically without hardcoding fixed slots.
+ */
+@Serializable
+data class FeatureDefinition(
+    val id: String,
+    val displayName: String,
+    val category: FeatureCategory = FeatureCategory.COMPANION,
+    val cliFlag: String? = null,
+    val specTypeValue: String? = null,
+    val searchQueryToken: String? = null,
+    val matchKeywords: List<String> = emptyList(),
+    val priority: Int = 50,
+    val source: String = "engine_probe",
+    val showAsFilterChip: Boolean = true,
+) {
+    fun matchesText(text: String): Boolean {
+        val lower = text.lowercase()
+        val keywords = if (matchKeywords.isNotEmpty()) matchKeywords else listOfNotNull(searchQueryToken, displayName, id)
+        return keywords.any { kw -> kw.isNotBlank() && lower.contains(kw.lowercase()) }
+    }
+}
+
 /**
  * Dynamic companion file classification rule (extensible via remote sidecar-index.json
  * so future llama.cpp auxiliary GGUF formats work without requiring an app update).
@@ -61,6 +97,7 @@ data class CompanionRule(
     val kind: SidecarKind = SidecarKind.OTHER_COMPANION,
     val cliFlag: String? = null,
     val scaledCliFlag: String? = null,
+    val specTypeValue: String? = null,
     val supportsScaling: Boolean = false,
     val commaSeparated: Boolean = false,
     val defaultSelected: Boolean = false,
@@ -70,19 +107,26 @@ data class CompanionRule(
 
 /**
  * Runtime capabilities discovered directly from `llama-server --help` on the installed engine plugin.
- * Lets ExpressLlama automatically adapt to newly added llama.cpp companion flags and avoid passing
- * flags that an older installed engine does not support.
+ * Lets ExpressLlama automatically adapt to newly added llama.cpp companion flags and speculative types
+ * and avoid passing flags that an older installed engine does not support.
  */
 @Serializable
 data class EngineCapabilities(
     val supportedFlags: Set<String> = emptySet(),
+    val speculativeTypes: List<String> = emptyList(),
+    val discoveredFeatures: List<FeatureDefinition> = emptyList(),
     val probedAtBuild: Int = 0,
 ) {
-    val isProbed: Boolean get() = supportedFlags.isNotEmpty()
+    val isProbed: Boolean get() = supportedFlags.isNotEmpty() || speculativeTypes.isNotEmpty()
 
     fun supportsFlag(flag: String): Boolean {
         if (supportedFlags.isEmpty()) return true // Optimistic fallback before first probe completes.
         return flag.lowercase() in supportedFlags
+    }
+
+    fun supportsSpecTypeValue(value: String): Boolean {
+        if (speculativeTypes.isEmpty()) return true
+        return value.lowercase() in speculativeTypes.map { it.lowercase() }
     }
 
     val supportsMmproj: Boolean get() = supportsFlag("--mmproj") || supportsFlag("-mm")
@@ -90,7 +134,7 @@ data class EngineCapabilities(
     val supportsLoraScaled: Boolean get() = supportsFlag("--lora-scaled")
     val supportsControlVector: Boolean get() = supportsFlag("--control-vector")
     val supportsControlVectorScaled: Boolean get() = supportsFlag("--control-vector-scaled")
-    val supportsDraftModel: Boolean get() = supportsFlag("--model-draft") || supportsFlag("-md")
+    val supportsDraftModel: Boolean get() = supportsFlag("--model-draft") || supportsFlag("-md") || supportsFlag("--spec-draft-model")
     val supportsSpecType: Boolean get() = supportsFlag("--spec-type")
     val supportsVocoder: Boolean get() = supportsFlag("--model-vocoder") || supportsFlag("-mv")
     val supportsLoadMode: Boolean get() = supportsFlag("--load-mode")
@@ -110,17 +154,246 @@ data class EngineCapabilities(
         else -> false
     }
 
+    fun displaySummary(): String {
+        val parts = discoveredFeatures
+            .filter { it.category in setOf(FeatureCategory.SPECULATIVE, FeatureCategory.MULTIMODAL, FeatureCategory.ADAPTER) }
+            .map { it.displayName }
+            .distinct()
+            .take(5)
+        return if (parts.isNotEmpty()) parts.joinToString(" / ") else "最新の高速化・追加ファイル"
+    }
+
     companion object {
         val DEFAULT = EngineCapabilities()
 
         private val FLAG_REGEX = Regex("""(?<![A-Za-z0-9])(--[a-z][a-z0-9-]*|-[a-zA-Z]{1,4})(?=[\s,=/\]]|$)""")
+        private val SPEC_TOKEN_REGEX = Regex("""\b((?:draft|ngram)-[a-z0-9][a-z0-9-]*)\b""", RegexOption.IGNORE_CASE)
+        private val AUX_FLAG_SKIP_SUFFIXES = listOf(
+            "-offload", "-url", "-auto", "-scaled", "-layers", "-max", "-min",
+            "-threads", "-device", "-range", "-size", "-count", "-prio", "-poll",
+            "-mask", "-strict", "-hf", "-type-k", "-type-v", "-without-apply",
+            "-override-tensor", "-draft-n", "-draft-p", "-draft-hf", "-batch", "-draft",
+        )
+        private val KNOWN_AUX_FLAG_PREFIXES = listOf(
+            "--mmproj", "--lora", "--control-vector", "--model-vocoder",
+            "--adapter-", "--projector-", "--audio-model", "--vision-model",
+        )
 
-        fun parseHelpOutput(helpText: String, engineBuild: Int = 0): EngineCapabilities {
+        fun parseHelpOutput(
+            helpText: String,
+            engineBuild: Int = 0,
+            extraSpecTypes: List<String> = emptyList(),
+        ): EngineCapabilities {
             val flags = FLAG_REGEX.findAll(helpText)
                 .map { it.groupValues[1].lowercase() }
                 .filter { it.startsWith("--") || it.length in 2..4 }
                 .toSet()
-            return EngineCapabilities(supportedFlags = flags, probedAtBuild = engineBuild)
+
+            val parsedSpecTypes = buildSet {
+                // Capture draft-* / ngram-* tokens mentioned anywhere in --help or --spec-type section.
+                val specSectionStart = helpText.indexOf("--spec-type", ignoreCase = true)
+                if (specSectionStart >= 0) {
+                    val slice = helpText.substring(specSectionStart, minOf(helpText.length, specSectionStart + 800))
+                    val choiceMatch = Regex("""(?i)(?:choices|allowed|available|values)\s*[:=]\s*\[?([^\]\n]+)""").find(slice)
+                    if (choiceMatch != null) {
+                        choiceMatch.groupValues[1].split(',', '|', ' ')
+                            .map { it.trim().trim('`', '"', '\'', '(', ')').lowercase() }
+                            .filter { it.matches(Regex("""[a-z][a-z0-9-]{2,}""")) && it != "none" && it != "default" }
+                            .forEach { add(it) }
+                    }
+                    SPEC_TOKEN_REGEX.findAll(slice).forEach { add(it.groupValues[1].lowercase()) }
+                }
+                SPEC_TOKEN_REGEX.findAll(helpText).forEach { add(it.groupValues[1].lowercase()) }
+                extraSpecTypes.map { it.trim().lowercase() }
+                    .filter { it.isNotEmpty() && it != "none" }
+                    .forEach { add(it) }
+            }.toList()
+
+            val features = buildDiscoveredFeatures(flags, parsedSpecTypes, source = "engine_probe")
+            return EngineCapabilities(
+                supportedFlags = flags,
+                speculativeTypes = parsedSpecTypes,
+                discoveredFeatures = features,
+                probedAtBuild = engineBuild,
+            )
+        }
+
+        fun fromManifest(specTypes: List<String>, flags: Set<String>, engineBuild: Int): EngineCapabilities {
+            val cleanSpecs = specTypes.map { it.trim().lowercase() }.filter { it.isNotEmpty() && it != "none" }.distinct()
+            return EngineCapabilities(
+                supportedFlags = flags.map { it.lowercase() }.toSet(),
+                speculativeTypes = cleanSpecs,
+                discoveredFeatures = buildDiscoveredFeatures(flags, cleanSpecs, source = "engine_manifest"),
+                probedAtBuild = engineBuild,
+            )
+        }
+
+        fun buildDiscoveredFeatures(
+            flags: Set<String>,
+            specTypes: List<String>,
+            source: String = "engine_probe",
+        ): List<FeatureDefinition> = buildList {
+            if ("--mmproj" in flags || "-mm" in flags) {
+                add(
+                    FeatureDefinition(
+                        id = "mmproj",
+                        displayName = "Vision",
+                        category = FeatureCategory.MULTIMODAL,
+                        cliFlag = "--mmproj",
+                        searchQueryToken = "vision",
+                        matchKeywords = listOf("vision", "mmproj", "image-text", "vl", "gemma-4"),
+                        priority = 90,
+                        source = source,
+                    ),
+                )
+            }
+            if ("--lora" in flags || "--lora-scaled" in flags) {
+                add(
+                    FeatureDefinition(
+                        id = "lora",
+                        displayName = "LoRA",
+                        category = FeatureCategory.ADAPTER,
+                        cliFlag = "--lora",
+                        searchQueryToken = "LoRA",
+                        matchKeywords = listOf("lora", "adapter"),
+                        priority = 60,
+                        source = source,
+                        showAsFilterChip = false,
+                    ),
+                )
+            }
+            if ("--control-vector" in flags || "--control-vector-scaled" in flags) {
+                add(
+                    FeatureDefinition(
+                        id = "control-vector",
+                        displayName = "Control Vector",
+                        category = FeatureCategory.ADAPTER,
+                        cliFlag = "--control-vector",
+                        searchQueryToken = "control-vector",
+                        matchKeywords = listOf("control-vector", "control_vector", "cvec"),
+                        priority = 45,
+                        source = source,
+                        showAsFilterChip = false,
+                    ),
+                )
+            }
+            if ("--model-vocoder" in flags || "-mv" in flags) {
+                add(
+                    FeatureDefinition(
+                        id = "vocoder",
+                        displayName = "Vocoder",
+                        category = FeatureCategory.AUDIO,
+                        cliFlag = "--model-vocoder",
+                        searchQueryToken = "vocoder",
+                        matchKeywords = listOf("vocoder", "wavtokenizer"),
+                        priority = 40,
+                        source = source,
+                        showAsFilterChip = false,
+                    ),
+                )
+            }
+
+            // Discover all speculative decoding algorithms dynamically from llama.cpp --spec-type!
+            for (spec in specTypes) {
+                if (spec == "draft-simple" || spec == "none") continue
+                val shortName = spec.removePrefix("draft-").removePrefix("ngram-")
+                val display = formatSpecDisplayName(spec)
+                val isDraftAlgo = spec.startsWith("draft-")
+                val priority = when {
+                    spec == "draft-dflash2" -> 100
+                    spec.startsWith("draft-dflash") -> 95
+                    spec == "draft-dspark" -> 90
+                    spec == "draft-eagle3" -> 85
+                    spec == "draft-lilicorr" -> 82
+                    spec == "draft-mtp" -> 80
+                    isDraftAlgo -> 75 // Any brand-new future draft-* algorithm is prioritized automatically.
+                    else -> 30 // ngram-* self-speculation modes
+                }
+                add(
+                    FeatureDefinition(
+                        id = spec,
+                        displayName = display,
+                        category = FeatureCategory.SPECULATIVE,
+                        cliFlag = "--spec-type",
+                        specTypeValue = spec,
+                        searchQueryToken = if (isDraftAlgo) shortName else null,
+                        matchKeywords = listOf(shortName, spec),
+                        priority = priority,
+                        source = source,
+                        showAsFilterChip = isDraftAlgo,
+                    ),
+                )
+            }
+
+            // Auto-surface any newly introduced companion file flags in future llama.cpp versions.
+            val knownIds = mapOf(
+                "--mmproj" to "mmproj",
+                "--lora" to "lora",
+                "--control-vector" to "control-vector",
+                "--model-vocoder" to "vocoder",
+            )
+            for (flag in flags) {
+                if (flag in knownIds.keys) continue
+                if (KNOWN_AUX_FLAG_PREFIXES.none { flag.startsWith(it) }) continue
+                if (AUX_FLAG_SKIP_SUFFIXES.any { flag.endsWith(it) }) continue
+                val rawId = flag.removePrefix("--")
+                val label = rawId.split('-').joinToString(" ") { part ->
+                    part.replaceFirstChar { it.uppercase() }
+                }
+                add(
+                    FeatureDefinition(
+                        id = rawId,
+                        displayName = label,
+                        category = FeatureCategory.COMPANION,
+                        cliFlag = flag,
+                        searchQueryToken = null,
+                        matchKeywords = listOf(rawId, rawId.replace('-', '_')),
+                        priority = 35,
+                        source = source,
+                        showAsFilterChip = false,
+                    ),
+                )
+            }
+        }
+
+        fun mergeFeatureDefinitions(
+            engineFeatures: List<FeatureDefinition>,
+            indexFeatures: List<FeatureDefinition>,
+        ): List<FeatureDefinition> {
+            val map = linkedMapOf<String, FeatureDefinition>()
+            // Index definitions provide curated labels/keywords/quantization definitions (e.g. UD).
+            indexFeatures.forEach { map[it.id.lowercase()] = it }
+            // Engine-probed definitions represent what the currently installed llama.cpp actually supports.
+            engineFeatures.forEach { eng ->
+                val key = eng.id.lowercase()
+                val existing = map[key]
+                map[key] = if (existing != null) {
+                    existing.copy(
+                        cliFlag = eng.cliFlag ?: existing.cliFlag,
+                        specTypeValue = eng.specTypeValue ?: existing.specTypeValue,
+                        source = eng.source,
+                    )
+                } else {
+                    eng
+                }
+            }
+            return map.values.sortedWith(
+                compareByDescending<FeatureDefinition> { it.priority }
+                    .thenBy { it.category.ordinal }
+                    .thenBy { it.displayName.lowercase() },
+            )
+        }
+
+        fun formatSpecDisplayName(spec: String): String = when (spec.lowercase()) {
+            "draft-dflash2" -> "DFlash2"
+            "draft-dflash" -> "DFlash"
+            "draft-dspark" -> "DSpark"
+            "draft-mtp" -> "MTP"
+            "draft-eagle3" -> "Eagle3"
+            "draft-lilicorr" -> "LiliCorr"
+            else -> spec.removePrefix("draft-").split('-').joinToString(" ") {
+                if (it.length <= 3) it.uppercase() else it.replaceFirstChar { ch -> ch.uppercase() }
+            }
         }
     }
 }
@@ -242,6 +515,7 @@ data class ModelAsset(
     val quantLabel: String = "",
     val quantKind: GgufQuantKind = GgufQuantKind.OTHER,
     val architecture: String? = null,
+    val maxContextLength: Int = 0,
     val hasEmbeddedMtp: Boolean = false,
     val hasPerLayerEmbeddingsOrEngram: Boolean = false,
     val sidecars: List<SidecarAsset> = emptyList(),
@@ -261,11 +535,15 @@ data class ModelAsset(
 data class ModelLaunchOverrides(
     val backend: BackendType = BackendType.AUTO,
     val speculative: SpeculativeMode = SpeculativeMode.AUTO,
+    /** Dynamic --spec-type identifier ("auto" | "none" | any value discovered from llama-server --help). */
+    val speculativeTypeId: String = "auto",
     val loadMode: LoadMode = LoadMode.AUTO,
     val lazyMode: LazyMode = LazyMode.AUTO,
     val contextSize: Int = 0, // 0 = auto
     val flashAttention: String = "auto", // auto | on | off
     val draftMaxTokens: Int = 0, // 0 = auto
+    val maxTokens: Int = 0, // 0 = use global default
+    val temperature: Float? = null, // null = use global default
     val kvCacheTypeK: String? = null,
     val kvCacheTypeV: String? = null,
     val htpSessionCount: Int = 0, // 0 = auto

@@ -76,6 +76,8 @@ class ModelDownloadManager @Inject constructor(
 
     private val _tasks = MutableStateFlow<List<DownloadTaskState>>(emptyList())
     val tasks: StateFlow<List<DownloadTaskState>> = _tasks.asStateFlow()
+    private var lastNotificationMs: Long = 0L
+    private var foregroundRunning: Boolean = false
 
     fun availableStorageBytes(dirPath: String): Long = runCatching {
         val dir = File(dirPath).apply { mkdirs() }
@@ -144,6 +146,7 @@ class ModelDownloadManager @Inject constructor(
             _tasks.update { it + task }
             id
         }
+        syncForegroundService(force = true)
 
         val batchJob = scope.launch {
             var allOk = true
@@ -153,6 +156,7 @@ class ModelDownloadManager @Inject constructor(
                 if (!ok) allOk = false
             }
             if (allOk) onBatchCompleted()
+            syncForegroundService(force = true, finishedSummary = if (allOk) "${plan.mainRepoId.substringAfterLast('/')} のダウンロードが完了しました" else null)
         }
         taskIds.forEach { activeJobs[it] = batchJob }
         return null
@@ -192,6 +196,7 @@ class ModelDownloadManager @Inject constructor(
             }
             id
         }
+        syncForegroundService(force = true)
         val batchJob = scope.launch {
             var allOk = true
             for (id in taskIds) {
@@ -199,6 +204,7 @@ class ModelDownloadManager @Inject constructor(
                 if (!downloadFileResumable(id, spec.file, spec.dest, spec.hfToken)) allOk = false
             }
             if (allOk) onBatchCompleted()
+            syncForegroundService(force = true, finishedSummary = if (allOk) "${repoId.substringAfterLast('/')} の追加ファイル取得が完了しました" else null)
         }
         taskIds.forEach { activeJobs[it] = batchJob }
         return null
@@ -211,6 +217,7 @@ class ModelDownloadManager @Inject constructor(
                 it.copy(status = DownloadStatus.PAUSED)
             } else it
         }
+        syncForegroundService(force = true)
     }
 
     fun resumeOrRetryTask(taskId: String) {
@@ -219,8 +226,10 @@ class ModelDownloadManager @Inject constructor(
         val job = scope.launch {
             val ok = downloadFileResumable(taskId, spec.file, spec.dest, spec.hfToken)
             if (ok) spec.onBatchCompleted()
+            syncForegroundService(force = true, finishedSummary = if (ok) "ダウンロードが完了しました" else null)
         }
         activeJobs[taskId] = job
+        syncForegroundService(force = true)
     }
 
     fun removeTask(taskId: String, deletePartFile: Boolean = true) {
@@ -230,6 +239,7 @@ class ModelDownloadManager @Inject constructor(
             File(spec.dest.parentFile, "${spec.dest.name}.part").delete()
         }
         _tasks.update { list -> list.filterNot { it.id == taskId } }
+        syncForegroundService(force = true)
     }
 
     fun clearFinished() {
@@ -254,6 +264,7 @@ class ModelDownloadManager @Inject constructor(
         }
         val existingBytes = if (part.exists()) part.length() else 0L
         updateTask(id) { it.copy(downloadedBytes = existingBytes, status = DownloadStatus.DOWNLOADING, error = null) }
+        syncForegroundService(force = true)
 
         return try {
             val req = Request.Builder()
@@ -290,6 +301,7 @@ class ModelDownloadManager @Inject constructor(
                             if (now - lastReport >= 150L || current == total) {
                                 lastReport = now
                                 updateTask(id) { it.copy(downloadedBytes = current, totalBytes = maxOf(it.totalBytes, total)) }
+                                syncForegroundService(force = false)
                             }
                         }
                     }
@@ -312,6 +324,40 @@ class ModelDownloadManager @Inject constructor(
             updateTask(id) { it.copy(status = DownloadStatus.FAILED, error = e.message ?: "ダウンロードエラー") }
             false
         }
+    }
+
+    private fun syncForegroundService(force: Boolean, finishedSummary: String? = null) {
+        val now = System.currentTimeMillis()
+        val list = _tasks.value
+        val active = list.filter { it.status == DownloadStatus.DOWNLOADING || it.status == DownloadStatus.QUEUED }
+        if (active.isEmpty()) {
+            if (foregroundRunning || finishedSummary != null) {
+                foregroundRunning = false
+                DownloadForegroundService.stop(context, finishedSummary)
+            }
+            return
+        }
+        if (!force && now - lastNotificationMs < 600L) return
+        lastNotificationMs = now
+        foregroundRunning = true
+
+        val current = active.firstOrNull { it.status == DownloadStatus.DOWNLOADING } ?: active.first()
+        val sumDl = active.sumOf { it.downloadedBytes }
+        val sumTotal = active.sumOf { it.totalBytes }
+        val percent = if (sumTotal > 0L) ((sumDl * 100L) / sumTotal).toInt().coerceIn(0, 100) else -1
+        val dlMb = sumDl / (1024 * 1024)
+        val totalMb = sumTotal / (1024 * 1024)
+        val title = if (active.size > 1) {
+            "ダウンロード中 (${active.size}件) · ${current.title}"
+        } else {
+            "ダウンロード中 · ${current.title}"
+        }
+        val text = if (sumTotal > 0L) {
+            "${current.label} — $dlMb MB / $totalMb MB ($percent%)"
+        } else {
+            "${current.label} — $dlMb MB"
+        }
+        DownloadForegroundService.updateProgress(context, title, text, percent)
     }
 
     private fun updateTask(id: String, transform: (DownloadTaskState) -> DownloadTaskState) {

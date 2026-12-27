@@ -1,20 +1,27 @@
 package io.github.tokumeiesu.expressllama.ui.screens
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -22,10 +29,14 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -34,22 +45,29 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.tokumeiesu.expressllama.BuildConfig
 import io.github.tokumeiesu.expressllama.core.model.BackendType
+import io.github.tokumeiesu.expressllama.core.model.EngineCapabilities
 import io.github.tokumeiesu.expressllama.core.model.HardwareProfile
-import io.github.tokumeiesu.expressllama.core.model.SpeculativeMode
+import io.github.tokumeiesu.expressllama.core.model.ModelAsset
+import io.github.tokumeiesu.expressllama.core.model.ModelLaunchOverrides
 import io.github.tokumeiesu.expressllama.core.runtime.InstalledEngine
 import io.github.tokumeiesu.expressllama.core.updater.AvailableUpdate
 import io.github.tokumeiesu.expressllama.data.AppSettings
 import io.github.tokumeiesu.expressllama.ui.MainViewModel
 import io.github.tokumeiesu.expressllama.ui.formatBytes
+import java.util.Locale
+import kotlin.math.roundToInt
 
 @Composable
 fun SettingsScreen(
     settings: AppSettings,
+    models: List<ModelAsset>,
     hardware: HardwareProfile,
     installedEngines: List<InstalledEngine>,
+    engineCapabilities: EngineCapabilities,
     updates: List<AvailableUpdate>,
     viewModel: MainViewModel,
 ) {
@@ -91,6 +109,13 @@ fun SettingsScreen(
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.secondary,
                     )
+                    if (engineCapabilities.isProbed) {
+                        Text(
+                            "エンジン検出機能: ${engineCapabilities.displaySummary()} (${engineCapabilities.supportedFlags.size} flags)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                     if (installedEngines.isEmpty()) {
                         Text(
                             "エンジン Plugin APK がまだ未インストールです。下の「更新を確認」から導入してください。",
@@ -122,7 +147,7 @@ fun SettingsScreen(
                         }
                     }
                     OutlinedButton(onClick = { viewModel.refreshSidecarIndexFromGitHub() }, modifier = Modifier.fillMaxWidth()) {
-                        Text("DFlash / MTP サイドカー索引を最新化")
+                        Text("エンジン機能定義・索引を最新化")
                     }
                     OutlinedTextField(
                         value = githubRepoInput,
@@ -240,13 +265,22 @@ fun SettingsScreen(
             }
         }
 
-        // Optional acceleration overrides
+        // Optional acceleration overrides (speculative modes come dynamically from llama-server --help!)
         item {
+            val dynamicSpecChoices = remember(engineCapabilities.speculativeTypes) {
+                buildList {
+                    add("auto" to "AUTO")
+                    add("none" to "NONE")
+                    engineCapabilities.speculativeTypes
+                        .filter { it != "none" }
+                        .forEach { st -> add(st to EngineCapabilities.formatSpecDisplayName(st)) }
+                }
+            }
             ElevatedCard(shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("アクセラレーション既定値（任意）", style = MaterialTheme.typography.titleMedium)
                     Text(
-                        "通常は「AUTO」のままにすると、Hexagon NPU / Adreno OpenCL / Vulkan (Mali含む) と DFlash2 / DFlash / MTP を自動選択します。",
+                        "通常は「AUTO」のままにすると、端末と導入済みエンジン（${engineCapabilities.displaySummary()}）から最適な構成を自動選択します。",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -259,12 +293,13 @@ fun SettingsScreen(
                             )
                         }
                     }
+                    Text("投機デコード方式（エンジン検出リスト）", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        SpeculativeMode.entries.forEach { sm ->
+                        dynamicSpecChoices.forEach { (id, label) ->
                             FilterChip(
-                                selected = settings.defaultSpeculative == sm,
-                                onClick = { viewModel.updateSettings { it.copy(defaultSpeculative = sm) } },
-                                label = { Text(sm.name) },
+                                selected = settings.defaultSpeculativeTypeId == id,
+                                onClick = { viewModel.updateSettings { it.copy(defaultSpeculativeTypeId = id) } },
+                                label = { Text(label) },
                             )
                         }
                     }
@@ -272,49 +307,183 @@ fun SettingsScreen(
             }
         }
 
-        // System prompt & generation parameters
+        // System prompt & per-model generation parameters (with slider bounded by model max context length!)
         item {
             var sysPromptInput by remember(settings.systemPrompt) { mutableStateOf(settings.systemPrompt) }
-            var tempInput by remember(settings.temperature) { mutableStateOf(settings.temperature) }
-            var maxTokensInput by remember(settings.maxTokens) { mutableStateOf(settings.maxTokens.toString()) }
+            var selectedModelId by remember(models, settings.activeModelId) {
+                mutableStateOf(
+                    when {
+                        settings.activeModelId != null && models.any { it.id == settings.activeModelId } -> settings.activeModelId
+                        models.isNotEmpty() -> models.first().id
+                        else -> null
+                    },
+                )
+            }
+            var modelMenuExpanded by remember { mutableStateOf(false) }
+            val selectedModel = models.firstOrNull { it.id == selectedModelId }
+            val perModelOverride = selectedModel?.id?.let { settings.modelOverrides[it] } ?: ModelLaunchOverrides()
+            val sliderMax = viewModel.maxTokensLimitFor(selectedModel).coerceAtLeast(128)
+            val initialMaxTokens = if (selectedModel != null) {
+                (perModelOverride.maxTokens.takeIf { it > 0 } ?: settings.maxTokens).coerceIn(64, sliderMax)
+            } else {
+                settings.maxTokens.coerceIn(64, sliderMax)
+            }
+            val initialTemp = if (selectedModel != null) {
+                perModelOverride.temperature ?: settings.temperature
+            } else {
+                settings.temperature
+            }
+
+            var tempSlider by remember(selectedModelId, initialTemp) { mutableFloatStateOf(initialTemp) }
+            var maxTokensSlider by remember(selectedModelId, initialMaxTokens, sliderMax) {
+                mutableFloatStateOf(initialMaxTokens.toFloat())
+            }
+
+            LaunchedEffect(sliderMax) {
+                if (maxTokensSlider > sliderMax.toFloat()) {
+                    maxTokensSlider = sliderMax.toFloat()
+                }
+            }
 
             ElevatedCard(shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("生成パラメータ・システムプロンプト", style = MaterialTheme.typography.titleMedium)
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("生成パラメータ・モデル別設定", style = MaterialTheme.typography.titleMedium)
+
+                    Box(modifier = Modifier.fillMaxWidth()) {
+                        Surface(
+                            onClick = { modelMenuExpanded = true },
+                            shape = RoundedCornerShape(16.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = if (selectedModel != null) "対象モデル" else "対象範囲",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    Text(
+                                        text = selectedModel?.displayName ?: "全体既定（モデル未導入）",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                Spacer(Modifier.width(8.dp))
+                                Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = "モデル選択")
+                            }
+                        }
+                        DropdownMenu(
+                            expanded = modelMenuExpanded,
+                            onDismissRequest = { modelMenuExpanded = false },
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("全体既定（全モデル共通）") },
+                                onClick = {
+                                    selectedModelId = null
+                                    modelMenuExpanded = false
+                                },
+                            )
+                            models.forEach { m ->
+                                val cap = viewModel.maxTokensLimitFor(m)
+                                DropdownMenuItem(
+                                    text = { Text("${m.displayName} (上限 ${"%,d".format(Locale.US, cap)})") },
+                                    onClick = {
+                                        selectedModelId = m.id
+                                        modelMenuExpanded = false
+                                    },
+                                )
+                            }
+                        }
+                    }
+
+                    val snappedMaxTokens = snapTokens(maxTokensSlider, sliderMax)
+                    Text(
+                        text = buildString {
+                            append("最大出力トークン数: ${"%,d".format(Locale.US, snappedMaxTokens)} / ${"%,d".format(Locale.US, sliderMax)}")
+                            if (selectedModel != null && selectedModel.maxContextLength <= 0) {
+                                append(" (GGUF上限未記載のため既定上限)")
+                            }
+                        },
+                        style = MaterialTheme.typography.labelLarge,
+                    )
+                    Slider(
+                        value = maxTokensSlider.coerceIn(64f, sliderMax.toFloat()),
+                        onValueChange = { maxTokensSlider = it },
+                        valueRange = 64f..sliderMax.toFloat(),
+                    )
+                    if (selectedModel != null) {
+                        val runtimeCtx = viewModel.previewConfigFor(selectedModel)?.contextSize
+                        if (runtimeCtx != null && snappedMaxTokens > runtimeCtx) {
+                            Text(
+                                "注意: 現在の実行コンテキスト長 (-c ${"%,d".format(Locale.US, runtimeCtx)}) を超える分は推論時に上限で収まります。",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.tertiary,
+                            )
+                        }
+                    }
+
+                    Text("Temperature: ${"%.2f".format(Locale.US, tempSlider)}", style = MaterialTheme.typography.labelLarge)
+                    Slider(
+                        value = tempSlider,
+                        onValueChange = { tempSlider = it },
+                        valueRange = 0f..1.5f,
+                    )
+
                     OutlinedTextField(
                         value = sysPromptInput,
                         onValueChange = { sysPromptInput = it },
-                        label = { Text("システムプロンプト") },
+                        label = { Text("システムプロンプト（共通）") },
                         minLines = 2,
                         maxLines = 4,
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    Text("Temperature: ${"%.2f".format(tempInput)}", style = MaterialTheme.typography.labelLarge)
-                    androidx.compose.material3.Slider(
-                        value = tempInput,
-                        onValueChange = { tempInput = it },
-                        valueRange = 0f..1.5f,
-                    )
-                    OutlinedTextField(
-                        value = maxTokensInput,
-                        onValueChange = { maxTokensInput = it.filter { ch -> ch.isDigit() } },
-                        label = { Text("最大出力トークン数") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedButton(
-                        onClick = {
-                            viewModel.updateSettings {
-                                it.copy(
-                                    systemPrompt = sysPromptInput,
-                                    temperature = tempInput,
-                                    maxTokens = maxTokensInput.toIntOrNull()?.coerceIn(64, 16384) ?: 2048,
-                                )
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = {
+                                if (selectedModel != null) {
+                                    viewModel.saveModelOverride(
+                                        selectedModel.id,
+                                        perModelOverride.copy(
+                                            maxTokens = snappedMaxTokens,
+                                            temperature = tempSlider,
+                                        ),
+                                    )
+                                    viewModel.updateSettings { it.copy(systemPrompt = sysPromptInput) }
+                                    viewModel.notify("${selectedModel.displayName} の生成設定を保存しました")
+                                } else {
+                                    viewModel.updateSettings {
+                                        it.copy(
+                                            systemPrompt = sysPromptInput,
+                                            temperature = tempSlider,
+                                            maxTokens = snappedMaxTokens,
+                                        )
+                                    }
+                                    viewModel.notify("全体既定の生成設定を保存しました")
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text(if (selectedModel != null) "このモデルの設定を保存" else "生成設定を保存")
+                        }
+                        if (selectedModel != null && (perModelOverride.maxTokens > 0 || perModelOverride.temperature != null)) {
+                            OutlinedButton(
+                                onClick = {
+                                    viewModel.saveModelOverride(
+                                        selectedModel.id,
+                                        perModelOverride.copy(maxTokens = 0, temperature = null),
+                                    )
+                                    viewModel.notify("全体既定値に戻しました")
+                                },
+                            ) {
+                                Text("既定に戻す")
                             }
-                            viewModel.notify("生成設定を保存しました")
-                        },
-                    ) {
-                        Text("生成設定を保存")
+                        }
                     }
                 }
             }
@@ -384,4 +553,14 @@ fun SettingsScreen(
             }
         }
     }
+}
+
+private fun snapTokens(raw: Float, maxCap: Int): Int {
+    val step = when {
+        maxCap >= 65536 -> 256
+        maxCap >= 16384 -> 128
+        else -> 64
+    }
+    val rounded = ((raw / step).roundToInt() * step).coerceIn(64, maxCap)
+    return if (raw >= maxCap - step / 2f) maxCap else rounded
 }

@@ -87,7 +87,8 @@ class HuggingFaceClientTest {
         )
         assertTrue(plan.sidecars.any { it.kind == SidecarKind.MMPROJ && it.selectedByDefault })
         val dflash2 = plan.sidecars.first { it.kind == SidecarKind.DRAFT_DFLASH2 }
-        assertTrue(dflash2.selectedByDefault)
+        assertFalse(dflash2.selectedByDefault)
+        assertTrue(dflash2.reason.contains("別リポジトリ"))
         assertEquals("Qwen3.5-9B-DFlash2-Q4_K_M.gguf", dflash2.file.path)
         assertFalse(plan.hasEmbeddedMtp)
     }

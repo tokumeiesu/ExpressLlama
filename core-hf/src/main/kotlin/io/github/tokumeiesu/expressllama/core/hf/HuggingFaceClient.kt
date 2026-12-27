@@ -1,6 +1,7 @@
 package io.github.tokumeiesu.expressllama.core.hf
 
 import io.github.tokumeiesu.expressllama.core.model.CompanionRule
+import io.github.tokumeiesu.expressllama.core.model.FeatureDefinition
 import io.github.tokumeiesu.expressllama.core.model.GgufHeaderReader
 import io.github.tokumeiesu.expressllama.core.model.GgufMetadata
 import io.github.tokumeiesu.expressllama.core.model.GgufQuantKind
@@ -46,6 +47,19 @@ data class HfModelSummary(
     val hintsVision: Boolean
         get() = tags.any { it.contains("vision", ignoreCase = true) || it.contains("image-text", ignoreCase = true) } ||
             id.contains("vl", ignoreCase = true) || id.contains("gemma-4", ignoreCase = true)
+
+    fun matchedBadges(features: List<FeatureDefinition>): List<String> {
+        val haystack = buildString {
+            append(id)
+            append(' ')
+            tags.forEach { append(it); append(' ') }
+        }
+        return features
+            .filter { it.showAsFilterChip && it.matchesText(haystack) }
+            .map { it.displayName }
+            .distinct()
+            .take(5)
+    }
 }
 
 @Serializable
@@ -94,8 +108,9 @@ data class ModelDownloadPlan(
 
 @Serializable
 data class SidecarIndex(
-    val schema: Int = 2,
+    val schema: Int = 3,
     val updatedAt: String = "",
+    val featureDefinitions: List<FeatureDefinition> = emptyList(),
     val companionRules: List<CompanionRule> = emptyList(),
     val entries: List<SidecarIndexEntry> = emptyList(),
 )
@@ -157,15 +172,29 @@ class HuggingFaceClient(
         query: String,
         filter: HfSearchFilter = HfSearchFilter.ALL,
         limit: Int = 30,
+    ): List<HfModelSummary> {
+        val token = when (filter) {
+            HfSearchFilter.ALL -> null
+            HfSearchFilter.UNSLOTH_DYNAMIC -> "UD"
+            HfSearchFilter.VISION -> "vision"
+            HfSearchFilter.MTP -> "MTP"
+            HfSearchFilter.DFLASH -> "DFlash"
+        }
+        return searchGgufModels(query = query, searchToken = token, limit = limit)
+    }
+
+    suspend fun searchGgufModels(
+        query: String,
+        searchToken: String?,
+        limit: Int = 30,
     ): List<HfModelSummary> = withContext(Dispatchers.IO) {
+        val q = query.trim()
+        val tok = searchToken?.trim().orEmpty()
         val searchTerm = buildString {
-            append(query.trim())
-            when (filter) {
-                HfSearchFilter.ALL -> Unit
-                HfSearchFilter.UNSLOTH_DYNAMIC -> if (!query.contains("UD", ignoreCase = true)) append(" UD")
-                HfSearchFilter.VISION -> if (!query.contains("VL", ignoreCase = true)) append(" vision")
-                HfSearchFilter.MTP -> if (!query.contains("mtp", ignoreCase = true)) append(" MTP")
-                HfSearchFilter.DFLASH -> if (!query.contains("dflash", ignoreCase = true)) append(" DFlash")
+            append(q)
+            if (tok.isNotEmpty() && !q.contains(tok, ignoreCase = true)) {
+                if (isNotEmpty()) append(' ')
+                append(tok)
             }
         }.trim()
 
@@ -485,14 +514,12 @@ class HuggingFaceClient(
                     val (candidateFiles, _) = fetchRepoDetails(item.repoId)
                     val picked = pickByPreferredPatterns(candidateFiles, item.preferredQuantPatterns)
                     if (picked != null && sidecars.none { it.kind == item.kind }) {
-                        val isTopPriority = item.kind == SidecarKind.DRAFT_DFLASH2 ||
-                            sidecars.none { it.kind == SidecarKind.DRAFT_DFLASH2 }
                         sidecars += ResolvedSidecar(
                             kind = item.kind,
                             repoId = item.repoId,
                             file = picked,
-                            selectedByDefault = isTopPriority,
-                            reason = item.notes.ifBlank { "既知の互換サイドカー (${item.repoId})" },
+                            selectedByDefault = false,
+                            reason = "別リポジトリ候補（互換性確認の上で任意選択） · ${item.notes.ifBlank { item.repoId }}",
                             label = StoragePaths.defaultLabelForSidecar(item.kind, picked.path.substringAfterLast('/')),
                         )
                     }
@@ -525,8 +552,8 @@ class HuggingFaceClient(
                                 kind = kind,
                                 repoId = matched.id,
                                 file = file,
-                                selectedByDefault = true,
-                                reason = "HF自動検出 (${matched.id})",
+                                selectedByDefault = false,
+                                reason = "別リポジトリ候補（互換性確認の上で任意選択） · ${matched.id}",
                                 label = StoragePaths.defaultLabelForSidecar(kind, file.path.substringAfterLast('/')),
                             )
                         }
@@ -535,20 +562,24 @@ class HuggingFaceClient(
             }
         }
 
-        // Stage 3: Ensure only the highest-priority speculative drafter defaults to ON,
-        // while mmproj and auxiliary companions preserve their own defaultSelected state.
+        // Stage 3: Only auto-select same-repository files for compatibility safety.
+        // Cross-repo suggestions remain listed and one-tap selectable, defaulting to OFF.
         val specPriority = listOf(
             SidecarKind.DRAFT_DFLASH2,
             SidecarKind.DRAFT_DFLASH,
             SidecarKind.DRAFT_DSPARK,
             SidecarKind.MTP_HEAD,
         )
-        val bestSpecKind = specPriority.firstOrNull { k -> sidecars.any { it.kind == k } }
+        val sameRepoBestSpecKind = specPriority.firstOrNull { k ->
+            sidecars.any { it.repoId == repoId && it.kind == k }
+        }
         val normalized = sidecars.map { sc ->
+            val isSameRepo = sc.repoId == repoId
             when {
+                !isSameRepo -> sc.copy(selectedByDefault = false)
                 sc.kind == SidecarKind.MMPROJ -> sc.copy(selectedByDefault = true)
                 embeddedMtp && sc.kind == SidecarKind.MTP_HEAD -> sc.copy(selectedByDefault = false)
-                sc.kind in specPriority -> sc.copy(selectedByDefault = sc.kind == bestSpecKind)
+                sc.kind in specPriority -> sc.copy(selectedByDefault = sc.kind == sameRepoBestSpecKind)
                 else -> sc
             }
         }
