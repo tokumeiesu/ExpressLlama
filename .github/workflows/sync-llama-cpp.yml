@@ -140,8 +140,13 @@ jobs:
         id: signer
         run: |
           APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)"
-          CERT_SHA="$("$APKSIGNER" verify --print-certs "dist/${{ steps.build.outputs.apk_name }}" \
-            | awk '/Signer #1 certificate SHA-256 digest:/ {print $NF}')"
+          VERIFY_OUT="$("$APKSIGNER" verify --print-certs "dist/${{ steps.build.outputs.apk_name }}" 2>&1)"
+          echo "$VERIFY_OUT"
+          CERT_SHA="$(echo "$VERIFY_OUT" | grep -i 'SHA-256 digest:' | head -n 1 | awk '{print $NF}')"
+          if [[ -z "$CERT_SHA" ]]; then
+            echo "ERROR: Could not extract APK signer SHA-256 from apksigner output." >&2
+            exit 1
+          fi
           echo "signer_sha256=$CERT_SHA" >> "$GITHUB_OUTPUT"
           echo "Signer SHA-256: $CERT_SHA"
 
@@ -165,9 +170,13 @@ jobs:
             FLAGS+=(--page-size-16k)
           fi
           python3 scripts/generate_manifest.py "${FLAGS[@]}"
-          gh release create "$REL_TAG" "dist/${APK_NAME}" "dist/manifest.json" \
-            --title "Snapdragon Engine ${TAG}" \
-            --notes "Automatic repackage of ggml-org/llama.cpp \`${TAG}\` (Hexagon HTP v73/v75/v79/v81 + Adreno OpenCL + ARM64 CPU)."
+          if gh release view "$REL_TAG" >/dev/null 2>&1; then
+            gh release upload "$REL_TAG" "dist/${APK_NAME}" "dist/manifest.json" --clobber
+          else
+            gh release create "$REL_TAG" "dist/${APK_NAME}" "dist/manifest.json" \
+              --title "Snapdragon Engine ${TAG}" \
+              --notes "Automatic repackage of ggml-org/llama.cpp \`${TAG}\` (Hexagon HTP v73/v75/v79/v81/v85 + Adreno OpenCL + ARM64 CPU)."
+          fi
           if gh release view engine-snapdragon-latest >/dev/null 2>&1; then
             gh release upload engine-snapdragon-latest "dist/manifest.json" --clobber
           else
@@ -251,8 +260,13 @@ jobs:
           APK_NAME="expressllama-engine-vulkan-${TAG}.apk"
           REL_TAG="engine-vulkan-${TAG}"
           APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)"
-          SIGNER_SHA="$("$APKSIGNER" verify --print-certs "dist/${APK_NAME}" \
-            | awk '/Signer #1 certificate SHA-256 digest:/ {print $NF}')"
+          VERIFY_OUT="$("$APKSIGNER" verify --print-certs "dist/${APK_NAME}" 2>&1)"
+          echo "$VERIFY_OUT"
+          SIGNER_SHA="$(echo "$VERIFY_OUT" | grep -i 'SHA-256 digest:' | head -n 1 | awk '{print $NF}')"
+          if [[ -z "$SIGNER_SHA" ]]; then
+            echo "ERROR: Could not extract Vulkan APK signer SHA-256 from apksigner output." >&2
+            exit 1
+          fi
           URL="https://github.com/${{ github.repository }}/releases/download/${REL_TAG}/${APK_NAME}"
           python3 scripts/generate_manifest.py \
             --manifest dist/manifest.json --kind engine-vulkan --apk "dist/${APK_NAME}" \
@@ -260,9 +274,13 @@ jobs:
             --signer-sha256 "$SIGNER_SHA" --channel nightly \
             --llama-tag "$TAG" --llama-build "$BUILD_NUM" --page-size-16k \
             --notes "Cross-compiled ggml-org/llama.cpp ${TAG} with Vulkan (ARM Mali / Immortalis / Adreno / Tensor) + CPU"
-          gh release create "$REL_TAG" "dist/${APK_NAME}" "dist/manifest.json" \
-            --title "Vulkan Engine ${TAG} (Mali / Adreno / Tensor)" \
-            --notes "Vulkan + ARM64 CPU engine plugin built from ggml-org/llama.cpp \`${TAG}\` using LunarG Vulkan SDK glslc."
+          if gh release view "$REL_TAG" >/dev/null 2>&1; then
+            gh release upload "$REL_TAG" "dist/${APK_NAME}" "dist/manifest.json" --clobber
+          else
+            gh release create "$REL_TAG" "dist/${APK_NAME}" "dist/manifest.json" \
+              --title "Vulkan Engine ${TAG} (Mali / Adreno / Tensor)" \
+              --notes "Vulkan + ARM64 CPU engine plugin built from ggml-org/llama.cpp \`${TAG}\` using LunarG Vulkan SDK glslc."
+          fi
           if gh release view engine-vulkan-latest >/dev/null 2>&1; then
             gh release upload engine-vulkan-latest "dist/manifest.json" --clobber
           else

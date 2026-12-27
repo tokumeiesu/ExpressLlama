@@ -37,15 +37,28 @@ echo "Using glslc: $GLSLC_BIN"
 BUILD_DIR="$(mktemp -d)"
 trap 'rm -rf "$BUILD_DIR"' EXIT
 
-HOST_EXTRA_ARGS=()
-if [[ -n "${VULKAN_SDK:-}" ]]; then
-  HOST_EXTRA_ARGS+=(
-    "-DVulkan_INCLUDE_DIR=${VULKAN_SDK}/include"
-    "-DVulkan_GLSLC_EXECUTABLE=${GLSLC_BIN}"
-  )
-else
-  HOST_EXTRA_ARGS+=("-DVulkan_GLSLC_EXECUTABLE=${GLSLC_BIN}")
+# Stage header-only Khronos Vulkan headers (vulkan/ and vk_video/) from LunarG SDK / system
+# without putting /usr/include on the Android NDK include path (which would shadow bionic headers).
+VK_INC_STAGE="$BUILD_DIR/vk-include"
+mkdir -p "$VK_INC_STAGE"
+for src_inc in "${VULKAN_SDK:-}/include" "/usr/include"; do
+  if [[ -d "$src_inc/vulkan" && -f "$src_inc/vulkan/vulkan.hpp" ]]; then
+    cp -r "$src_inc/vulkan" "$VK_INC_STAGE/"
+    [[ -d "$src_inc/vk_video" ]] && cp -r "$src_inc/vk_video" "$VK_INC_STAGE/"
+    echo "Staged Vulkan-Hpp headers from $src_inc into $VK_INC_STAGE"
+    break
+  fi
+done
+if [[ ! -f "$VK_INC_STAGE/vulkan/vulkan.hpp" ]]; then
+  echo "ERROR: vulkan/vulkan.hpp not found in VULKAN_SDK or /usr/include." >&2
+  exit 1
 fi
+
+HOST_EXTRA_ARGS=(
+  "-DVulkan_INCLUDE_DIR=${VK_INC_STAGE}"
+  "-DVulkan_GLSLC_EXECUTABLE=${GLSLC_BIN}"
+  "-DCMAKE_CXX_FLAGS=-I${VK_INC_STAGE}"
+)
 
 # Note: GGML_BACKEND_DL=ON + GGML_CPU_ALL_VARIANTS=ON keeps ARM64 CPU SIMD kernels
 # (dotprod, i8mm, sme2) alongside libggml-vulkan.so for seamless runtime fallback.

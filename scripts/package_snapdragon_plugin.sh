@@ -67,8 +67,8 @@ if command -v readelf >/dev/null 2>&1; then
       echo "  [DSP/non-AArch64] $(basename "$f") ($MACHINE)"
       continue
     fi
-    MIN_ALIGN="$(readelf -l "$f" 2>/dev/null | awk '/LOAD/ {print $NF}' | head -n 1 || true)"
-    if [[ -n "$MIN_ALIGN" ]]; then
+    MIN_ALIGN="$(readelf -lW "$f" 2>/dev/null | awk '$1 == "LOAD" {print $NF}' | while read -r a; do [[ "$a" == 0x* ]] && printf '%d %s\n' "$((a))" "$a"; done | sort -n | head -n 1 | awk '{print $2}' || true)"
+    if [[ -n "$MIN_ALIGN" && "$MIN_ALIGN" == 0x* ]]; then
       ALIGN_DEC=$((MIN_ALIGN))
       if (( ALIGN_DEC < 16384 )); then
         echo "  [WARN 4KB] $(basename "$f") LOAD align=$MIN_ALIGN (< 0x4000)"
@@ -88,7 +88,7 @@ if command -v readelf >/dev/null 2>&1; then
 fi
 
 # Sanity check HTP skeleton presence for Snapdragon 8 Elite (v79) and siblings.
-for arch in v73 v75 v79 v81; do
+for arch in v73 v75 v79 v81 v85; do
   if [[ -f "$OUT_DIR/libggml-htp-${arch}.so" ]]; then
     echo "Found Hexagon HTP skeleton: libggml-htp-${arch}.so"
   else
