@@ -175,14 +175,16 @@ jobs:
           else
             gh release create "$REL_TAG" "dist/${APK_NAME}" "dist/manifest.json" \
               --title "Snapdragon Engine ${TAG}" \
-              --notes "Automatic repackage of ggml-org/llama.cpp \`${TAG}\` (Hexagon HTP v73/v75/v79/v81/v85 + Adreno OpenCL + ARM64 CPU)."
+              --notes "Automatic repackage of ggml-org/llama.cpp \`${TAG}\` (Hexagon HTP v73/v75/v79/v81/v85 + Adreno OpenCL + ARM64 CPU)." \
+              --prerelease
           fi
           if gh release view engine-snapdragon-latest >/dev/null 2>&1; then
             gh release upload engine-snapdragon-latest "dist/manifest.json" --clobber
           else
             gh release create engine-snapdragon-latest "dist/manifest.json" \
               --title "Latest Snapdragon Engine Manifest" \
-              --notes "Rolling manifest pointing to the newest Snapdragon engine plugin APK."
+              --notes "Rolling manifest pointing to the newest Snapdragon engine plugin APK." \
+              --prerelease
           fi
 
   engine-vulkan:
@@ -279,12 +281,14 @@ jobs:
           else
             gh release create "$REL_TAG" "dist/${APK_NAME}" "dist/manifest.json" \
               --title "Vulkan Engine ${TAG} (Mali / Adreno / Tensor)" \
-              --notes "Vulkan + ARM64 CPU engine plugin built from ggml-org/llama.cpp \`${TAG}\` using LunarG Vulkan SDK glslc."
+              --notes "Vulkan + ARM64 CPU engine plugin built from ggml-org/llama.cpp \`${TAG}\` using LunarG Vulkan SDK glslc." \
+              --prerelease
           fi
           if gh release view engine-vulkan-latest >/dev/null 2>&1; then
             gh release upload engine-vulkan-latest "dist/manifest.json" --clobber
           else
             gh release create engine-vulkan-latest "dist/manifest.json" \
               --title "Latest Vulkan Engine Manifest" \
-              --notes "Rolling manifest pointing to the newest Vulkan engine plugin APK (Mali / Immortalis / Adreno / Tensor)."
+              --notes "Rolling manifest pointing to the newest Vulkan engine plugin APK (Mali / Immortalis / Adreno / Tensor)." \
+              --prerelease
           fi

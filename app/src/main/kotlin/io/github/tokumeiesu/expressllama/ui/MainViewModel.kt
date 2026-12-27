@@ -720,7 +720,7 @@ class MainViewModel @Inject constructor(
             val preferredVariant = _hardware.value.preferredEngineVariant
             val installedBuild = pluginLocator.find(preferredVariant)?.llamaBuild ?: 0
             val urls = listOf(
-                "https://github.com/$repo/releases/latest/download/manifest.json",
+                "https://github.com/$repo/releases/download/app-latest/manifest.json",
                 "https://github.com/$repo/releases/download/engine-${preferredVariant.id}-latest/manifest.json",
             )
             val updates = updater.fetchUpdates(

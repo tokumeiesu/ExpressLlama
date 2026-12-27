@@ -42,7 +42,7 @@ class UpdateCheckWorker(
         val repo = settings.githubRepo.trim().ifBlank { BuildConfig.DEFAULT_GITHUB_REPO }
 
         val urls = listOf(
-            "https://github.com/$repo/releases/latest/download/manifest.json",
+            "https://github.com/$repo/releases/download/app-latest/manifest.json",
             "https://github.com/$repo/releases/download/engine-${preferredVariant.id}-latest/manifest.json",
         )
         val updates = GitHubSelfUpdater(applicationContext).fetchUpdates(
