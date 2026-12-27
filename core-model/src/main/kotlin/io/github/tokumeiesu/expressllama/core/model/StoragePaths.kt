@@ -57,16 +57,127 @@ object StoragePaths {
         }
     }
 
-    fun classifySidecarFileName(fileName: String): SidecarKind? {
+    data class CompanionMatch(
+        val kind: SidecarKind,
+        val cliFlag: String? = null,
+        val scaledCliFlag: String? = null,
+        val supportsScaling: Boolean = false,
+        val commaSeparated: Boolean = false,
+        val defaultSelected: Boolean = false,
+        val label: String = "",
+        val description: String = "",
+    )
+
+    private val LORA_REGEX = Regex("""(?i)(^|[-_./])(repair[-_]?lora|lora|adapter)([-_./]|\.gguf$)""")
+    private val CVEC_REGEX = Regex("""(?i)(control[-_]?vector|cvec|steering[-_]?vec)""")
+    private val VOCODER_REGEX = Regex("""(?i)(vocoder|wavtokenizer)""")
+    private val MTP_REGEX = Regex("""(?i)(^mtp[-_]|[-_]mtp[-_]|[-_]mtp\.gguf$|mtp[-_]?head)""")
+
+    fun classifyCompanion(
+        fileName: String,
+        extraRules: List<CompanionRule> = emptyList(),
+    ): CompanionMatch? {
         val lower = fileName.lowercase()
         if (!lower.endsWith(".gguf")) return null
+
+        // Check dynamically updated rules from sidecar-index.json first so new formats override cleanly.
+        for (rule in extraRules) {
+            val matched = runCatching { Regex(rule.filePattern).containsMatchIn(fileName) }.getOrDefault(false)
+            if (matched) {
+                return CompanionMatch(
+                    kind = rule.kind,
+                    cliFlag = rule.cliFlag,
+                    scaledCliFlag = rule.scaledCliFlag,
+                    supportsScaling = rule.supportsScaling,
+                    commaSeparated = rule.commaSeparated,
+                    defaultSelected = rule.defaultSelected,
+                    label = rule.label,
+                    description = rule.description,
+                )
+            }
+        }
+
         return when {
-            lower.contains("mmproj") -> SidecarKind.MMPROJ
-            lower.contains("dflash2") || lower.contains("dflash-2") -> SidecarKind.DRAFT_DFLASH2
-            lower.contains("dspark") -> SidecarKind.DRAFT_DSPARK
-            lower.contains("dflash") -> SidecarKind.DRAFT_DFLASH
-            lower.startsWith("mtp-") || lower.contains("-mtp-") || lower.endsWith("-mtp.gguf") || lower.contains("mtp_head") -> SidecarKind.MTP_HEAD
+            lower.contains("mmproj") -> CompanionMatch(
+                kind = SidecarKind.MMPROJ,
+                cliFlag = "--mmproj",
+                defaultSelected = true,
+                label = "Vision / Audio (mmproj)",
+                description = "マルチモーダル用プロジェクタ",
+            )
+            lower.contains("dflash2") || lower.contains("dflash-2") -> CompanionMatch(
+                kind = SidecarKind.DRAFT_DFLASH2,
+                defaultSelected = true,
+                label = "DFlash2 ドラフト",
+                description = "投機デコード（DFlash2）",
+            )
+            lower.contains("dspark") -> CompanionMatch(
+                kind = SidecarKind.DRAFT_DSPARK,
+                defaultSelected = true,
+                label = "DSpark ドラフト",
+                description = "投機デコード（DSpark）",
+            )
+            lower.contains("dflash") -> CompanionMatch(
+                kind = SidecarKind.DRAFT_DFLASH,
+                defaultSelected = true,
+                label = "DFlash ドラフト",
+                description = "投機デコード（DFlash）",
+            )
+            MTP_REGEX.containsMatchIn(lower) -> CompanionMatch(
+                kind = SidecarKind.MTP_HEAD,
+                defaultSelected = true,
+                label = "MTP ヘッド",
+                description = "マルチトークン予測ヘッド",
+            )
+            LORA_REGEX.containsMatchIn(lower) -> {
+                val isRepair = lower.contains("repair")
+                CompanionMatch(
+                    kind = SidecarKind.LORA_ADAPTER,
+                    cliFlag = "--lora",
+                    scaledCliFlag = "--lora-scaled",
+                    supportsScaling = true,
+                    commaSeparated = true,
+                    defaultSelected = isRepair,
+                    label = if (isRepair) "Repair LoRA アダプタ" else "LoRA アダプタ",
+                    description = if (isRepair) "量子化補正・修復用 LoRA（--lora 対応）" else "追加 LoRA アダプタ（複数適用・スケール可）",
+                )
+            }
+            CVEC_REGEX.containsMatchIn(lower) -> CompanionMatch(
+                kind = SidecarKind.CONTROL_VECTOR,
+                cliFlag = "--control-vector",
+                scaledCliFlag = "--control-vector-scaled",
+                supportsScaling = true,
+                commaSeparated = true,
+                defaultSelected = false,
+                label = "Control Vector",
+                description = "制御ベクトル（--control-vector 対応）",
+            )
+            VOCODER_REGEX.containsMatchIn(lower) -> CompanionMatch(
+                kind = SidecarKind.VOCODER,
+                cliFlag = "--model-vocoder",
+                defaultSelected = false,
+                label = "Vocoder / 音声モデル",
+                description = "音声合成用ボコーダ",
+            )
             else -> null
         }
+    }
+
+    fun classifySidecarFileName(
+        fileName: String,
+        extraRules: List<CompanionRule> = emptyList(),
+    ): SidecarKind? = classifyCompanion(fileName, extraRules)?.kind
+
+    fun defaultLabelForSidecar(kind: SidecarKind, fileName: String = ""): String = when (kind) {
+        SidecarKind.MMPROJ -> "Vision / Audio (mmproj)"
+        SidecarKind.DRAFT_DFLASH2 -> "DFlash2 ドラフト"
+        SidecarKind.DRAFT_DFLASH -> "DFlash ドラフト"
+        SidecarKind.DRAFT_DSPARK -> "DSpark ドラフト"
+        SidecarKind.MTP_HEAD -> "MTP ヘッド"
+        SidecarKind.DRAFT_SIMPLE -> "ドラフトモデル"
+        SidecarKind.LORA_ADAPTER -> if (fileName.contains("repair", ignoreCase = true)) "Repair LoRA アダプタ" else "LoRA アダプタ"
+        SidecarKind.CONTROL_VECTOR -> "Control Vector"
+        SidecarKind.VOCODER -> "Vocoder"
+        SidecarKind.OTHER_COMPANION -> "追加ファイル"
     }
 }

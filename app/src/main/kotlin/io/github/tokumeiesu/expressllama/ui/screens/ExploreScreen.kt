@@ -11,6 +11,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -20,12 +22,16 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Extension
+import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ElevatedCard
@@ -47,10 +53,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import io.github.tokumeiesu.expressllama.core.hf.HfModelSummary
 import io.github.tokumeiesu.expressllama.core.hf.HfSearchFilter
+import io.github.tokumeiesu.expressllama.core.hf.ResolvedSidecar
+import io.github.tokumeiesu.expressllama.core.model.EngineCapabilities
 import io.github.tokumeiesu.expressllama.core.model.HardwareProfile
 import io.github.tokumeiesu.expressllama.core.model.RamFitLevel
 import io.github.tokumeiesu.expressllama.core.model.SidecarKind
+import io.github.tokumeiesu.expressllama.core.model.StoragePaths
+import io.github.tokumeiesu.expressllama.ui.ExploreSheetState
 import io.github.tokumeiesu.expressllama.ui.MainViewModel
 import io.github.tokumeiesu.expressllama.ui.formatBytes
 
@@ -58,11 +69,12 @@ import io.github.tokumeiesu.expressllama.ui.formatBytes
 fun ExploreScreen(
     query: String,
     filter: HfSearchFilter,
-    results: List<io.github.tokumeiesu.expressllama.core.hf.HfModelSummary>,
+    results: List<HfModelSummary>,
     isSearching: Boolean,
     hardware: HardwareProfile,
+    engineCapabilities: EngineCapabilities,
     modelsDir: String,
-    exploreSheet: io.github.tokumeiesu.expressllama.ui.ExploreSheetState?,
+    exploreSheet: ExploreSheetState?,
     viewModel: MainViewModel,
 ) {
     LaunchedEffect(Unit) {
@@ -70,13 +82,13 @@ fun ExploreScreen(
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
+        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
             Text("Hugging Face モデル検索", style = MaterialTheme.typography.headlineSmall)
             Spacer(Modifier.height(10.dp))
             OutlinedTextField(
                 value = query,
                 onValueChange = { viewModel.updateHfQuery(it) },
-                placeholder = { Text("Qwen3.5 / Gemma 4 / UD-Q4_K_XL など") },
+                placeholder = { Text("Qwen4 / Gemma 4 / UD-Q4_K_XL など") },
                 singleLine = true,
                 shape = RoundedCornerShape(24.dp),
                 trailingIcon = {
@@ -155,7 +167,10 @@ fun ExploreScreen(
         ) {
             Column(
                 modifier = Modifier
+                    .verticalScroll(rememberScrollState())
                     .padding(horizontal = 20.dp)
+                    .navigationBarsPadding()
+                    .imePadding()
                     .padding(bottom = 28.dp),
             ) {
                 Text(exploreSheet.repoId, style = MaterialTheme.typography.titleLarge)
@@ -179,6 +194,37 @@ fun ExploreScreen(
                         color = MaterialTheme.colorScheme.error,
                     )
 
+                    exploreSheet.bundles.isEmpty() && exploreSheet.companionOnlyItems.isNotEmpty() -> {
+                        Text(
+                            "アダプタ / 追加ファイル単体リポジトリ",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        exploreSheet.companionOnlyItems.forEach { sc ->
+                            CompanionDownloadRow(
+                                sc = sc,
+                                checked = sc.file.downloadUrl in exploreSheet.selectedSidecarPaths,
+                                supported = engineCapabilities.supportsSidecar(sc.kind, sc.cliFlag),
+                                onToggle = { viewModel.toggleExploreSidecar(sc) },
+                            )
+                        }
+                        Spacer(Modifier.height(16.dp))
+                        val totalBytes = exploreSheet.companionOnlyItems
+                            .filter { it.file.downloadUrl in exploreSheet.selectedSidecarPaths }
+                            .sumOf { it.file.sizeBytes }
+                        Button(
+                            onClick = { viewModel.startSelectedDownload() },
+                            enabled = exploreSheet.selectedSidecarPaths.isNotEmpty(),
+                            shape = RoundedCornerShape(24.dp),
+                            modifier = Modifier.fillMaxWidth().height(52.dp),
+                        ) {
+                            Icon(Icons.Rounded.Download, null, Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("選択ファイルをダウンロード (${formatBytes(totalBytes)})")
+                        }
+                    }
+
                     else -> {
                         Text("量子化を選択", style = MaterialTheme.typography.labelLarge)
                         Spacer(Modifier.height(6.dp))
@@ -187,10 +233,11 @@ fun ExploreScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             exploreSheet.bundles.forEach { bundle ->
+                                val shardSuffix = if (bundle.shardFiles.size > 1) " · ${bundle.shardFiles.size}分割" else ""
                                 FilterChip(
                                     selected = exploreSheet.selectedBundle?.primaryFile?.path == bundle.primaryFile.path,
                                     onClick = { viewModel.selectExploreBundle(bundle) },
-                                    label = { Text("${bundle.quantLabel} (${formatBytes(bundle.totalSizeBytes)})") },
+                                    label = { Text("${bundle.quantLabel} (${formatBytes(bundle.totalSizeBytes)}$shardSuffix)") },
                                 )
                             }
                         }
@@ -214,13 +261,13 @@ fun ExploreScreen(
                         HorizontalDivider()
                         Spacer(Modifier.height(10.dp))
 
-                        Text("自動検出された同時ダウンロード", style = MaterialTheme.typography.labelLarge)
+                        Text("自動検出された同時ダウンロード・アダプタ", style = MaterialTheme.typography.labelLarge)
                         Spacer(Modifier.height(6.dp))
 
                         if (exploreSheet.isResolvingSidecars) {
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                 LoadingIndicator(modifier = Modifier.size(22.dp))
-                                Text("DFlash2 / DFlash / MTP / mmproj を探索中…", style = MaterialTheme.typography.bodyMedium)
+                                Text("DFlash2 / MTP / LoRA / Control Vector / mmproj を探索中…", style = MaterialTheme.typography.bodyMedium)
                             }
                         } else {
                             val plan = exploreSheet.downloadPlan
@@ -233,33 +280,18 @@ fun ExploreScreen(
                             }
                             if (plan != null && plan.sidecars.isEmpty() && !plan.hasEmbeddedMtp) {
                                 Text(
-                                    "追加のサイドカーは見つかりませんでした。",
+                                    "追加のサイドカー・アダプタは見つかりませんでした。",
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
                             plan?.sidecars?.forEach { sc ->
-                                val checked = sc.file.downloadUrl in exploreSheet.selectedSidecarPaths
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable { viewModel.toggleExploreSidecar(sc) }
-                                        .padding(vertical = 4.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Checkbox(checked = checked, onCheckedChange = { viewModel.toggleExploreSidecar(sc) })
-                                    Icon(
-                                        if (sc.kind == SidecarKind.MMPROJ) Icons.Rounded.Image else Icons.Rounded.AutoAwesome,
-                                        null,
-                                        Modifier.size(18.dp),
-                                        tint = MaterialTheme.colorScheme.primary,
-                                    )
-                                    Spacer(Modifier.width(8.dp))
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text("${sc.kind.name} · ${formatBytes(sc.file.sizeBytes)}", style = MaterialTheme.typography.labelLarge)
-                                        Text(sc.reason, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                    }
-                                }
+                                CompanionDownloadRow(
+                                    sc = sc,
+                                    checked = sc.file.downloadUrl in exploreSheet.selectedSidecarPaths,
+                                    supported = engineCapabilities.supportsSidecar(sc.kind, sc.cliFlag),
+                                    onToggle = { viewModel.toggleExploreSidecar(sc) },
+                                )
                             }
                         }
 
@@ -282,6 +314,62 @@ fun ExploreScreen(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun CompanionDownloadRow(
+    sc: ResolvedSidecar,
+    checked: Boolean,
+    supported: Boolean,
+    onToggle: () -> Unit,
+) {
+    val fileName = sc.file.path.substringAfterLast('/')
+    val icon = when (sc.kind) {
+        SidecarKind.MMPROJ -> Icons.Rounded.Image
+        SidecarKind.LORA_ADAPTER, SidecarKind.CONTROL_VECTOR -> Icons.Rounded.Tune
+        SidecarKind.VOCODER -> Icons.Rounded.GraphicEq
+        SidecarKind.OTHER_COMPANION -> Icons.Rounded.Extension
+        else -> Icons.Rounded.AutoAwesome
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onToggle() }
+            .padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Checkbox(checked = checked, onCheckedChange = { onToggle() })
+        Icon(
+            icon,
+            null,
+            Modifier.size(18.dp),
+            tint = if (supported) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.width(8.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = "${sc.label.ifBlank { StoragePaths.defaultLabelForSidecar(sc.kind, fileName) }} · ${formatBytes(sc.file.sizeBytes)}",
+                    style = MaterialTheme.typography.labelLarge,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                if (!supported) {
+                    MiniBadge("エンジン未対応")
+                } else if (!sc.cliFlag.isNullOrBlank()) {
+                    MiniBadge(sc.cliFlag!!)
+                }
+            }
+            Text(
+                text = "$fileName · ${sc.reason}",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
 }

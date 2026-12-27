@@ -10,6 +10,9 @@ data class GgufMetadata(
     val tensorCount: Long,
     val architecture: String? = null,
     val modelName: String? = null,
+    val generalType: String? = null,
+    val adapterType: String? = null,
+    val loraAlpha: Float? = null,
     val fileType: Int? = null,
     val nextnPredictLayers: Int = 0,
     val blockCount: Int = 0,
@@ -18,11 +21,32 @@ data class GgufMetadata(
     val hasDFlashKeys: Boolean = false,
     val hasDFlash2Selector: Boolean = false,
     val hasDSparkMarkovHead: Boolean = false,
+    val hasControlVectorKeys: Boolean = false,
     val hasPerLayerEmbeddingOrEngram: Boolean = false,
     val truncated: Boolean = false,
     val rawScalarStrings: Map<String, String> = emptyMap(),
 ) {
     val hasEmbeddedMtp: Boolean get() = nextnPredictLayers > 0
+
+    fun classifyCompanionFromMetadata(): SidecarKind? {
+        val gType = generalType?.lowercase().orEmpty()
+        val aType = adapterType?.lowercase().orEmpty()
+        val arch = architecture?.lowercase().orEmpty()
+        return when {
+            gType == "adapter" && aType.contains("control") -> SidecarKind.CONTROL_VECTOR
+            gType == "adapter" && (aType.contains("lora") || loraAlpha != null) -> SidecarKind.LORA_ADAPTER
+            gType == "adapter" -> SidecarKind.LORA_ADAPTER
+            aType.contains("lora") || loraAlpha != null -> SidecarKind.LORA_ADAPTER
+            aType.contains("control") || hasControlVectorKeys || arch == "controlvector" -> SidecarKind.CONTROL_VECTOR
+            gType == "mmproj" || arch == "clip" || arch == "mmproj" -> SidecarKind.MMPROJ
+            gType == "vocoder" || arch.contains("vocoder") -> SidecarKind.VOCODER
+            hasDFlash2Selector -> SidecarKind.DRAFT_DFLASH2
+            hasDSparkMarkovHead -> SidecarKind.DRAFT_DSPARK
+            hasDFlashKeys -> SidecarKind.DRAFT_DFLASH
+            gType.isNotEmpty() && gType != "model" -> SidecarKind.OTHER_COMPANION
+            else -> null
+        }
+    }
 }
 
 /**
@@ -71,6 +95,9 @@ object GgufHeaderReader {
 
         var architecture: String? = null
         var modelName: String? = null
+        var generalType: String? = null
+        var adapterType: String? = null
+        var loraAlpha: Float? = null
         var fileType: Int? = null
         var nextnPredictLayers = 0
         var blockCount = 0
@@ -79,6 +106,7 @@ object GgufHeaderReader {
         var hasDFlashKeys = false
         var hasDFlash2Selector = false
         var hasDSparkMarkovHead = false
+        var hasControlVectorKeys = false
         var hasPleOrEngram = false
         var truncated = false
         val scalars = mutableMapOf<String, String>()
@@ -99,6 +127,7 @@ object GgufHeaderReader {
             if (lowerKey.contains("dflash")) hasDFlashKeys = true
             if (lowerKey.contains("dflash2") || lowerKey.contains("candidate_selector")) hasDFlash2Selector = true
             if (lowerKey.contains("dspark") || lowerKey.contains("markov")) hasDSparkMarkovHead = true
+            if (lowerKey.contains("control_vector") || lowerKey.contains("controlvector")) hasControlVectorKeys = true
             if (lowerKey.contains("per_layer") || lowerKey.contains("engram")) hasPleOrEngram = true
 
             when (valueType) {
@@ -110,6 +139,8 @@ object GgufHeaderReader {
                     when (key) {
                         "general.architecture" -> architecture = value
                         "general.name" -> modelName = value
+                        "general.type" -> generalType = value
+                        "adapter.type" -> adapterType = value
                         "tokenizer.ggml.model" -> tokenizerModel = value
                     }
                     if (scalars.size < 64 && value.length <= 256) {
@@ -118,6 +149,17 @@ object GgufHeaderReader {
                     if (value.contains("dflash2", ignoreCase = true)) hasDFlash2Selector = true
                     if (value.contains("dflash", ignoreCase = true)) hasDFlashKeys = true
                     if (value.contains("dspark", ignoreCase = true)) hasDSparkMarkovHead = true
+                }
+
+                TYPE_FLOAT32 -> {
+                    if (buf.remaining() < 4) {
+                        truncated = true
+                        break
+                    }
+                    val v = buf.float
+                    if (lowerKey == "adapter.lora.alpha" || lowerKey == "adapter.lora_alpha") {
+                        loraAlpha = v
+                    }
                 }
 
                 TYPE_UINT32, TYPE_INT32 -> {
@@ -181,6 +223,9 @@ object GgufHeaderReader {
             tensorCount = tensorCount,
             architecture = architecture,
             modelName = modelName,
+            generalType = generalType,
+            adapterType = adapterType,
+            loraAlpha = loraAlpha,
             fileType = fileType,
             nextnPredictLayers = nextnPredictLayers,
             blockCount = blockCount,
@@ -189,6 +234,7 @@ object GgufHeaderReader {
             hasDFlashKeys = hasDFlashKeys,
             hasDFlash2Selector = hasDFlash2Selector,
             hasDSparkMarkovHead = hasDSparkMarkovHead,
+            hasControlVectorKeys = hasControlVectorKeys,
             hasPerLayerEmbeddingOrEngram = hasPleOrEngram,
             truncated = truncated,
             rawScalarStrings = scalars,

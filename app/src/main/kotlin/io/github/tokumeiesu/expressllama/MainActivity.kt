@@ -6,53 +6,91 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandHorizontally
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkHorizontally
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.MenuOpen
 import androidx.compose.material.icons.rounded.AutoAwesome
-import androidx.compose.material.icons.rounded.ChatBubble
+import androidx.compose.material.icons.rounded.ChatBubbleOutline
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.ModalDrawerSheet
+import androidx.compose.material3.ModalNavigationDrawer
+import androidx.compose.material3.NavigationDrawerItem
+import androidx.compose.material3.NavigationDrawerItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dagger.hilt.android.AndroidEntryPoint
+import io.github.tokumeiesu.expressllama.core.model.HardwareProfile
+import io.github.tokumeiesu.expressllama.core.runtime.InstalledEngine
+import io.github.tokumeiesu.expressllama.data.db.ConversationEntity
 import io.github.tokumeiesu.expressllama.ui.MainViewModel
 import io.github.tokumeiesu.expressllama.ui.screens.ChatScreen
 import io.github.tokumeiesu.expressllama.ui.screens.ExploreScreen
 import io.github.tokumeiesu.expressllama.ui.screens.LibraryScreen
 import io.github.tokumeiesu.expressllama.ui.screens.SettingsScreen
 import io.github.tokumeiesu.expressllama.ui.theme.ExpressLlamaTheme
+import kotlinx.coroutines.launch
 
 @AndroidEntryPoint
 class MainActivity : ComponentActivity() {
@@ -80,6 +118,7 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
     val settings by viewModel.settings.collectAsState()
     val hardware by viewModel.hardware.collectAsState()
     val engines by viewModel.installedEngines.collectAsState()
+    val capabilities by viewModel.engineCapabilities.collectAsState()
     val models by viewModel.models.collectAsState()
     val conversations by viewModel.conversations.collectAsState()
     val activeConversationId by viewModel.activeConversationId.collectAsState()
@@ -87,6 +126,7 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
     val telemetry by viewModel.telemetry.collectAsState()
     val messages by viewModel.messages.collectAsState()
     val pendingAttachment by viewModel.pendingAttachmentDataUrl.collectAsState()
+    val pendingFileAttachments by viewModel.pendingFileAttachments.collectAsState()
     val downloads by viewModel.downloads.collectAsState()
     val updates by viewModel.availableUpdates.collectAsState()
     val updateProgress by viewModel.updateProgress.collectAsState()
@@ -99,7 +139,10 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
     val statusMessage by viewModel.statusMessage.collectAsState()
 
     val snackbarHostState = remember { SnackbarHostState() }
+    val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
+    val scope = rememberCoroutineScope()
     var selectedTab by remember { mutableIntStateOf(0) }
+    var tabletSidebarOpen by remember { mutableStateOf(false) }
 
     LaunchedEffect(statusMessage) {
         statusMessage?.let {
@@ -108,112 +151,217 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
         }
     }
 
-    Scaffold(
-        snackbarHost = { SnackbarHost(snackbarHostState) },
-        bottomBar = {
-            NavigationBar {
-                NavigationBarItem(
-                    selected = selectedTab == 0,
-                    onClick = { selectedTab = 0 },
-                    icon = { Icon(Icons.Rounded.ChatBubble, null) },
-                    label = { Text("チャット") },
-                )
-                NavigationBarItem(
-                    selected = selectedTab == 1,
-                    onClick = { selectedTab = 1 },
-                    icon = { Icon(Icons.Rounded.AutoAwesome, null) },
-                    label = { Text("モデル検索") },
-                )
-                NavigationBarItem(
-                    selected = selectedTab == 2,
-                    onClick = { selectedTab = 2 },
-                    icon = { Icon(Icons.Rounded.Folder, null) },
-                    label = { Text("ライブラリ") },
-                )
-                NavigationBarItem(
-                    selected = selectedTab == 3,
-                    onClick = { selectedTab = 3 },
-                    icon = { Icon(Icons.Rounded.Settings, null) },
-                    label = { Text("設定") },
-                )
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val isWideScreen = maxWidth >= 720.dp
+
+        val openOrToggleSidebar: () -> Unit = {
+            if (isWideScreen) {
+                tabletSidebarOpen = !tabletSidebarOpen
+            } else {
+                scope.launch {
+                    if (drawerState.isClosed) drawerState.open() else drawerState.close()
+                }
             }
-        },
-    ) { padding ->
-        Column(modifier = Modifier.fillMaxSize().padding(padding)) {
-            // In-app update notification banner (app APK & llama.cpp engine plugin APK).
-            AnimatedVisibility(visible = updates.isNotEmpty()) {
-                val first = updates.firstOrNull() ?: return@AnimatedVisibility
-                Surface(
-                    shape = RoundedCornerShape(20.dp),
-                    color = MaterialTheme.colorScheme.tertiaryContainer,
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+        }
+
+        val closeSidebarIfOverlay: () -> Unit = {
+            if (!isWideScreen) {
+                scope.launch { drawerState.close() }
+            }
+        }
+
+        val sidebarContent: @Composable (onCollapse: () -> Unit) -> Unit = { onCollapse ->
+            ExpressLlamaSidebarContent(
+                selectedTab = selectedTab,
+                conversations = conversations,
+                activeConversationId = activeConversationId,
+                hardware = hardware,
+                installedEngines = engines,
+                onCollapse = onCollapse,
+                onNewChat = {
+                    viewModel.newChat()
+                    selectedTab = 0
+                    closeSidebarIfOverlay()
+                },
+                onSelectTab = { tab ->
+                    selectedTab = tab
+                    closeSidebarIfOverlay()
+                },
+                onSelectConversation = { convId ->
+                    viewModel.selectConversation(convId)
+                    selectedTab = 0
+                    closeSidebarIfOverlay()
+                },
+                onDeleteConversation = { viewModel.deleteConversation(it) },
+            )
+        }
+
+        val mainArea: @Composable (showMenuButton: Boolean) -> Unit = { showMenuButton ->
+            Scaffold(
+                snackbarHost = {
+                    SnackbarHost(
+                        hostState = snackbarHostState,
+                        modifier = Modifier.windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime)),
+                    )
+                },
+                // Top + horizontal bars only; bottom inset combines navigationBars U ime so the
+                // chat input pill always rides cleanly right above the soft keyboard with zero overlap.
+                contentWindowInsets = WindowInsets.systemBars.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
+            ) { padding ->
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(padding)
+                        .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime)),
                 ) {
-                    Column(modifier = Modifier.padding(12.dp)) {
+                    // Non-chat pages keep a minimal top header with the sidebar toggle button.
+                    if (selectedTab != 0) {
                         Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Icon(Icons.Rounded.SystemUpdate, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onTertiaryContainer)
-                            Text(
-                                "${first.label} ${first.versionName} が利用可能です",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = MaterialTheme.colorScheme.onTertiaryContainer,
-                                modifier = Modifier.weight(1f),
-                            )
-                            TextButton(onClick = { viewModel.dismissUpdateBanner() }) {
-                                Text("後で")
+                            if (showMenuButton) {
+                                FilledIconButton(
+                                    onClick = openOrToggleSidebar,
+                                    colors = IconButtonDefaults.filledIconButtonColors(
+                                        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                        contentColor = MaterialTheme.colorScheme.onSurface,
+                                    ),
+                                ) {
+                                    Icon(Icons.Rounded.Menu, contentDescription = "メニューを開く")
+                                }
                             }
-                            Button(onClick = { viewModel.startUpdate(first) }) {
-                                Text("更新")
+                            Text(
+                                text = when (selectedTab) {
+                                    1 -> "モデル検索"
+                                    2 -> "ライブラリ"
+                                    else -> "設定"
+                                },
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+
+                    // In-app update notification banner (app APK & llama.cpp engine plugin APK).
+                    AnimatedVisibility(visible = updates.isNotEmpty()) {
+                        val first = updates.firstOrNull() ?: return@AnimatedVisibility
+                        Surface(
+                            shape = RoundedCornerShape(20.dp),
+                            color = MaterialTheme.colorScheme.tertiaryContainer,
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+                        ) {
+                            Column(modifier = Modifier.padding(12.dp)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Icon(Icons.Rounded.SystemUpdate, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onTertiaryContainer)
+                                    Text(
+                                        "${first.label} ${first.versionName} が利用可能です",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    TextButton(onClick = { viewModel.dismissUpdateBanner() }) {
+                                        Text("後で")
+                                    }
+                                    Button(onClick = { viewModel.startUpdate(first) }) {
+                                        Text("更新")
+                                    }
+                                }
+                                updateProgress?.let { p ->
+                                    Spacer(Modifier.size(6.dp))
+                                    LinearWavyProgressIndicator(progress = { p }, modifier = Modifier.fillMaxWidth())
+                                }
                             }
                         }
-                        updateProgress?.let { p ->
-                            Spacer(Modifier.size(6.dp))
-                            LinearWavyProgressIndicator(progress = { p }, modifier = Modifier.fillMaxWidth())
+                    }
+
+                    Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                        when (selectedTab) {
+                            0 -> ChatScreen(
+                                models = models,
+                                activeModelId = settings.activeModelId,
+                                serverState = serverState,
+                                telemetry = telemetry,
+                                messages = messages,
+                                pendingAttachment = pendingAttachment,
+                                pendingFileAttachments = pendingFileAttachments,
+                                showMenuButton = showMenuButton,
+                                onOpenSidebar = openOrToggleSidebar,
+                                viewModel = viewModel,
+                                onNavigateExplore = { selectedTab = 1 },
+                            )
+                            1 -> ExploreScreen(
+                                query = hfQuery,
+                                filter = hfFilter,
+                                results = hfResults,
+                                isSearching = isSearchingHf,
+                                hardware = hardware,
+                                engineCapabilities = capabilities,
+                                modelsDir = settings.modelsDir,
+                                exploreSheet = exploreSheet,
+                                viewModel = viewModel,
+                            )
+                            2 -> LibraryScreen(
+                                models = models,
+                                downloads = downloads,
+                                settings = settings,
+                                engineCapabilities = capabilities,
+                                viewModel = viewModel,
+                                onLoaded = { selectedTab = 0 },
+                            )
+                            else -> SettingsScreen(
+                                settings = settings,
+                                hardware = hardware,
+                                installedEngines = engines,
+                                updates = updates,
+                                viewModel = viewModel,
+                            )
                         }
                     }
                 }
             }
+        }
 
-            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                when (selectedTab) {
-                    0 -> ChatScreen(
-                        models = models,
-                        activeModelId = settings.activeModelId,
-                        conversations = conversations,
-                        activeConversationId = activeConversationId,
-                        serverState = serverState,
-                        telemetry = telemetry,
-                        messages = messages,
-                        pendingAttachment = pendingAttachment,
-                        viewModel = viewModel,
-                        onNavigateExplore = { selectedTab = 1 },
-                    )
-                    1 -> ExploreScreen(
-                        query = hfQuery,
-                        filter = hfFilter,
-                        results = hfResults,
-                        isSearching = isSearchingHf,
-                        hardware = hardware,
-                        modelsDir = settings.modelsDir,
-                        exploreSheet = exploreSheet,
-                        viewModel = viewModel,
-                    )
-                    2 -> LibraryScreen(
-                        models = models,
-                        downloads = downloads,
-                        settings = settings,
-                        viewModel = viewModel,
-                        onLoaded = { selectedTab = 0 },
-                    )
-                    else -> SettingsScreen(
-                        settings = settings,
-                        hardware = hardware,
-                        installedEngines = engines,
-                        updates = updates,
-                        viewModel = viewModel,
-                    )
+        if (isWideScreen) {
+            Row(modifier = Modifier.fillMaxSize()) {
+                AnimatedVisibility(
+                    visible = tabletSidebarOpen,
+                    enter = expandHorizontally() + fadeIn(),
+                    exit = shrinkHorizontally() + fadeOut(),
+                ) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        modifier = Modifier
+                            .width(292.dp)
+                            .fillMaxHeight()
+                            .windowInsetsPadding(WindowInsets.systemBars.only(WindowInsetsSides.Vertical + WindowInsetsSides.Start)),
+                    ) {
+                        sidebarContent { tabletSidebarOpen = false }
+                    }
                 }
+                Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
+                    mainArea(!tabletSidebarOpen)
+                }
+            }
+        } else {
+            ModalNavigationDrawer(
+                drawerState = drawerState,
+                drawerContent = {
+                    ModalDrawerSheet(
+                        modifier = Modifier.width(292.dp),
+                        drawerContainerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                    ) {
+                        sidebarContent { scope.launch { drawerState.close() } }
+                    }
+                },
+            ) {
+                mainArea(true)
             }
         }
     }
@@ -239,5 +387,200 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
                 }
             },
         )
+    }
+}
+
+@Composable
+private fun ExpressLlamaSidebarContent(
+    selectedTab: Int,
+    conversations: List<ConversationEntity>,
+    activeConversationId: String?,
+    hardware: HardwareProfile,
+    installedEngines: List<InstalledEngine>,
+    onCollapse: () -> Unit,
+    onNewChat: () -> Unit,
+    onSelectTab: (Int) -> Unit,
+    onSelectConversation: (String) -> Unit,
+    onDeleteConversation: (String) -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                Icons.Rounded.AutoAwesome,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(22.dp),
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = "ExpressLlama",
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.weight(1f),
+            )
+            IconButton(onClick = onCollapse) {
+                Icon(Icons.AutoMirrored.Rounded.MenuOpen, contentDescription = "サイドバーを閉じる")
+            }
+        }
+
+        Spacer(Modifier.height(8.dp))
+
+        Surface(
+            onClick = onNewChat,
+            shape = RoundedCornerShape(24.dp),
+            color = MaterialTheme.colorScheme.primaryContainer,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(Icons.Rounded.EditNote, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimaryContainer)
+                Spacer(Modifier.width(12.dp))
+                Text(
+                    text = "チャットを新規作成",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                )
+            }
+        }
+
+        Spacer(Modifier.height(10.dp))
+
+        NavigationDrawerItem(
+            label = { Text("チャット") },
+            selected = selectedTab == 0,
+            onClick = { onSelectTab(0) },
+            icon = { Icon(Icons.Rounded.ChatBubbleOutline, null) },
+            colors = NavigationDrawerItemDefaults.colors(),
+        )
+        NavigationDrawerItem(
+            label = { Text("モデル検索") },
+            selected = selectedTab == 1,
+            onClick = { onSelectTab(1) },
+            icon = { Icon(Icons.Rounded.AutoAwesome, null) },
+            colors = NavigationDrawerItemDefaults.colors(),
+        )
+        NavigationDrawerItem(
+            label = { Text("ライブラリ") },
+            selected = selectedTab == 2,
+            onClick = { onSelectTab(2) },
+            icon = { Icon(Icons.Rounded.Folder, null) },
+            colors = NavigationDrawerItemDefaults.colors(),
+        )
+
+        HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp))
+
+        Text(
+            text = "会話履歴",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp),
+        )
+
+        LazyColumn(
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            if (conversations.isEmpty()) {
+                item {
+                    Text(
+                        text = "履歴はまだありません",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                    )
+                }
+            } else {
+                items(conversations, key = { it.id }) { conv ->
+                    val isCurrent = conv.id == activeConversationId && selectedTab == 0
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = if (isCurrent) {
+                            MaterialTheme.colorScheme.secondaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainerLow
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onSelectConversation(conv.id) },
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(start = 14.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = conv.title,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = if (isCurrent) {
+                                        MaterialTheme.colorScheme.onSecondaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurface
+                                    },
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                conv.modelName?.let {
+                                    Text(
+                                        text = it,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                            IconButton(onClick = { onDeleteConversation(conv.id) }, modifier = Modifier.size(32.dp)) {
+                                Icon(
+                                    Icons.Rounded.DeleteOutline,
+                                    contentDescription = "履歴を削除",
+                                    modifier = Modifier.size(18.dp),
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                val engineLabel = installedEngines.firstOrNull()?.let { "${it.variant.id} ${it.llamaTag}" } ?: "エンジン未導入"
+                Text(
+                    text = hardware.socModel.ifBlank { hardware.gpuName.ifBlank { "ARM64" } },
+                    style = MaterialTheme.typography.labelLarge,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = engineLabel,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            IconButton(onClick = { onSelectTab(3) }) {
+                Icon(
+                    Icons.Rounded.Settings,
+                    contentDescription = "設定",
+                    tint = if (selectedTab == 3) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
     }
 }

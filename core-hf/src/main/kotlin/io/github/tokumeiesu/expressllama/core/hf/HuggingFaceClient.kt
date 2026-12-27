@@ -1,6 +1,8 @@
 package io.github.tokumeiesu.expressllama.core.hf
 
+import io.github.tokumeiesu.expressllama.core.model.CompanionRule
 import io.github.tokumeiesu.expressllama.core.model.GgufHeaderReader
+import io.github.tokumeiesu.expressllama.core.model.GgufMetadata
 import io.github.tokumeiesu.expressllama.core.model.GgufQuantKind
 import io.github.tokumeiesu.expressllama.core.model.SidecarKind
 import io.github.tokumeiesu.expressllama.core.model.StoragePaths
@@ -70,6 +72,13 @@ data class ResolvedSidecar(
     val file: HfFileEntry,
     val selectedByDefault: Boolean,
     val reason: String,
+    val cliFlag: String? = null,
+    val scaledCliFlag: String? = null,
+    val supportsScaling: Boolean = false,
+    val commaSeparated: Boolean = false,
+    val adapterType: String? = null,
+    val ggufType: String? = null,
+    val label: String = "",
 )
 
 @Serializable
@@ -85,8 +94,9 @@ data class ModelDownloadPlan(
 
 @Serializable
 data class SidecarIndex(
-    val schema: Int = 1,
+    val schema: Int = 2,
     val updatedAt: String = "",
+    val companionRules: List<CompanionRule> = emptyList(),
     val entries: List<SidecarIndexEntry> = emptyList(),
 )
 
@@ -210,10 +220,15 @@ class HuggingFaceClient(
     }
 
     /**
-     * Groups main model GGUFs (combining sharded GGUF sets) separately from sidecars.
+     * Groups main model GGUFs (combining sharded GGUF sets) separately from companions
+     * (mmproj, DFlash/MTP, LoRA, Repair-LoRA, Control Vectors, Vocoder, and rule-defined types).
      */
     fun groupQuantBundles(files: List<HfFileEntry>): List<QuantBundle> {
-        val nonSidecars = files.filter { StoragePaths.classifySidecarFileName(it.path.substringAfterLast('/')) == null }
+        val rules = sidecarIndex.companionRules
+        val nonSidecars = files
+            .filter { StoragePaths.classifyCompanion(it.path.substringAfterLast('/'), rules) == null }
+            .sortedWith(compareBy({ it.path.count { ch -> ch == '/' } }, { it.path.lowercase() }))
+
         val shardGroups = linkedMapOf<String, MutableList<HfFileEntry>>()
         val singles = mutableListOf<HfFileEntry>()
 
@@ -221,17 +236,18 @@ class HuggingFaceClient(
             val name = file.path.substringAfterLast('/')
             val shard = StoragePaths.parseShard(name)
             if (shard != null) {
-                shardGroups.getOrPut(shard.stem) { mutableListOf() }.add(file)
+                val stemKey = file.path.substringBeforeLast('/', "") + "/" + shard.stem
+                shardGroups.getOrPut(stemKey) { mutableListOf() }.add(file)
             } else {
                 singles += file
             }
         }
 
-        val bundles = mutableListOf<QuantBundle>()
+        val allBundles = mutableListOf<QuantBundle>()
         for (file in singles) {
             val name = file.path.substringAfterLast('/')
             val label = StoragePaths.detectQuantLabel(name).ifBlank { name.removeSuffix(".gguf") }
-            bundles += QuantBundle(
+            allBundles += QuantBundle(
                 quantLabel = label,
                 quantKind = StoragePaths.classifyQuantKind(name),
                 primaryFile = file,
@@ -239,28 +255,64 @@ class HuggingFaceClient(
                 totalSizeBytes = file.sizeBytes,
             )
         }
-        for ((stem, shards) in shardGroups) {
+        for ((stemKey, shards) in shardGroups) {
             val sorted = shards.sortedBy { StoragePaths.parseShard(it.path.substringAfterLast('/'))?.index ?: 0 }
-            val label = StoragePaths.detectQuantLabel(stem).ifBlank { stem }
-            bundles += QuantBundle(
+            val stemName = stemKey.substringAfterLast('/')
+            val label = StoragePaths.detectQuantLabel(stemName).ifBlank { stemName }
+            allBundles += QuantBundle(
                 quantLabel = label,
-                quantKind = StoragePaths.classifyQuantKind(stem),
+                quantKind = StoragePaths.classifyQuantKind(stemName),
                 primaryFile = sorted.first(),
                 shardFiles = sorted,
                 totalSizeBytes = sorted.sumOf { it.sizeBytes },
             )
         }
-        return bundles.sortedBy { it.totalSizeBytes }
+        return allBundles
+            .sortedWith(compareBy({ it.primaryFile.path.count { ch -> ch == '/' } }, { it.totalSizeBytes }))
+            .distinctBy { it.quantLabel.lowercase() }
+            .sortedBy { it.totalSizeBytes }
     }
 
     /**
-     * 3-stage automatic sidecar resolver:
-     * 1) Inspect same repository for mmproj, mtp-*, *-DFlash*, *-DFlash2*, *-DSpark*
-     *    and fetch the first 2 MiB of the main GGUF via HTTP Range to detect embedded MTP.
+     * Collects companion GGUF files from a repository (LoRA, Repair-LoRA, Control Vectors, mmproj,
+     * drafts, vocoder, etc.), deduplicating subfolder duplicates by preferring root-level files.
+     */
+    fun extractRepoCompanions(repoId: String, repoFiles: List<HfFileEntry>): List<ResolvedSidecar> {
+        val rules = sidecarIndex.companionRules
+        return repoFiles
+            .sortedWith(compareBy({ it.path.count { ch -> ch == '/' } }, { it.path.lowercase() }))
+            .mapNotNull { file ->
+                val name = file.path.substringAfterLast('/')
+                val match = StoragePaths.classifyCompanion(name, rules) ?: return@mapNotNull null
+                match to file
+            }
+            .distinctBy { (_, file) -> file.path.substringAfterLast('/').lowercase() }
+            .map { (match, file) ->
+                val name = file.path.substringAfterLast('/')
+                ResolvedSidecar(
+                    kind = match.kind,
+                    repoId = repoId,
+                    file = file,
+                    selectedByDefault = match.defaultSelected,
+                    reason = match.description.ifBlank { "同一リポジトリの ${match.label}" },
+                    cliFlag = match.cliFlag,
+                    scaledCliFlag = match.scaledCliFlag,
+                    supportsScaling = match.supportsScaling,
+                    commaSeparated = match.commaSeparated,
+                    label = match.label.ifBlank { StoragePaths.defaultLabelForSidecar(match.kind, name) },
+                )
+            }
+    }
+
+    /**
+     * 3-stage automatic companion & sidecar resolver:
+     * 1) Inspect same repository for mmproj, mtp-*, *-DFlash*, *-DFlash2*, *-DSpark*, LoRA / Repair-LoRA,
+     *    Control Vectors, Vocoder, and rule-defined companions; also Range-probe the main GGUF for embedded MTP
+     *    and probe small ambiguous GGUFs so oddly-named adapters are reclassified via GGUF metadata.
      * 2) Search Hugging Face Hub (and curated sidecar-index.json) for matching cross-repo
      *    DFlash2 / DFlash / MTP GGUF draft repositories using normalized base model keys.
-     * 3) Deduplicate and auto-select the newest/best mobile-friendly quantizations by default
-     *    (DFlash2 > DFlash > DSpark > MTP, plus mmproj if available).
+     * 3) Deduplicate and auto-select defaults (mmproj + best speculative drafter + Repair-LoRA;
+     *    optional LoRAs / Control Vectors stay unchecked until toggled by the user).
      */
     suspend fun resolveDownloadPlan(
         repoId: String,
@@ -270,56 +322,150 @@ class HuggingFaceClient(
         enableRangeProbe: Boolean = true,
     ): ModelDownloadPlan = withContext(Dispatchers.IO) {
         val sidecars = mutableListOf<ResolvedSidecar>()
+        val rules = sidecarIndex.companionRules
 
         // Stage 1a: Range-probe main GGUF header for embedded MTP (nextn_predict_layers > 0).
         val embeddedMtp = if (enableRangeProbe) {
-            probeEmbeddedMtp(bundle.primaryFile.downloadUrl)
+            probeGgufMetadata(bundle.primaryFile.downloadUrl, 2_097_151)?.hasEmbeddedMtp == true
         } else {
             false
         }
 
-        // Stage 1b: Same-repository sidecars.
-        val sameRepoSidecars = repoFiles.mapNotNull { file ->
-            val kind = StoragePaths.classifySidecarFileName(file.path.substringAfterLast('/'))
-            kind?.let { it to file }
-        }
+        // Stage 1b: Same-repository companions (deduped so root copies beat subfolders).
+        val sameRepoCompanions = repoFiles
+            .sortedWith(compareBy({ it.path.count { ch -> ch == '/' } }, { it.path.lowercase() }))
+            .mapNotNull { file ->
+                val match = StoragePaths.classifyCompanion(file.path.substringAfterLast('/'), rules)
+                match?.let { it to file }
+            }
+            .distinctBy { (_, file) -> file.path.substringAfterLast('/').lowercase() }
 
-        pickBestFile(sameRepoSidecars.filter { it.first == SidecarKind.MMPROJ }.map { it.second }, preferMmproj = true)?.let {
-            sidecars += ResolvedSidecar(SidecarKind.MMPROJ, repoId, it, selectedByDefault = true, reason = "同一リポジトリの Vision/Audio プロジェクタ")
-        }
-        pickBestFile(sameRepoSidecars.filter { it.first == SidecarKind.DRAFT_DFLASH2 }.map { it.second })?.let {
-            sidecars += ResolvedSidecar(SidecarKind.DRAFT_DFLASH2, repoId, it, selectedByDefault = true, reason = "同一リポジトリの DFlash2 ドラフト")
-        }
-        pickBestFile(sameRepoSidecars.filter { it.first == SidecarKind.DRAFT_DFLASH }.map { it.second })?.let {
+        pickBestFile(sameRepoCompanions.filter { it.first.kind == SidecarKind.MMPROJ }.map { it.second }, preferMmproj = true)?.let {
             sidecars += ResolvedSidecar(
-                SidecarKind.DRAFT_DFLASH,
-                repoId,
-                it,
-                selectedByDefault = sidecars.none { s -> s.kind == SidecarKind.DRAFT_DFLASH2 },
-                reason = "同一リポジトリの DFlash ドラフト",
+                kind = SidecarKind.MMPROJ,
+                repoId = repoId,
+                file = it,
+                selectedByDefault = true,
+                reason = "同一リポジトリの Vision/Audio プロジェクタ",
+                cliFlag = "--mmproj",
+                label = "Vision / Audio (mmproj)",
             )
         }
-        pickBestFile(sameRepoSidecars.filter { it.first == SidecarKind.DRAFT_DSPARK }.map { it.second })?.let {
+        pickBestFile(sameRepoCompanions.filter { it.first.kind == SidecarKind.DRAFT_DFLASH2 }.map { it.second })?.let {
             sidecars += ResolvedSidecar(
-                SidecarKind.DRAFT_DSPARK,
-                repoId,
-                it,
+                kind = SidecarKind.DRAFT_DFLASH2,
+                repoId = repoId,
+                file = it,
+                selectedByDefault = true,
+                reason = "同一リポジトリの DFlash2 ドラフト",
+                label = "DFlash2 ドラフト",
+            )
+        }
+        pickBestFile(sameRepoCompanions.filter { it.first.kind == SidecarKind.DRAFT_DFLASH }.map { it.second })?.let {
+            sidecars += ResolvedSidecar(
+                kind = SidecarKind.DRAFT_DFLASH,
+                repoId = repoId,
+                file = it,
+                selectedByDefault = sidecars.none { s -> s.kind == SidecarKind.DRAFT_DFLASH2 },
+                reason = "同一リポジトリの DFlash ドラフト",
+                label = "DFlash ドラフト",
+            )
+        }
+        pickBestFile(sameRepoCompanions.filter { it.first.kind == SidecarKind.DRAFT_DSPARK }.map { it.second })?.let {
+            sidecars += ResolvedSidecar(
+                kind = SidecarKind.DRAFT_DSPARK,
+                repoId = repoId,
+                file = it,
                 selectedByDefault = sidecars.none { s -> s.kind == SidecarKind.DRAFT_DFLASH2 || s.kind == SidecarKind.DRAFT_DFLASH },
                 reason = "同一リポジトリの DSpark ドラフト",
+                label = "DSpark ドラフト",
             )
         }
         if (!embeddedMtp) {
-            pickBestFile(sameRepoSidecars.filter { it.first == SidecarKind.MTP_HEAD }.map { it.second })?.let {
+            pickBestFile(sameRepoCompanions.filter { it.first.kind == SidecarKind.MTP_HEAD }.map { it.second })?.let {
                 val hasBetter = sidecars.any { s ->
                     s.kind == SidecarKind.DRAFT_DFLASH2 || s.kind == SidecarKind.DRAFT_DFLASH || s.kind == SidecarKind.DRAFT_DSPARK
                 }
                 sidecars += ResolvedSidecar(
-                    SidecarKind.MTP_HEAD,
-                    repoId,
-                    it,
+                    kind = SidecarKind.MTP_HEAD,
+                    repoId = repoId,
+                    file = it,
                     selectedByDefault = !hasBetter,
                     reason = "同一リポジトリの MTP ヘッド",
+                    label = "MTP ヘッド",
                 )
+            }
+        }
+
+        // Non-speculative companions (LoRA, Repair-LoRA, Control Vector, Vocoder, custom rule companions).
+        val auxKinds = setOf(
+            SidecarKind.LORA_ADAPTER,
+            SidecarKind.CONTROL_VECTOR,
+            SidecarKind.VOCODER,
+            SidecarKind.OTHER_COMPANION,
+        )
+        sameRepoCompanions.filter { it.first.kind in auxKinds }.forEach { (match, file) ->
+            val name = file.path.substringAfterLast('/')
+            sidecars += ResolvedSidecar(
+                kind = match.kind,
+                repoId = repoId,
+                file = file,
+                selectedByDefault = match.defaultSelected,
+                reason = match.description.ifBlank { "同一リポジトリの ${match.label.ifBlank { name }}" },
+                cliFlag = match.cliFlag,
+                scaledCliFlag = match.scaledCliFlag,
+                supportsScaling = match.supportsScaling,
+                commaSeparated = match.commaSeparated,
+                label = match.label.ifBlank { StoragePaths.defaultLabelForSidecar(match.kind, name) },
+            )
+        }
+
+        // Stage 1c: Metadata-probe small unclassified GGUF files (< 512 MiB and < half main model)
+        // so future adapters/control vectors without conventional filenames are still caught automatically.
+        if (enableRangeProbe) {
+            val existingNames = sidecars.map { it.file.path.substringAfterLast('/').lowercase() }.toSet()
+            val ambiguous = repoFiles
+                .filter { f ->
+                    val name = f.path.substringAfterLast('/')
+                    name.lowercase() !in existingNames &&
+                        f.path != bundle.primaryFile.path &&
+                        StoragePaths.classifyCompanion(name, rules) == null &&
+                        f.sizeBytes in 1L..(512L * 1024 * 1024) &&
+                        bundle.totalSizeBytes > f.sizeBytes * 2
+                }
+                .take(4)
+            for (cand in ambiguous) {
+                val meta = probeGgufMetadata(cand.downloadUrl, 65_535) ?: continue
+                val metaKind = meta.classifyCompanionFromMetadata() ?: continue
+                if (metaKind in auxKinds || metaKind == SidecarKind.MMPROJ) {
+                    val name = cand.path.substringAfterLast('/')
+                    val isLora = metaKind == SidecarKind.LORA_ADAPTER
+                    val isCvec = metaKind == SidecarKind.CONTROL_VECTOR
+                    sidecars += ResolvedSidecar(
+                        kind = metaKind,
+                        repoId = repoId,
+                        file = cand,
+                        selectedByDefault = metaKind == SidecarKind.MMPROJ,
+                        reason = "GGUFメタデータ自動検出 (type=${meta.generalType ?: "-"}, adapter=${meta.adapterType ?: "-"})",
+                        cliFlag = when (metaKind) {
+                            SidecarKind.MMPROJ -> "--mmproj"
+                            SidecarKind.LORA_ADAPTER -> "--lora"
+                            SidecarKind.CONTROL_VECTOR -> "--control-vector"
+                            SidecarKind.VOCODER -> "--model-vocoder"
+                            else -> null
+                        },
+                        scaledCliFlag = when (metaKind) {
+                            SidecarKind.LORA_ADAPTER -> "--lora-scaled"
+                            SidecarKind.CONTROL_VECTOR -> "--control-vector-scaled"
+                            else -> null
+                        },
+                        supportsScaling = isLora || isCvec,
+                        commaSeparated = isLora || isCvec,
+                        adapterType = meta.adapterType,
+                        ggufType = meta.generalType,
+                        label = StoragePaths.defaultLabelForSidecar(metaKind, name),
+                    )
+                }
             }
         }
 
@@ -347,6 +493,7 @@ class HuggingFaceClient(
                             file = picked,
                             selectedByDefault = isTopPriority,
                             reason = item.notes.ifBlank { "既知の互換サイドカー (${item.repoId})" },
+                            label = StoragePaths.defaultLabelForSidecar(item.kind, picked.path.substringAfterLast('/')),
                         )
                     }
                 }
@@ -380,6 +527,7 @@ class HuggingFaceClient(
                                 file = file,
                                 selectedByDefault = true,
                                 reason = "HF自動検出 (${matched.id})",
+                                label = StoragePaths.defaultLabelForSidecar(kind, file.path.substringAfterLast('/')),
                             )
                         }
                     }
@@ -387,7 +535,8 @@ class HuggingFaceClient(
             }
         }
 
-        // Stage 3: Ensure only the highest-priority speculative drafter defaults to ON (mmproj stays ON).
+        // Stage 3: Ensure only the highest-priority speculative drafter defaults to ON,
+        // while mmproj and auxiliary companions preserve their own defaultSelected state.
         val specPriority = listOf(
             SidecarKind.DRAFT_DFLASH2,
             SidecarKind.DRAFT_DFLASH,
@@ -399,8 +548,8 @@ class HuggingFaceClient(
             when {
                 sc.kind == SidecarKind.MMPROJ -> sc.copy(selectedByDefault = true)
                 embeddedMtp && sc.kind == SidecarKind.MTP_HEAD -> sc.copy(selectedByDefault = false)
-                sc.kind == bestSpecKind -> sc.copy(selectedByDefault = true)
-                else -> sc.copy(selectedByDefault = false)
+                sc.kind in specPriority -> sc.copy(selectedByDefault = sc.kind == bestSpecKind)
+                else -> sc
             }
         }
 
@@ -412,18 +561,18 @@ class HuggingFaceClient(
         )
     }
 
-    private fun probeEmbeddedMtp(downloadUrl: String): Boolean = runCatching {
+    private fun probeGgufMetadata(downloadUrl: String, endByteInclusive: Int): GgufMetadata? = runCatching {
         val req = Request.Builder()
             .url(downloadUrl)
-            .header("Range", "bytes=0-2097151")
+            .header("Range", "bytes=0-$endByteInclusive")
             .apply { tokenProvider()?.takeIf { it.isNotBlank() }?.let { header("Authorization", "Bearer $it") } }
             .build()
         httpClient.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful && resp.code != 206) return@use false
-            val bytes = resp.body?.bytes() ?: return@use false
-            GgufHeaderReader.parseBytes(bytes)?.hasEmbeddedMtp == true
+            if (!resp.isSuccessful && resp.code != 206) return@use null
+            val bytes = resp.body?.bytes() ?: return@use null
+            GgufHeaderReader.parseBytes(bytes)
         }
-    }.getOrDefault(false)
+    }.getOrNull()
 
     private fun pickBestFile(files: List<HfFileEntry>, preferMmproj: Boolean = false): HfFileEntry? {
         if (files.isEmpty()) return null

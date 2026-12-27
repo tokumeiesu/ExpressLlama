@@ -126,14 +126,7 @@ class ModelDownloadManager @Inject constructor(
                     SidecarKind.MTP_HEAD -> if (base.contains("mtp", ignoreCase = true)) base else "mtp-$base"
                     else -> base
                 }
-                val label = when (sc.kind) {
-                    SidecarKind.MMPROJ -> "Vision / Audio (mmproj)"
-                    SidecarKind.DRAFT_DFLASH2 -> "DFlash2 ドラフト"
-                    SidecarKind.DRAFT_DFLASH -> "DFlash ドラフト"
-                    SidecarKind.DRAFT_DSPARK -> "DSpark ドラフト"
-                    SidecarKind.MTP_HEAD -> "MTP ヘッド"
-                    SidecarKind.DRAFT_SIMPLE -> "ドラフトモデル"
-                }
+                val label = sc.label.ifBlank { StoragePaths.defaultLabelForSidecar(sc.kind, base) }
                 add(Triple(label, sc.file, File(repoDir, destName)))
             }
         }
@@ -158,6 +151,52 @@ class ModelDownloadManager @Inject constructor(
                 val spec = specs[id] ?: continue
                 val ok = downloadFileResumable(id, spec.file, spec.dest, spec.hfToken)
                 if (!ok) allOk = false
+            }
+            if (allOk) onBatchCompleted()
+        }
+        taskIds.forEach { activeJobs[it] = batchJob }
+        return null
+    }
+
+    fun enqueueCompanionsOnly(
+        repoId: String,
+        selectedSidecars: List<ResolvedSidecar>,
+        modelsRootDir: String,
+        hfToken: String,
+        wifiOnly: Boolean = false,
+        onBatchCompleted: () -> Unit,
+    ): String? {
+        if (selectedSidecars.isEmpty()) return "ダウンロードするファイルを選択してください"
+        if (wifiOnly && !isOnUnmeteredWifi()) {
+            return "Wi-Fi 限定ダウンロードが有効です。Wi-Fi に接続するか設定を変更してください。"
+        }
+        val totalNeeded = selectedSidecars.sumOf { it.file.sizeBytes }
+        val freeBytes = availableStorageBytes(modelsRootDir)
+        if (freeBytes < totalNeeded + 256L * 1024 * 1024) {
+            return "空き容量が不足しています（必要: 約 ${(totalNeeded / (1024 * 1024))} MB）"
+        }
+        val destDir = File(StoragePaths.repoSubdir(modelsRootDir, repoId)).apply { mkdirs() }
+        val taskIds = selectedSidecars.map { sc ->
+            val base = sc.file.path.substringAfterLast('/')
+            val dest = File(destDir, base)
+            val id = UUID.randomUUID().toString()
+            specs[id] = DownloadJobSpec(sc.file, dest, hfToken, onBatchCompleted)
+            _tasks.update {
+                it + DownloadTaskState(
+                    id = id,
+                    title = repoId.substringAfterLast('/'),
+                    label = sc.label.ifBlank { StoragePaths.defaultLabelForSidecar(sc.kind, base) },
+                    destinationPath = dest.absolutePath,
+                    totalBytes = sc.file.sizeBytes,
+                )
+            }
+            id
+        }
+        val batchJob = scope.launch {
+            var allOk = true
+            for (id in taskIds) {
+                val spec = specs[id] ?: continue
+                if (!downloadFileResumable(id, spec.file, spec.dest, spec.hfToken)) allOk = false
             }
             if (allOk) onBatchCompleted()
         }

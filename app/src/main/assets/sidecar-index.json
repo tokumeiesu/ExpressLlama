@@ -1,6 +1,55 @@
 {
-  "schema": 1,
-  "updatedAt": "2026-12-27T00:00:00Z",
+  "schema": 2,
+  "updatedAt": "2026-12-27T17:25:00Z",
+  "companionRules": [
+    {
+      "id": "repair-lora",
+      "filePattern": "(?i)repair[-_]?lora.*\\.gguf$",
+      "kind": "LORA_ADAPTER",
+      "cliFlag": "--lora",
+      "scaledCliFlag": "--lora-scaled",
+      "supportsScaling": true,
+      "commaSeparated": true,
+      "defaultSelected": true,
+      "label": "Repair LoRA アダプタ",
+      "description": "量子化補正・修復用 LoRA（--lora で自動連携）"
+    },
+    {
+      "id": "lora-adapter",
+      "filePattern": "(?i)(^|[-_./])(lora|adapter)([-_./]|\\.gguf$)",
+      "kind": "LORA_ADAPTER",
+      "cliFlag": "--lora",
+      "scaledCliFlag": "--lora-scaled",
+      "supportsScaling": true,
+      "commaSeparated": true,
+      "defaultSelected": false,
+      "label": "LoRA アダプタ",
+      "description": "追加 LoRA アダプタ（複数適用・スケール可）"
+    },
+    {
+      "id": "control-vector",
+      "filePattern": "(?i)(control[-_]?vector|cvec|steering[-_]?vec).*\\.gguf$",
+      "kind": "CONTROL_VECTOR",
+      "cliFlag": "--control-vector",
+      "scaledCliFlag": "--control-vector-scaled",
+      "supportsScaling": true,
+      "commaSeparated": true,
+      "defaultSelected": false,
+      "label": "Control Vector",
+      "description": "制御ベクトル（--control-vector で連携）"
+    },
+    {
+      "id": "vocoder",
+      "filePattern": "(?i)(vocoder|wavtokenizer).*\\.gguf$",
+      "kind": "VOCODER",
+      "cliFlag": "--model-vocoder",
+      "supportsScaling": false,
+      "commaSeparated": false,
+      "defaultSelected": false,
+      "label": "Vocoder / 音声モデル",
+      "description": "音声合成用ボコーダ"
+    }
+  ],
   "entries": [
     {
       "baseModelPattern": "(?i)gemma-?4-?12b-?it",

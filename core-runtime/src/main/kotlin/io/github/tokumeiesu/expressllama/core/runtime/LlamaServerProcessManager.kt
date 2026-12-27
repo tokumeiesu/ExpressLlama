@@ -1,5 +1,6 @@
 package io.github.tokumeiesu.expressllama.core.runtime
 
+import io.github.tokumeiesu.expressllama.core.model.EngineCapabilities
 import io.github.tokumeiesu.expressllama.core.model.HardwareProfile
 import io.github.tokumeiesu.expressllama.core.model.ResolvedLaunchConfig
 import kotlinx.coroutines.Dispatchers
@@ -44,27 +45,43 @@ class LlamaServerProcessManager(
     private val _telemetry = MutableStateFlow(RuntimeTelemetry())
     val telemetry: StateFlow<RuntimeTelemetry> = _telemetry.asStateFlow()
 
+    private val _capabilities = MutableStateFlow(EngineCapabilities.DEFAULT)
+    val capabilities: StateFlow<EngineCapabilities> = _capabilities.asStateFlow()
+
     /**
-     * Silently runs `--list-devices` on the installed engine plugin APK to refine backend capability flags
+     * Silently runs `--list-devices` and `--help` on the installed engine plugin APK to discover
+     * backend availability and supported CLI flags (e.g. --lora, --control-vector, --mmproj, future flags)
      * without showing a terminal or requiring a manual benchmark button.
      */
     suspend fun silentProbe(engine: InstalledEngine, baseProfile: HardwareProfile): HardwareProfile =
         withContext(Dispatchers.IO) {
-            runCatching {
-                val pb = ProcessBuilder(engine.serverBinary.absolutePath, "--list-devices")
-                pb.redirectErrorStream(true)
-                val env = pb.environment()
+            val envMap = buildMap {
                 // Avoid adding /vendor/lib64 to LD_LIBRARY_PATH (breaks Hexagon on Android per llama.cpp#27677).
-                env["LD_LIBRARY_PATH"] = engine.nativeLibDir
+                put("LD_LIBRARY_PATH", engine.nativeLibDir)
                 if (engine.availableHtpArches.isNotEmpty()) {
-                    env["ADSP_LIBRARY_PATH"] = engine.nativeLibDir
-                    env["GGML_HEXAGON_DEVICES"] = "HTP0"
+                    put("ADSP_LIBRARY_PATH", engine.nativeLibDir)
+                    put("GGML_HEXAGON_DEVICES", "HTP0")
                 }
+            }
+
+            fun runQuick(vararg args: String): String = runCatching {
+                val pb = ProcessBuilder(listOf(engine.serverBinary.absolutePath) + args)
+                pb.redirectErrorStream(true)
+                pb.environment().putAll(envMap)
                 val proc = pb.start()
                 val out = BufferedReader(InputStreamReader(proc.inputStream)).readText()
                 proc.waitFor(5, TimeUnit.SECONDS)
                 if (proc.isAlive) proc.destroyForcibly()
+                out
+            }.getOrDefault("")
 
+            runCatching {
+                val helpOut = runQuick("--help")
+                if (helpOut.isNotBlank()) {
+                    _capabilities.value = EngineCapabilities.parseHelpOutput(helpOut, engine.llamaBuild)
+                }
+
+                val out = runQuick("--list-devices")
                 val hasHtp = out.contains("HTP0", ignoreCase = true) || out.contains("Hexagon", ignoreCase = true)
                 val hasOpenCl = out.contains("GPUOpenCL", ignoreCase = true) || out.contains("OpenCL", ignoreCase = true)
                 val hasVulkan = out.contains("Vulkan0", ignoreCase = true)

@@ -21,6 +21,7 @@ object AutoAcceleratorSelector {
         port: Int = 8080,
         host: String = "127.0.0.1",
         apiKey: String? = null,
+        engineCapabilities: EngineCapabilities = EngineCapabilities.DEFAULT,
     ): ResolvedLaunchConfig {
         val failedPairs = failures
             .filter { it.modelId == model.id }
@@ -28,7 +29,11 @@ object AutoAcceleratorSelector {
             .toSet()
 
         val backend = chooseBackend(hardware, model, overrides, installedVariant, failedPairs)
-        val (specMode, draftPath) = chooseSpeculative(hardware, model, backend, overrides, failedPairs)
+        val (specMode, draftPath) = if (engineCapabilities.isProbed && !engineCapabilities.supportsSpecType && !engineCapabilities.supportsDraftModel) {
+            SpeculativeMode.NONE to null
+        } else {
+            chooseSpeculative(hardware, model, backend, overrides, failedPairs)
+        }
         val deviceArg = buildDeviceArg(backend, model, hardware, overrides)
         val (loadMode, lazyMode) = chooseLoadModes(backend, model, overrides)
         val contextSize = chooseContextSize(hardware, model, overrides)
@@ -36,7 +41,6 @@ object AutoAcceleratorSelector {
         val flashAttn = if (overrides.flashAttention != "auto") {
             overrides.flashAttention
         } else {
-            // Keep auto for normal runs; OpenCL + speculative sometimes prefers off on older drivers.
             "auto"
         }
 
@@ -47,7 +51,24 @@ object AutoAcceleratorSelector {
         } else {
             null
         }
-        val mmprojPath = model.sidecars.firstOrNull { it.kind == SidecarKind.MMPROJ }?.filePath
+
+        val explicitEnabled = overrides.enabledSidecarPaths?.toSet()
+        fun isEnabled(sc: SidecarAsset, defaultOn: Boolean): Boolean =
+            if (explicitEnabled != null) sc.filePath in explicitEnabled else defaultOn
+
+        val mmprojPath = model.sidecars
+            .firstOrNull { it.kind == SidecarKind.MMPROJ && isEnabled(it, true) }
+            ?.takeIf { engineCapabilities.supportsMmproj }
+            ?.filePath
+
+        val appliedCompanions = mutableListOf<String>()
+        val extraCompanionArgs = buildCompanionArgs(
+            model = model,
+            overrides = overrides,
+            engineCapabilities = engineCapabilities,
+            isEnabled = ::isEnabled,
+            appliedLabels = appliedCompanions,
+        )
 
         val env = buildEnv(backend, engineNativeLibDir, hardware)
         val cliArgs = buildCliArgs(
@@ -70,10 +91,12 @@ object AutoAcceleratorSelector {
             host = host,
             apiKey = apiKey,
             customArgs = overrides.customArgs,
+            engineCapabilities = engineCapabilities,
+            extraCompanionArgs = extraCompanionArgs,
         )
 
-        val badge = buildBadgeLabel(backend, hardware, specMode)
-        val reason = buildReasonSummary(backend, hardware, model, specMode)
+        val badge = buildBadgeLabel(backend, hardware, specMode, appliedCompanions.size)
+        val reason = buildReasonSummary(backend, hardware, model, specMode, appliedCompanions)
 
         return ResolvedLaunchConfig(
             backend = backend,
@@ -95,6 +118,7 @@ object AutoAcceleratorSelector {
             cliArgs = cliArgs,
             badgeLabel = badge,
             reasonSummary = reason,
+            appliedCompanions = appliedCompanions,
         )
     }
 
@@ -314,6 +338,84 @@ object AutoAcceleratorSelector {
         }
     }
 
+    private fun buildCompanionArgs(
+        model: ModelAsset,
+        overrides: ModelLaunchOverrides,
+        engineCapabilities: EngineCapabilities,
+        isEnabled: (SidecarAsset, Boolean) -> Boolean,
+        appliedLabels: MutableList<String>,
+    ): List<String> = buildList {
+        // LoRA adapters (supports multiple comma-separated + optional scaling via --lora-scaled).
+        val activeLoras = model.sidecars.filter { sc ->
+            sc.kind == SidecarKind.LORA_ADAPTER &&
+                isEnabled(sc, sc.fileName.contains("repair", ignoreCase = true))
+        }
+        if (activeLoras.isNotEmpty()) {
+            val hasCustomScale = activeLoras.any { (overrides.sidecarScales[it.filePath] ?: 1.0f) != 1.0f }
+            if (hasCustomScale && engineCapabilities.supportsLoraScaled) {
+                val argVal = activeLoras.joinToString(",") { sc ->
+                    val scale = overrides.sidecarScales[sc.filePath] ?: 1.0f
+                    "${sc.filePath}:${"%.2f".format(java.util.Locale.US, scale)}"
+                }
+                add("--lora-scaled"); add(argVal)
+                activeLoras.forEach { appliedLabels += it.label.ifBlank { it.fileName } }
+            } else if (engineCapabilities.supportsLora) {
+                add("--lora"); add(activeLoras.joinToString(",") { it.filePath })
+                activeLoras.forEach { appliedLabels += it.label.ifBlank { it.fileName } }
+            }
+        }
+
+        // Control vectors (supports multiple comma-separated + optional scaling).
+        val activeCvecs = model.sidecars.filter { sc ->
+            sc.kind == SidecarKind.CONTROL_VECTOR && isEnabled(sc, false)
+        }
+        if (activeCvecs.isNotEmpty()) {
+            val hasCustomScale = activeCvecs.any { (overrides.sidecarScales[it.filePath] ?: 1.0f) != 1.0f }
+            if (hasCustomScale && engineCapabilities.supportsControlVectorScaled) {
+                val argVal = activeCvecs.joinToString(",") { sc ->
+                    val scale = overrides.sidecarScales[sc.filePath] ?: 1.0f
+                    "${sc.filePath}:${"%.2f".format(java.util.Locale.US, scale)}"
+                }
+                add("--control-vector-scaled"); add(argVal)
+                activeCvecs.forEach { appliedLabels += it.label.ifBlank { it.fileName } }
+            } else if (engineCapabilities.supportsControlVector) {
+                add("--control-vector"); add(activeCvecs.joinToString(",") { it.filePath })
+                activeCvecs.forEach { appliedLabels += it.label.ifBlank { it.fileName } }
+            }
+        }
+
+        // Vocoder and any future rule-defined companion flags discovered in sidecar-index.json.
+        val genericCompanions = model.sidecars.filter { sc ->
+            sc.kind == SidecarKind.VOCODER || sc.kind == SidecarKind.OTHER_COMPANION
+        }.filter { isEnabled(it, false) }
+
+        val groupedGeneric = genericCompanions.groupBy { sc ->
+            when {
+                !sc.cliFlag.isNullOrBlank() -> sc.cliFlag
+                sc.kind == SidecarKind.VOCODER -> "--model-vocoder"
+                else -> ""
+            }
+        }
+        for ((flag, items) in groupedGeneric) {
+            if (flag.isBlank() || !engineCapabilities.supportsFlag(flag)) continue
+            val first = items.first()
+            val hasCustomScale = first.supportsScaling && !first.scaledCliFlag.isNullOrBlank() &&
+                items.any { (overrides.sidecarScales[it.filePath] ?: 1.0f) != 1.0f }
+            if (hasCustomScale && engineCapabilities.supportsFlag(first.scaledCliFlag!!)) {
+                val value = items.joinToString(",") { sc ->
+                    val scale = overrides.sidecarScales[sc.filePath] ?: 1.0f
+                    "${sc.filePath}:${"%.2f".format(java.util.Locale.US, scale)}"
+                }
+                add(first.scaledCliFlag); add(value)
+            } else if (first.commaSeparated) {
+                add(flag); add(items.joinToString(",") { it.filePath })
+            } else {
+                add(flag); add(first.filePath)
+            }
+            items.forEach { appliedLabels += it.label.ifBlank { it.fileName } }
+        }
+    }
+
     private fun buildCliArgs(
         model: ModelAsset,
         deviceArg: String?,
@@ -334,6 +436,8 @@ object AutoAcceleratorSelector {
         host: String,
         apiKey: String?,
         customArgs: String,
+        engineCapabilities: EngineCapabilities,
+        extraCompanionArgs: List<String>,
     ): List<String> = buildList {
         add("-m"); add(model.primaryFilePath)
         add("--host"); add(host)
@@ -341,8 +445,10 @@ object AutoAcceleratorSelector {
         add("-c"); add(contextSize.toString())
         add("-t"); add(threads.toString())
         add("--jinja")
-        add("--load-mode"); add(loadMode.cliValue)
-        if (lazyMode != LazyMode.OFF && loadMode == LoadMode.MMAP) {
+        if (engineCapabilities.supportsLoadMode) {
+            add("--load-mode"); add(loadMode.cliValue)
+        }
+        if (lazyMode != LazyMode.OFF && loadMode == LoadMode.MMAP && engineCapabilities.supportsLazyMode) {
             add("--lazy-mode"); add(lazyMode.cliValue)
         }
         if (deviceArg != null) {
@@ -356,8 +462,11 @@ object AutoAcceleratorSelector {
         if (!kvCacheTypeV.isNullOrBlank()) {
             add("-ctv"); add(kvCacheTypeV)
         }
-        if (!mmprojPath.isNullOrBlank()) {
+        if (!mmprojPath.isNullOrBlank() && engineCapabilities.supportsMmproj) {
             add("--mmproj"); add(mmprojPath)
+        }
+        if (extraCompanionArgs.isNotEmpty()) {
+            addAll(extraCompanionArgs)
         }
         if (specMode != SpeculativeMode.NONE) {
             val specArg = when (specMode) {
@@ -367,16 +476,16 @@ object AutoAcceleratorSelector {
                 SpeculativeMode.DRAFT_MTP -> "draft-mtp"
                 else -> ""
             }
-            if (specArg.isNotEmpty()) {
+            if (specArg.isNotEmpty() && engineCapabilities.supportsSpecType) {
                 add("--spec-type"); add(specArg)
-                if (!draftModelPath.isNullOrBlank()) {
+                if (!draftModelPath.isNullOrBlank() && engineCapabilities.supportsDraftModel) {
                     add("-md"); add(draftModelPath)
                     add("-ngld"); add(if (backend == BackendType.CPU) "0" else "99")
                 }
-                if (draftMaxTokens > 0) {
+                if (draftMaxTokens > 0 && engineCapabilities.supportsFlag("--spec-draft-n-max")) {
                     add("--spec-draft-n-max"); add(draftMaxTokens.toString())
                 }
-                if (draftPMin != null && draftPMin > 0f) {
+                if (draftPMin != null && draftPMin > 0f && engineCapabilities.supportsFlag("--spec-draft-p-min")) {
                     add("--spec-draft-p-min"); add(draftPMin.toString())
                 }
             }
@@ -393,6 +502,7 @@ object AutoAcceleratorSelector {
         backend: BackendType,
         hardware: HardwareProfile,
         specMode: SpeculativeMode,
+        companionCount: Int,
     ): String {
         val hwLabel = when (backend) {
             BackendType.HEXAGON_HTP -> hardware.htpArch?.let { "HTP $it" } ?: "Hexagon NPU"
@@ -411,7 +521,11 @@ object AutoAcceleratorSelector {
             SpeculativeMode.DRAFT_MTP -> "MTP"
             else -> null
         }
-        return if (specLabel != null) "$hwLabel · $specLabel" else hwLabel
+        return buildList {
+            add(hwLabel)
+            if (specLabel != null) add(specLabel)
+            if (companionCount > 0) add("+$companionCount")
+        }.joinToString(" · ")
     }
 
     private fun buildReasonSummary(
@@ -419,6 +533,7 @@ object AutoAcceleratorSelector {
         hardware: HardwareProfile,
         model: ModelAsset,
         specMode: SpeculativeMode,
+        appliedCompanions: List<String>,
     ): String {
         val parts = mutableListOf<String>()
         when (backend) {
@@ -433,6 +548,9 @@ object AutoAcceleratorSelector {
             SpeculativeMode.DRAFT_DSPARK -> parts += "DSpark を適用"
             SpeculativeMode.DRAFT_MTP -> parts += "MTP マルチトークン予測を適用"
             else -> Unit
+        }
+        if (appliedCompanions.isNotEmpty()) {
+            parts += "連携: ${appliedCompanions.joinToString(", ")}"
         }
         return parts.joinToString(" / ")
     }

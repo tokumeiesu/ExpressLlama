@@ -23,6 +23,7 @@ import io.github.tokumeiesu.expressllama.core.hf.SidecarIndex
 import io.github.tokumeiesu.expressllama.core.model.AccelerationFailureRecord
 import io.github.tokumeiesu.expressllama.core.model.AutoAcceleratorSelector
 import io.github.tokumeiesu.expressllama.core.model.BackendType
+import io.github.tokumeiesu.expressllama.core.model.EngineCapabilities
 import io.github.tokumeiesu.expressllama.core.model.EngineVariant
 import io.github.tokumeiesu.expressllama.core.model.HardwareProfile
 import io.github.tokumeiesu.expressllama.core.model.ModelAsset
@@ -71,6 +72,14 @@ import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.util.UUID
 import javax.inject.Inject
+import android.provider.OpenableColumns
+
+data class PendingFileAttachment(
+    val id: String = UUID.randomUUID().toString(),
+    val fileName: String,
+    val content: String,
+    val sizeBytes: Long,
+)
 
 data class UiChatMessage(
     val id: String = UUID.randomUUID().toString(),
@@ -91,6 +100,7 @@ data class ExploreSheetState(
     val bundles: List<QuantBundle> = emptyList(),
     val selectedBundle: QuantBundle? = null,
     val downloadPlan: ModelDownloadPlan? = null,
+    val companionOnlyItems: List<ResolvedSidecar> = emptyList(),
     val selectedSidecarPaths: Set<String> = emptySet(),
     val isResolvingSidecars: Boolean = false,
 )
@@ -130,6 +140,7 @@ class MainViewModel @Inject constructor(
 
     val serverState: StateFlow<ServerState> = processManager.state
     val telemetry: StateFlow<RuntimeTelemetry> = processManager.telemetry
+    val engineCapabilities: StateFlow<EngineCapabilities> = processManager.capabilities
     val downloads: StateFlow<List<DownloadTaskState>> = downloadManager.tasks
 
     private val _activeConversationId = MutableStateFlow<String?>(null)
@@ -149,6 +160,9 @@ class MainViewModel @Inject constructor(
 
     private val _pendingAttachmentDataUrl = MutableStateFlow<String?>(null)
     val pendingAttachmentDataUrl: StateFlow<String?> = _pendingAttachmentDataUrl.asStateFlow()
+
+    private val _pendingFileAttachments = MutableStateFlow<List<PendingFileAttachment>>(emptyList())
+    val pendingFileAttachments: StateFlow<List<PendingFileAttachment>> = _pendingFileAttachments.asStateFlow()
 
     private val _availableUpdates = MutableStateFlow<List<AvailableUpdate>>(emptyList())
     val availableUpdates: StateFlow<List<AvailableUpdate>> = _availableUpdates.asStateFlow()
@@ -274,7 +288,7 @@ class MainViewModel @Inject constructor(
         viewModelScope.launch {
             val dirs = listOf(currentSettings.modelsDir) + currentSettings.extraScanDirs
             runCatching { File(currentSettings.modelsDir).mkdirs() }
-            _models.value = scanner.scanDirectories(dirs)
+            _models.value = scanner.scanDirectories(dirs, activeSidecarIndex.companionRules)
         }
     }
 
@@ -328,6 +342,7 @@ class MainViewModel @Inject constructor(
             port = localPort,
             host = currentHost(s),
             apiKey = currentApiKey(s),
+            engineCapabilities = engineCapabilities.value,
         )
     }
 
@@ -365,6 +380,7 @@ class MainViewModel @Inject constructor(
                     port = localPort,
                     host = currentHost(s),
                     apiKey = currentApiKey(s),
+                    engineCapabilities = engineCapabilities.value,
                 )
                 EngineForegroundService.start(context, "${model.displayName} (${cfg.badgeLabel})")
                 val ok = processManager.start(engine, cfg, localPort)
@@ -411,9 +427,83 @@ class MainViewModel @Inject constructor(
         _pendingAttachmentDataUrl.value = null
     }
 
+    fun removeFileAttachment(id: String) {
+        _pendingFileAttachments.update { list -> list.filterNot { it.id == id } }
+    }
+
+    fun attachDocument(uri: Uri) {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    val fileName = queryDisplayName(uri) ?: "attached_file"
+                    if (fileName.endsWith(".gguf", ignoreCase = true)) {
+                        val targetDir = settings.value.activeModelId
+                            ?.let { id -> _models.value.firstOrNull { it.id == id }?.primaryFilePath }
+                            ?.let { File(it).parentFile }
+                            ?: File(settings.value.modelsDir)
+                        targetDir.mkdirs()
+                        val dest = File(targetDir, fileName)
+                        context.contentResolver.openInputStream(uri)?.use { input ->
+                            dest.outputStream().use { output -> input.copyTo(output) }
+                        } ?: error("ファイルを読み込めませんでした")
+                        scanModels()
+                        _statusMessage.value = "GGUF を追加しました: ${dest.name}"
+                        return@runCatching
+                    }
+
+                    val mime = context.contentResolver.getType(uri).orEmpty()
+                    if (mime.startsWith("image/")) {
+                        val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                            ?: error("画像を読み込めませんでした")
+                        val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+                        _pendingAttachmentDataUrl.value = "data:$mime;base64,$b64"
+                        return@runCatching
+                    }
+
+                    val maxBytes = 256 * 1024
+                    val bytes = context.contentResolver.openInputStream(uri)?.use { input ->
+                        val buf = ByteArray(maxBytes + 1)
+                        var total = 0
+                        while (total < buf.size) {
+                            val n = input.read(buf, total, buf.size - total)
+                            if (n <= 0) break
+                            total += n
+                        }
+                        buf.copyOf(total)
+                    } ?: error("ファイルを読み込めませんでした")
+
+                    val truncated = bytes.size > maxBytes
+                    val textBytes = if (truncated) bytes.copyOf(maxBytes) else bytes
+                    if (textBytes.take(512).count { it == 0.toByte() } > 2) {
+                        _statusMessage.value = "バイナリ形式（$fileName）は直接読み込めません。画像・テキスト・GGUF に対応しています。"
+                        return@runCatching
+                    }
+                    val content = String(textBytes, Charsets.UTF_8) +
+                        if (truncated) "\n...(256 KB を超えたため以降を省略)" else ""
+                    _pendingFileAttachments.update { list ->
+                        list + PendingFileAttachment(
+                            fileName = fileName,
+                            content = content,
+                            sizeBytes = textBytes.size.toLong(),
+                        )
+                    }
+                }.onFailure { e ->
+                    _statusMessage.value = "ファイル添付に失敗しました: ${e.message}"
+                }
+            }
+        }
+    }
+
+    private fun queryDisplayName(uri: Uri): String? = runCatching {
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) c.getString(0) else null
+        } ?: uri.lastPathSegment?.substringAfterLast('/')
+    }.getOrNull()
+
     fun sendMessage(userText: String) {
         val trimmed = userText.trim()
-        if (trimmed.isEmpty() && _pendingAttachmentDataUrl.value == null) return
+        val files = _pendingFileAttachments.value
+        if (trimmed.isEmpty() && _pendingAttachmentDataUrl.value == null && files.isEmpty()) return
         val running = serverState.value as? ServerState.Running
         if (running == null) {
             _statusMessage.value = "先にモデルを選択してください"
@@ -422,6 +512,25 @@ class MainViewModel @Inject constructor(
 
         val attached = _pendingAttachmentDataUrl.value
         _pendingAttachmentDataUrl.value = null
+        _pendingFileAttachments.value = emptyList()
+
+        val combinedText = buildString {
+            if (files.isNotEmpty()) {
+                for (f in files) {
+                    appendLine("[添付ファイル: ${f.fileName}]")
+                    appendLine("```")
+                    appendLine(f.content)
+                    appendLine("```")
+                    appendLine()
+                }
+            }
+            if (trimmed.isNotEmpty()) {
+                append(trimmed)
+            } else if (files.isNotEmpty()) {
+                append("添付したファイルの内容を確認してください。")
+            }
+        }
+
         val activeModel = _models.value.firstOrNull { it.id == settings.value.activeModelId }
         val now = System.currentTimeMillis()
         val convId = _activeConversationId.value ?: UUID.randomUUID().toString().also {
@@ -429,7 +538,7 @@ class MainViewModel @Inject constructor(
         }
         val isNewConversation = _messages.value.isEmpty()
 
-        val userMsg = UiChatMessage(isUser = true, text = trimmed, imageDataUrl = attached)
+        val userMsg = UiChatMessage(isUser = true, text = combinedText, imageDataUrl = attached)
         val assistantMsg = UiChatMessage(isUser = false, text = "", isStreaming = true)
         _messages.update { it + userMsg + assistantMsg }
 
@@ -443,7 +552,7 @@ class MainViewModel @Inject constructor(
         chatJob?.cancel()
         chatJob = viewModelScope.launch {
             if (isNewConversation) {
-                val title = trimmed.ifBlank { "画像チャット" }.take(32)
+                val title = trimmed.ifBlank { files.firstOrNull()?.fileName ?: "画像チャット" }.take(32)
                 chatDao.upsertConversation(
                     ConversationEntity(
                         id = convId,
@@ -599,11 +708,19 @@ class MainViewModel @Inject constructor(
                 cachedRepoFiles = details
                 val bundles = client.groupQuantBundles(details.first)
                 val recommended = pickRecommendedBundle(bundles)
+                val companionOnly = if (bundles.isEmpty()) {
+                    client.extractRepoCompanions(repoId, details.first)
+                } else {
+                    emptyList()
+                }
+                val defaultCompanionUrls = companionOnly.filter { it.selectedByDefault }.map { it.file.downloadUrl }.toSet()
                 _exploreSheet.value = ExploreSheetState(
                     repoId = repoId,
                     isLoading = false,
                     bundles = bundles,
                     selectedBundle = recommended,
+                    companionOnlyItems = companionOnly,
+                    selectedSidecarPaths = defaultCompanionUrls,
                 )
                 if (recommended != null) resolveSidecarsFor(repoId, recommended)
             }.onFailure { e ->
@@ -650,22 +767,40 @@ class MainViewModel @Inject constructor(
 
     fun startSelectedDownload() {
         val st = _exploreSheet.value ?: return
-        val plan = st.downloadPlan ?: return
-        val selected = plan.sidecars.filter { it.file.downloadUrl in st.selectedSidecarPaths }
         val s = settings.value
-        val err = downloadManager.enqueuePlan(
-            plan = plan,
-            selectedSidecars = selected,
-            modelsRootDir = s.modelsDir,
-            hfToken = s.hfToken,
-            wifiOnly = s.wifiOnlyDownloads,
-            onBatchCompleted = { scanModels() },
-        )
-        if (err != null) {
-            _statusMessage.value = err
-        } else {
-            _exploreSheet.value = null
-            _statusMessage.value = "本体と対応サイドカー (${selected.size}件) をダウンロード開始しました"
+        val plan = st.downloadPlan
+        if (plan != null) {
+            val selected = plan.sidecars.filter { it.file.downloadUrl in st.selectedSidecarPaths }
+            val err = downloadManager.enqueuePlan(
+                plan = plan,
+                selectedSidecars = selected,
+                modelsRootDir = s.modelsDir,
+                hfToken = s.hfToken,
+                wifiOnly = s.wifiOnlyDownloads,
+                onBatchCompleted = { scanModels() },
+            )
+            if (err != null) {
+                _statusMessage.value = err
+            } else {
+                _exploreSheet.value = null
+                _statusMessage.value = "本体と対応ファイル (${selected.size}件) をダウンロード開始しました"
+            }
+        } else if (st.companionOnlyItems.isNotEmpty()) {
+            val selected = st.companionOnlyItems.filter { it.file.downloadUrl in st.selectedSidecarPaths }
+            val err = downloadManager.enqueueCompanionsOnly(
+                repoId = st.repoId,
+                selectedSidecars = selected,
+                modelsRootDir = s.modelsDir,
+                hfToken = s.hfToken,
+                wifiOnly = s.wifiOnlyDownloads,
+                onBatchCompleted = { scanModels() },
+            )
+            if (err != null) {
+                _statusMessage.value = err
+            } else {
+                _exploreSheet.value = null
+                _statusMessage.value = "アダプタ / 同梱ファイル (${selected.size}件) をダウンロード開始しました"
+            }
         }
     }
 
@@ -707,7 +842,8 @@ class MainViewModel @Inject constructor(
             result.onSuccess { (raw, parsed) ->
                 activeSidecarIndex = parsed
                 settingsStore.update { it.copy(cachedSidecarIndexJson = raw) }
-                _statusMessage.value = "サイドカー索引を更新しました (${parsed.entries.size}件)"
+                scanModels()
+                _statusMessage.value = "サイドカー索引・拡張ルールを更新しました (索引 ${parsed.entries.size}件 / ルール ${parsed.companionRules.size}件)"
             }.onFailure { e ->
                 _statusMessage.value = "サイドカー索引の更新に失敗しました: ${e.message}"
             }
@@ -843,11 +979,13 @@ class MainViewModel @Inject constructor(
                     appendLine("  - ${e.variant.id}: ${e.llamaTag} (build=${e.llamaBuild}, backends=${e.backends.joinToString(",")}, htp=${e.availableHtpArches.joinToString(",")})")
                 }
             }
+            val caps = engineCapabilities.value
+            appendLine("Engine Capabilities: probed=${caps.isProbed} (flags=${caps.supportedFlags.size}) lora=${caps.supportsLora} loraScaled=${caps.supportsLoraScaled} cvec=${caps.supportsControlVector} mmproj=${caps.supportsMmproj} spec=${caps.supportsSpecType} vocoder=${caps.supportsVocoder}")
             appendLine("Shared Models Dir: ${s.modelsDir} (allFilesAccess=${hasAllFilesAccess()})")
             appendLine("Models Found: ${_models.value.size}")
             appendLine("Server State: ${state::class.simpleName}")
             if (state is ServerState.Running) {
-                appendLine("Active Config: badge=${state.config.badgeLabel}, device=${state.config.deviceArg}, spec=${state.config.speculative}, load=${state.config.loadMode}, lazy=${state.config.lazyMode}")
+                appendLine("Active Config: badge=${state.config.badgeLabel}, device=${state.config.deviceArg}, spec=${state.config.speculative}, load=${state.config.loadMode}, lazy=${state.config.lazyMode}, companions=${state.config.appliedCompanions.joinToString(",")}")
             }
             appendLine("Failure History (${s.failureHistory.size}):")
             s.failureHistory.takeLast(10).forEach { f ->

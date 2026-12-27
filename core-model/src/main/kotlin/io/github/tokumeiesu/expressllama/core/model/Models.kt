@@ -44,6 +44,85 @@ enum class SidecarKind {
     DRAFT_DFLASH2,
     DRAFT_DSPARK,
     DRAFT_SIMPLE,
+    LORA_ADAPTER,
+    CONTROL_VECTOR,
+    VOCODER,
+    OTHER_COMPANION,
+}
+
+/**
+ * Dynamic companion file classification rule (extensible via remote sidecar-index.json
+ * so future llama.cpp auxiliary GGUF formats work without requiring an app update).
+ */
+@Serializable
+data class CompanionRule(
+    val id: String,
+    val filePattern: String,
+    val kind: SidecarKind = SidecarKind.OTHER_COMPANION,
+    val cliFlag: String? = null,
+    val scaledCliFlag: String? = null,
+    val supportsScaling: Boolean = false,
+    val commaSeparated: Boolean = false,
+    val defaultSelected: Boolean = false,
+    val label: String = "",
+    val description: String = "",
+)
+
+/**
+ * Runtime capabilities discovered directly from `llama-server --help` on the installed engine plugin.
+ * Lets ExpressLlama automatically adapt to newly added llama.cpp companion flags and avoid passing
+ * flags that an older installed engine does not support.
+ */
+@Serializable
+data class EngineCapabilities(
+    val supportedFlags: Set<String> = emptySet(),
+    val probedAtBuild: Int = 0,
+) {
+    val isProbed: Boolean get() = supportedFlags.isNotEmpty()
+
+    fun supportsFlag(flag: String): Boolean {
+        if (supportedFlags.isEmpty()) return true // Optimistic fallback before first probe completes.
+        return flag.lowercase() in supportedFlags
+    }
+
+    val supportsMmproj: Boolean get() = supportsFlag("--mmproj") || supportsFlag("-mm")
+    val supportsLora: Boolean get() = supportsFlag("--lora")
+    val supportsLoraScaled: Boolean get() = supportsFlag("--lora-scaled")
+    val supportsControlVector: Boolean get() = supportsFlag("--control-vector")
+    val supportsControlVectorScaled: Boolean get() = supportsFlag("--control-vector-scaled")
+    val supportsDraftModel: Boolean get() = supportsFlag("--model-draft") || supportsFlag("-md")
+    val supportsSpecType: Boolean get() = supportsFlag("--spec-type")
+    val supportsVocoder: Boolean get() = supportsFlag("--model-vocoder") || supportsFlag("-mv")
+    val supportsLoadMode: Boolean get() = supportsFlag("--load-mode")
+    val supportsLazyMode: Boolean get() = supportsFlag("--lazy-mode")
+
+    fun supportsSidecar(kind: SidecarKind, customCliFlag: String? = null): Boolean = when {
+        !customCliFlag.isNullOrBlank() -> supportsFlag(customCliFlag)
+        kind == SidecarKind.MMPROJ -> supportsMmproj
+        kind == SidecarKind.LORA_ADAPTER -> supportsLora || supportsLoraScaled
+        kind == SidecarKind.CONTROL_VECTOR -> supportsControlVector || supportsControlVectorScaled
+        kind == SidecarKind.VOCODER -> supportsVocoder
+        kind == SidecarKind.MTP_HEAD ||
+            kind == SidecarKind.DRAFT_DFLASH ||
+            kind == SidecarKind.DRAFT_DFLASH2 ||
+            kind == SidecarKind.DRAFT_DSPARK ||
+            kind == SidecarKind.DRAFT_SIMPLE -> supportsSpecType || supportsDraftModel
+        else -> false
+    }
+
+    companion object {
+        val DEFAULT = EngineCapabilities()
+
+        private val FLAG_REGEX = Regex("""(?<![A-Za-z0-9])(--[a-z][a-z0-9-]*|-[a-zA-Z]{1,4})(?=[\s,=/\]]|$)""")
+
+        fun parseHelpOutput(helpText: String, engineBuild: Int = 0): EngineCapabilities {
+            val flags = FLAG_REGEX.findAll(helpText)
+                .map { it.groupValues[1].lowercase() }
+                .filter { it.startsWith("--") || it.length in 2..4 }
+                .toSet()
+            return EngineCapabilities(supportedFlags = flags, probedAtBuild = engineBuild)
+        }
+    }
 }
 
 @Serializable
@@ -143,6 +222,13 @@ data class SidecarAsset(
     val fileName: String,
     val sizeBytes: Long,
     val sourceRepo: String = "",
+    val cliFlag: String? = null,
+    val scaledCliFlag: String? = null,
+    val supportsScaling: Boolean = false,
+    val commaSeparated: Boolean = false,
+    val adapterType: String? = null,
+    val ggufType: String? = null,
+    val label: String = "",
 )
 
 @Serializable
@@ -165,6 +251,10 @@ data class ModelAsset(
     val hasDFlash2: Boolean get() = sidecars.any { it.kind == SidecarKind.DRAFT_DFLASH2 }
     val hasDFlash: Boolean get() = sidecars.any { it.kind == SidecarKind.DRAFT_DFLASH }
     val hasDSpark: Boolean get() = sidecars.any { it.kind == SidecarKind.DRAFT_DSPARK }
+    val loraAdapters: List<SidecarAsset> get() = sidecars.filter { it.kind == SidecarKind.LORA_ADAPTER }
+    val controlVectors: List<SidecarAsset> get() = sidecars.filter { it.kind == SidecarKind.CONTROL_VECTOR }
+    val hasLora: Boolean get() = loraAdapters.isNotEmpty()
+    val hasControlVector: Boolean get() = controlVectors.isNotEmpty()
 }
 
 @Serializable
@@ -180,6 +270,10 @@ data class ModelLaunchOverrides(
     val kvCacheTypeV: String? = null,
     val htpSessionCount: Int = 0, // 0 = auto
     val customArgs: String = "",
+    /** null = auto (enable mmproj & repair LoRA by default; optional LoRA/cvec stay user-selectable). */
+    val enabledSidecarPaths: List<String>? = null,
+    /** Optional per-file scaling factors for LoRA / control vector / scalable companion files. */
+    val sidecarScales: Map<String, Float> = emptyMap(),
 )
 
 @Serializable
@@ -211,4 +305,5 @@ data class ResolvedLaunchConfig(
     val cliArgs: List<String>,
     val badgeLabel: String,
     val reasonSummary: String,
+    val appliedCompanions: List<String> = emptyList(),
 )
