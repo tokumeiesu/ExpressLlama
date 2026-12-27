@@ -81,6 +81,8 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
     val hardware by viewModel.hardware.collectAsState()
     val engines by viewModel.installedEngines.collectAsState()
     val models by viewModel.models.collectAsState()
+    val conversations by viewModel.conversations.collectAsState()
+    val activeConversationId by viewModel.activeConversationId.collectAsState()
     val serverState by viewModel.serverState.collectAsState()
     val telemetry by viewModel.telemetry.collectAsState()
     val messages by viewModel.messages.collectAsState()
@@ -178,6 +180,8 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
                     0 -> ChatScreen(
                         models = models,
                         activeModelId = settings.activeModelId,
+                        conversations = conversations,
+                        activeConversationId = activeConversationId,
                         serverState = serverState,
                         telemetry = telemetry,
                         messages = messages,

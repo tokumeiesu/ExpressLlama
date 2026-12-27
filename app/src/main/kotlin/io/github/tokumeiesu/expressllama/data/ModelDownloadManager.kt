@@ -1,10 +1,16 @@
 package io.github.tokumeiesu.expressllama.data
 
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.os.StatFs
+import dagger.hilt.android.qualifiers.ApplicationContext
 import io.github.tokumeiesu.expressllama.core.hf.HfFileEntry
 import io.github.tokumeiesu.expressllama.core.hf.ModelDownloadPlan
 import io.github.tokumeiesu.expressllama.core.hf.ResolvedSidecar
 import io.github.tokumeiesu.expressllama.core.model.SidecarKind
 import io.github.tokumeiesu.expressllama.core.model.StoragePaths
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -13,6 +19,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -22,6 +29,7 @@ import java.io.IOException
 import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlin.coroutines.coroutineContext
 
 enum class DownloadStatus {
     QUEUED,
@@ -45,26 +53,59 @@ data class DownloadTaskState(
         get() = if (totalBytes > 0L) (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
 }
 
+private data class DownloadJobSpec(
+    val file: HfFileEntry,
+    val dest: File,
+    val hfToken: String,
+    val onBatchCompleted: () -> Unit,
+)
+
 /**
  * Resumable HTTP Range downloader storing model shards and auto-resolved sidecars together
  * inside the user-accessible shared directory (default /storage/emulated/0/Download/ExpressLlama/models/<owner>__<repo>/).
+ * Supports pause, resume, retry, remove, Wi-Fi-only gating, and pre-download free-space checks.
  */
 @Singleton
-class ModelDownloadManager @Inject constructor() {
+class ModelDownloadManager @Inject constructor(
+    @param:ApplicationContext private val context: Context,
+) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val httpClient = OkHttpClient()
     private val activeJobs = mutableMapOf<String, Job>()
+    private val specs = mutableMapOf<String, DownloadJobSpec>()
 
     private val _tasks = MutableStateFlow<List<DownloadTaskState>>(emptyList())
     val tasks: StateFlow<List<DownloadTaskState>> = _tasks.asStateFlow()
+
+    fun availableStorageBytes(dirPath: String): Long = runCatching {
+        val dir = File(dirPath).apply { mkdirs() }
+        StatFs(dir.absolutePath).availableBytes
+    }.getOrDefault(Long.MAX_VALUE)
+
+    fun isOnUnmeteredWifi(): Boolean = runCatching {
+        val cm = context.getSystemService(ConnectivityManager::class.java)
+        val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return@runCatching false
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+    }.getOrDefault(true)
 
     fun enqueuePlan(
         plan: ModelDownloadPlan,
         selectedSidecars: List<ResolvedSidecar>,
         modelsRootDir: String,
         hfToken: String,
+        wifiOnly: Boolean = false,
         onBatchCompleted: () -> Unit,
-    ) {
+    ): String? {
+        if (wifiOnly && !isOnUnmeteredWifi()) {
+            return "Wi-Fi 限定ダウンロードが有効です。Wi-Fi に接続するか設定を変更してください。"
+        }
+        val totalNeeded = plan.quantBundle.totalSizeBytes + selectedSidecars.sumOf { it.file.sizeBytes }
+        val freeBytes = availableStorageBytes(modelsRootDir)
+        if (freeBytes < totalNeeded + 256L * 1024 * 1024) {
+            return "空き容量が不足しています（必要: 約 ${(totalNeeded / (1024 * 1024))} MB）"
+        }
+
         val repoDir = File(StoragePaths.repoSubdir(modelsRootDir, plan.mainRepoId)).apply { mkdirs() }
         val entries = buildList<Triple<String, HfFileEntry, File>> {
             plan.quantBundle.shardFiles.forEachIndexed { idx, file ->
@@ -99,6 +140,7 @@ class ModelDownloadManager @Inject constructor() {
 
         val taskIds = entries.map { (label, file, dest) ->
             val id = UUID.randomUUID().toString()
+            specs[id] = DownloadJobSpec(file, dest, hfToken, onBatchCompleted)
             val task = DownloadTaskState(
                 id = id,
                 title = plan.mainRepoId.substringAfterLast('/'),
@@ -107,26 +149,57 @@ class ModelDownloadManager @Inject constructor() {
                 totalBytes = file.sizeBytes,
             )
             _tasks.update { it + task }
-            Triple(id, file, dest)
+            id
         }
 
-        scope.launch {
+        val batchJob = scope.launch {
             var allOk = true
-            for ((id, file, dest) in taskIds) {
-                val ok = downloadFileResumable(id, file, dest, hfToken)
+            for (id in taskIds) {
+                val spec = specs[id] ?: continue
+                val ok = downloadFileResumable(id, spec.file, spec.dest, spec.hfToken)
                 if (!ok) allOk = false
             }
             if (allOk) onBatchCompleted()
         }
+        taskIds.forEach { activeJobs[it] = batchJob }
+        return null
     }
 
-    fun cancelTask(taskId: String) {
+    fun pauseTask(taskId: String) {
         activeJobs.remove(taskId)?.cancel()
-        updateTask(taskId) { it.copy(status = DownloadStatus.PAUSED) }
+        updateTask(taskId) {
+            if (it.status == DownloadStatus.DOWNLOADING || it.status == DownloadStatus.QUEUED) {
+                it.copy(status = DownloadStatus.PAUSED)
+            } else it
+        }
+    }
+
+    fun resumeOrRetryTask(taskId: String) {
+        val spec = specs[taskId] ?: return
+        activeJobs.remove(taskId)?.cancel()
+        val job = scope.launch {
+            val ok = downloadFileResumable(taskId, spec.file, spec.dest, spec.hfToken)
+            if (ok) spec.onBatchCompleted()
+        }
+        activeJobs[taskId] = job
+    }
+
+    fun removeTask(taskId: String, deletePartFile: Boolean = true) {
+        activeJobs.remove(taskId)?.cancel()
+        val spec = specs.remove(taskId)
+        if (deletePartFile && spec != null) {
+            File(spec.dest.parentFile, "${spec.dest.name}.part").delete()
+        }
+        _tasks.update { list -> list.filterNot { it.id == taskId } }
     }
 
     fun clearFinished() {
-        _tasks.update { list -> list.filter { it.status != DownloadStatus.COMPLETED } }
+        _tasks.update { list ->
+            val keep = list.filter { it.status != DownloadStatus.COMPLETED }
+            val removed = list.filter { it.status == DownloadStatus.COMPLETED }.map { it.id }
+            removed.forEach { specs.remove(it); activeJobs.remove(it) }
+            keep
+        }
     }
 
     private suspend fun downloadFileResumable(
@@ -169,7 +242,7 @@ class ModelDownloadManager @Inject constructor() {
                     body.byteStream().use { input ->
                         val buf = ByteArray(128 * 1024)
                         var lastReport = 0L
-                        while (true) {
+                        while (coroutineContext.isActive) {
                             val n = input.read(buf)
                             if (n <= 0) break
                             out.write(buf, 0, n)
@@ -182,6 +255,10 @@ class ModelDownloadManager @Inject constructor() {
                         }
                     }
                 }
+                if (!coroutineContext.isActive) {
+                    updateTask(id) { it.copy(status = DownloadStatus.PAUSED) }
+                    return false
+                }
                 if (dest.exists()) dest.delete()
                 if (!part.renameTo(dest)) {
                     throw IOException("ファイル移動に失敗: ${dest.name}")
@@ -189,6 +266,9 @@ class ModelDownloadManager @Inject constructor() {
                 updateTask(id) { it.copy(downloadedBytes = dest.length(), totalBytes = dest.length(), status = DownloadStatus.COMPLETED) }
                 true
             }
+        } catch (_: CancellationException) {
+            updateTask(id) { it.copy(status = DownloadStatus.PAUSED) }
+            false
         } catch (e: Exception) {
             updateTask(id) { it.copy(status = DownloadStatus.FAILED, error = e.message ?: "ダウンロードエラー") }
             false

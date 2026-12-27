@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -30,6 +31,10 @@ data class AppSettings(
     val hfToken: String = "",
     val dynamicColor: Boolean = true,
     val autoCheckUpdates: Boolean = true,
+    val wifiOnlyDownloads: Boolean = false,
+    val exposeLanApi: Boolean = false,
+    val lanApiKey: String = "",
+    val cachedSidecarIndexJson: String = "",
     val defaultBackend: BackendType = BackendType.AUTO,
     val defaultSpeculative: SpeculativeMode = SpeculativeMode.AUTO,
     val modelOverrides: Map<String, ModelLaunchOverrides> = emptyMap(),
@@ -51,6 +56,10 @@ class AppSettingsStore @Inject constructor(
         val HF_TOKEN = stringPreferencesKey("hf_token")
         val DYNAMIC_COLOR = booleanPreferencesKey("dynamic_color")
         val AUTO_CHECK_UPDATES = booleanPreferencesKey("auto_check_updates")
+        val WIFI_ONLY_DL = booleanPreferencesKey("wifi_only_downloads")
+        val EXPOSE_LAN_API = booleanPreferencesKey("expose_lan_api")
+        val LAN_API_KEY = stringPreferencesKey("lan_api_key")
+        val CACHED_SIDECAR_INDEX = stringPreferencesKey("cached_sidecar_index_json")
         val DEFAULT_BACKEND = stringPreferencesKey("default_backend")
         val DEFAULT_SPEC = stringPreferencesKey("default_spec")
         val MODEL_OVERRIDES = stringPreferencesKey("model_overrides")
@@ -59,68 +68,27 @@ class AppSettingsStore @Inject constructor(
         val SYSTEM_PROMPT = stringPreferencesKey("system_prompt")
     }
 
-    val settingsFlow: Flow<AppSettings> = context.expressPrefs.data.map { p ->
-        AppSettings(
-            modelsDir = p[Keys.MODELS_DIR] ?: StoragePaths.DEFAULT_SHARED_MODELS_DIR,
-            extraScanDirs = p[Keys.EXTRA_SCAN_DIRS]
-                ?.let { runCatching { json.decodeFromString<List<String>>(it) }.getOrNull() }
-                ?: emptyList(),
-            githubRepo = p[Keys.GITHUB_REPO] ?: BuildConfig.DEFAULT_GITHUB_REPO,
-            hfToken = p[Keys.HF_TOKEN].orEmpty(),
-            dynamicColor = p[Keys.DYNAMIC_COLOR] ?: true,
-            autoCheckUpdates = p[Keys.AUTO_CHECK_UPDATES] ?: true,
-            defaultBackend = p[Keys.DEFAULT_BACKEND]
-                ?.let { runCatching { BackendType.valueOf(it) }.getOrNull() }
-                ?: BackendType.AUTO,
-            defaultSpeculative = p[Keys.DEFAULT_SPEC]
-                ?.let { runCatching { SpeculativeMode.valueOf(it) }.getOrNull() }
-                ?: SpeculativeMode.AUTO,
-            modelOverrides = p[Keys.MODEL_OVERRIDES]
-                ?.let { runCatching { json.decodeFromString<Map<String, ModelLaunchOverrides>>(it) }.getOrNull() }
-                ?: emptyMap(),
-            failureHistory = p[Keys.FAILURE_HISTORY]
-                ?.let { runCatching { json.decodeFromString<List<AccelerationFailureRecord>>(it) }.getOrNull() }
-                ?: emptyList(),
-            activeModelId = p[Keys.ACTIVE_MODEL_ID],
-            systemPrompt = p[Keys.SYSTEM_PROMPT]
-                ?: "あなたは親切で正確なAIアシスタントです。日本語で分かりやすく回答してください。",
-        )
-    }
+    val settingsFlow: Flow<AppSettings> = context.expressPrefs.data.map { p -> readFrom(p) }
 
     suspend fun update(transform: (AppSettings) -> AppSettings) {
         context.expressPrefs.edit { prefs ->
-            val current = AppSettings(
-                modelsDir = prefs[Keys.MODELS_DIR] ?: StoragePaths.DEFAULT_SHARED_MODELS_DIR,
-                extraScanDirs = prefs[Keys.EXTRA_SCAN_DIRS]
-                    ?.let { runCatching { json.decodeFromString<List<String>>(it) }.getOrNull() }
-                    ?: emptyList(),
-                githubRepo = prefs[Keys.GITHUB_REPO] ?: BuildConfig.DEFAULT_GITHUB_REPO,
-                hfToken = prefs[Keys.HF_TOKEN].orEmpty(),
-                dynamicColor = prefs[Keys.DYNAMIC_COLOR] ?: true,
-                autoCheckUpdates = prefs[Keys.AUTO_CHECK_UPDATES] ?: true,
-                defaultBackend = prefs[Keys.DEFAULT_BACKEND]
-                    ?.let { runCatching { BackendType.valueOf(it) }.getOrNull() }
-                    ?: BackendType.AUTO,
-                defaultSpeculative = prefs[Keys.DEFAULT_SPEC]
-                    ?.let { runCatching { SpeculativeMode.valueOf(it) }.getOrNull() }
-                    ?: SpeculativeMode.AUTO,
-                modelOverrides = prefs[Keys.MODEL_OVERRIDES]
-                    ?.let { runCatching { json.decodeFromString<Map<String, ModelLaunchOverrides>>(it) }.getOrNull() }
-                    ?: emptyMap(),
-                failureHistory = prefs[Keys.FAILURE_HISTORY]
-                    ?.let { runCatching { json.decodeFromString<List<AccelerationFailureRecord>>(it) }.getOrNull() }
-                    ?: emptyList(),
-                activeModelId = prefs[Keys.ACTIVE_MODEL_ID],
-                systemPrompt = prefs[Keys.SYSTEM_PROMPT]
-                    ?: "あなたは親切で正確なAIアシスタントです。日本語で分かりやすく回答してください。",
-            )
-            val next = transform(current)
+            val current = readFrom(prefs)
+            val rawNext = transform(current)
+            val next = if (rawNext.exposeLanApi && rawNext.lanApiKey.isBlank()) {
+                rawNext.copy(lanApiKey = "el-${UUID.randomUUID().toString().replace("-", "")}")
+            } else {
+                rawNext
+            }
             prefs[Keys.MODELS_DIR] = next.modelsDir
             prefs[Keys.EXTRA_SCAN_DIRS] = json.encodeToString(next.extraScanDirs)
             prefs[Keys.GITHUB_REPO] = next.githubRepo
             prefs[Keys.HF_TOKEN] = next.hfToken
             prefs[Keys.DYNAMIC_COLOR] = next.dynamicColor
             prefs[Keys.AUTO_CHECK_UPDATES] = next.autoCheckUpdates
+            prefs[Keys.WIFI_ONLY_DL] = next.wifiOnlyDownloads
+            prefs[Keys.EXPOSE_LAN_API] = next.exposeLanApi
+            prefs[Keys.LAN_API_KEY] = next.lanApiKey
+            prefs[Keys.CACHED_SIDECAR_INDEX] = next.cachedSidecarIndexJson
             prefs[Keys.DEFAULT_BACKEND] = next.defaultBackend.name
             prefs[Keys.DEFAULT_SPEC] = next.defaultSpeculative.name
             prefs[Keys.MODEL_OVERRIDES] = json.encodeToString(next.modelOverrides)
@@ -129,4 +97,34 @@ class AppSettingsStore @Inject constructor(
             prefs[Keys.SYSTEM_PROMPT] = next.systemPrompt
         }
     }
+
+    private fun readFrom(p: androidx.datastore.preferences.core.Preferences): AppSettings = AppSettings(
+        modelsDir = p[Keys.MODELS_DIR] ?: StoragePaths.DEFAULT_SHARED_MODELS_DIR,
+        extraScanDirs = p[Keys.EXTRA_SCAN_DIRS]
+            ?.let { runCatching { json.decodeFromString<List<String>>(it) }.getOrNull() }
+            ?: emptyList(),
+        githubRepo = p[Keys.GITHUB_REPO] ?: BuildConfig.DEFAULT_GITHUB_REPO,
+        hfToken = p[Keys.HF_TOKEN].orEmpty(),
+        dynamicColor = p[Keys.DYNAMIC_COLOR] ?: true,
+        autoCheckUpdates = p[Keys.AUTO_CHECK_UPDATES] ?: true,
+        wifiOnlyDownloads = p[Keys.WIFI_ONLY_DL] ?: false,
+        exposeLanApi = p[Keys.EXPOSE_LAN_API] ?: false,
+        lanApiKey = p[Keys.LAN_API_KEY].orEmpty(),
+        cachedSidecarIndexJson = p[Keys.CACHED_SIDECAR_INDEX].orEmpty(),
+        defaultBackend = p[Keys.DEFAULT_BACKEND]
+            ?.let { runCatching { BackendType.valueOf(it) }.getOrNull() }
+            ?: BackendType.AUTO,
+        defaultSpeculative = p[Keys.DEFAULT_SPEC]
+            ?.let { runCatching { SpeculativeMode.valueOf(it) }.getOrNull() }
+            ?: SpeculativeMode.AUTO,
+        modelOverrides = p[Keys.MODEL_OVERRIDES]
+            ?.let { runCatching { json.decodeFromString<Map<String, ModelLaunchOverrides>>(it) }.getOrNull() }
+            ?: emptyMap(),
+        failureHistory = p[Keys.FAILURE_HISTORY]
+            ?.let { runCatching { json.decodeFromString<List<AccelerationFailureRecord>>(it) }.getOrNull() }
+            ?: emptyList(),
+        activeModelId = p[Keys.ACTIVE_MODEL_ID],
+        systemPrompt = p[Keys.SYSTEM_PROMPT]
+            ?: "あなたは親切で正確なAIアシスタントです。日本語で分かりやすく回答してください。",
+    )
 }

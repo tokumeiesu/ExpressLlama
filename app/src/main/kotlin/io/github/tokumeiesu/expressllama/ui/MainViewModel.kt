@@ -12,6 +12,7 @@ import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import io.github.tokumeiesu.expressllama.BuildConfig
+import io.github.tokumeiesu.expressllama.core.hf.HfFileEntry
 import io.github.tokumeiesu.expressllama.core.hf.HfModelSummary
 import io.github.tokumeiesu.expressllama.core.hf.HfSearchFilter
 import io.github.tokumeiesu.expressllama.core.hf.HuggingFaceClient
@@ -26,6 +27,7 @@ import io.github.tokumeiesu.expressllama.core.model.EngineVariant
 import io.github.tokumeiesu.expressllama.core.model.HardwareProfile
 import io.github.tokumeiesu.expressllama.core.model.ModelAsset
 import io.github.tokumeiesu.expressllama.core.model.ModelLaunchOverrides
+import io.github.tokumeiesu.expressllama.core.model.ReasoningParser
 import io.github.tokumeiesu.expressllama.core.model.ResolvedLaunchConfig
 import io.github.tokumeiesu.expressllama.core.model.SpeculativeMode
 import io.github.tokumeiesu.expressllama.core.runtime.ChatPayloadMessage
@@ -37,6 +39,7 @@ import io.github.tokumeiesu.expressllama.core.runtime.OpenAiSseClient
 import io.github.tokumeiesu.expressllama.core.runtime.RuntimeTelemetry
 import io.github.tokumeiesu.expressllama.core.runtime.ServerState
 import io.github.tokumeiesu.expressllama.core.runtime.SharedModelScanner
+import io.github.tokumeiesu.expressllama.core.runtime.StreamDelta
 import io.github.tokumeiesu.expressllama.core.updater.AvailableUpdate
 import io.github.tokumeiesu.expressllama.core.updater.GitHubSelfUpdater
 import io.github.tokumeiesu.expressllama.data.AppSettings
@@ -44,6 +47,11 @@ import io.github.tokumeiesu.expressllama.data.AppSettingsStore
 import io.github.tokumeiesu.expressllama.data.DownloadTaskState
 import io.github.tokumeiesu.expressllama.data.EngineForegroundService
 import io.github.tokumeiesu.expressllama.data.ModelDownloadManager
+import io.github.tokumeiesu.expressllama.data.UpdateCheckWorker
+import io.github.tokumeiesu.expressllama.data.db.ChatDao
+import io.github.tokumeiesu.expressllama.data.db.ChatMessageEntity
+import io.github.tokumeiesu.expressllama.data.db.ConversationEntity
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -54,8 +62,13 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import java.io.File
+import java.net.Inet4Address
+import java.net.NetworkInterface
 import java.util.UUID
 import javax.inject.Inject
 
@@ -68,6 +81,7 @@ data class UiChatMessage(
     val tokensPerSecond: Double? = null,
     val draftAcceptancePercent: Double? = null,
     val isStreaming: Boolean = false,
+    val isThinkingInProgress: Boolean = false,
 )
 
 data class ExploreSheetState(
@@ -86,9 +100,11 @@ class MainViewModel @Inject constructor(
     @param:ApplicationContext private val context: Context,
     private val settingsStore: AppSettingsStore,
     private val downloadManager: ModelDownloadManager,
+    private val chatDao: ChatDao,
 ) : ViewModel() {
 
     private val json = Json { ignoreUnknownKeys = true }
+    private val httpClient = OkHttpClient()
     private val hardwareDetector = HardwareDetector(context)
     private val pluginLocator = EnginePluginLocator(context)
     private val processManager = LlamaServerProcessManager()
@@ -96,24 +112,28 @@ class MainViewModel @Inject constructor(
     private val scanner = SharedModelScanner()
     private val updater = GitHubSelfUpdater(context)
 
-    private val sidecarIndex: SidecarIndex by lazy {
-        runCatching {
-            val raw = context.assets.open("sidecar-index.json").bufferedReader().use { it.readText() }
-            json.decodeFromString<SidecarIndex>(raw)
-        }.getOrDefault(SidecarIndex())
-    }
-
+    private var activeSidecarIndex: SidecarIndex = SidecarIndex()
     private var currentHfToken: String = ""
-    private val hfClient by lazy {
-        HuggingFaceClient(tokenProvider = { currentHfToken }, sidecarIndex = sidecarIndex)
-    }
+
+    private fun createHfClient(): HuggingFaceClient =
+        HuggingFaceClient(
+            httpClient = httpClient,
+            tokenProvider = { currentHfToken },
+            sidecarIndex = activeSidecarIndex,
+        )
 
     val settings: StateFlow<AppSettings> = settingsStore.settingsFlow
         .stateIn(viewModelScope, SharingStarted.Eagerly, AppSettings())
 
+    val conversations: StateFlow<List<ConversationEntity>> = chatDao.observeConversations()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
     val serverState: StateFlow<ServerState> = processManager.state
     val telemetry: StateFlow<RuntimeTelemetry> = processManager.telemetry
     val downloads: StateFlow<List<DownloadTaskState>> = downloadManager.tasks
+
+    private val _activeConversationId = MutableStateFlow<String?>(null)
+    val activeConversationId: StateFlow<String?> = _activeConversationId.asStateFlow()
 
     private val _hardware = MutableStateFlow(hardwareDetector.detectBaseProfile())
     val hardware: StateFlow<HardwareProfile> = _hardware.asStateFlow()
@@ -160,20 +180,69 @@ class MainViewModel @Inject constructor(
     val statusMessage: StateFlow<String?> = _statusMessage.asStateFlow()
 
     private var chatJob: Job? = null
-    private var cachedRepoFiles: Pair<List<io.github.tokumeiesu.expressllama.core.hf.HfFileEntry>, List<String>>? = null
+    private var cachedRepoFiles: Pair<List<HfFileEntry>, List<String>>? = null
 
     private val localPort = 18080
-    private val localApiKey = UUID.randomUUID().toString()
+    private val ephemeralApiKey = UUID.randomUUID().toString()
 
     init {
+        activeSidecarIndex = loadBundledSidecarIndex()
         viewModelScope.launch {
-            settings.collect { s -> currentHfToken = s.hfToken }
+            settings.collect { s ->
+                currentHfToken = s.hfToken
+                if (s.cachedSidecarIndexJson.isNotBlank()) {
+                    runCatching { json.decodeFromString<SidecarIndex>(s.cachedSidecarIndexJson) }
+                        .onSuccess { activeSidecarIndex = it }
+                }
+            }
         }
         refreshEnvironmentAndProbe()
         viewModelScope.launch {
             val s = settingsStore.settingsFlow.first()
+            UpdateCheckWorker.schedule(context, s.autoCheckUpdates)
             scanModels(s)
+            restoreLatestConversation()
             if (s.autoCheckUpdates) checkForUpdates(silent = true)
+        }
+    }
+
+    private fun loadBundledSidecarIndex(): SidecarIndex = runCatching {
+        val raw = context.assets.open("sidecar-index.json").bufferedReader().use { it.readText() }
+        json.decodeFromString<SidecarIndex>(raw)
+    }.getOrDefault(SidecarIndex())
+
+    private suspend fun restoreLatestConversation() {
+        val list = chatDao.observeConversations().first()
+        val latest = list.firstOrNull() ?: return
+        selectConversation(latest.id)
+    }
+
+    fun selectConversation(conversationId: String) {
+        viewModelScope.launch {
+            stopGeneration()
+            _activeConversationId.value = conversationId
+            val entities = chatDao.getMessages(conversationId)
+            _messages.value = entities.map { e ->
+                UiChatMessage(
+                    id = e.id,
+                    isUser = e.isUser,
+                    text = e.text,
+                    reasoning = e.reasoning,
+                    imageDataUrl = e.imageDataUrl,
+                    tokensPerSecond = e.tokensPerSecond,
+                    draftAcceptancePercent = e.draftAcceptancePercent,
+                )
+            }
+        }
+    }
+
+    fun deleteConversation(conversationId: String) {
+        viewModelScope.launch {
+            chatDao.deleteConversation(conversationId)
+            if (_activeConversationId.value == conversationId) {
+                _activeConversationId.value = null
+                _messages.value = emptyList()
+            }
         }
     }
 
@@ -183,7 +252,6 @@ class MainViewModel @Inject constructor(
             _installedEngines.value = engines
             val base = hardwareDetector.detectBaseProfile()
             val preferred = engines.firstOrNull { it.variant == base.preferredEngineVariant } ?: engines.firstOrNull()
-            // Silently probe --list-devices once to know whether Hexagon HTP / OpenCL / Vulkan are live.
             _hardware.value = if (preferred != null) {
                 processManager.silentProbe(preferred, base)
             } else {
@@ -217,6 +285,25 @@ class MainViewModel @Inject constructor(
             Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
 
+    fun localServerEndpoint(): String {
+        val s = settings.value
+        val host = if (s.exposeLanApi) findLanIpAddress() ?: "0.0.0.0" else "127.0.0.1"
+        return "http://$host:$localPort/v1"
+    }
+
+    private fun currentApiKey(s: AppSettings): String =
+        if (s.exposeLanApi && s.lanApiKey.isNotBlank()) s.lanApiKey else ephemeralApiKey
+
+    private fun currentHost(s: AppSettings): String =
+        if (s.exposeLanApi) "0.0.0.0" else "127.0.0.1"
+
+    private fun findLanIpAddress(): String? = runCatching {
+        NetworkInterface.getNetworkInterfaces().toList()
+            .flatMap { it.inetAddresses.toList() }
+            .firstOrNull { !it.isLoopbackAddress && it is Inet4Address }
+            ?.hostAddress
+    }.getOrNull()
+
     fun previewConfigFor(model: ModelAsset): ResolvedLaunchConfig? {
         val engine = pickEngineForDevice() ?: return null
         val s = settings.value
@@ -229,7 +316,8 @@ class MainViewModel @Inject constructor(
             installedVariant = engine.variant,
             failures = s.failureHistory.toSet(),
             port = localPort,
-            apiKey = localApiKey,
+            host = currentHost(s),
+            apiKey = currentApiKey(s),
         )
     }
 
@@ -256,8 +344,6 @@ class MainViewModel @Inject constructor(
             val overrides = effectiveOverrides(model.id, s)
             val failedSet = s.failureHistory.toMutableSet()
 
-            // Silent auto-fallback retry loop: try newest auto-selected config first;
-            // if init fails, record failure and automatically fall back without showing terminal errors.
             repeat(3) {
                 val cfg = AutoAcceleratorSelector.resolve(
                     hardware = _hardware.value,
@@ -267,7 +353,8 @@ class MainViewModel @Inject constructor(
                     installedVariant = engine.variant,
                     failures = failedSet,
                     port = localPort,
-                    apiKey = localApiKey,
+                    host = currentHost(s),
+                    apiKey = currentApiKey(s),
                 )
                 EngineForegroundService.start(context, "${model.displayName} (${cfg.badgeLabel})")
                 val ok = processManager.start(engine, cfg, localPort)
@@ -325,6 +412,12 @@ class MainViewModel @Inject constructor(
 
         val attached = _pendingAttachmentDataUrl.value
         _pendingAttachmentDataUrl.value = null
+        val activeModel = _models.value.firstOrNull { it.id == settings.value.activeModelId }
+        val now = System.currentTimeMillis()
+        val convId = _activeConversationId.value ?: UUID.randomUUID().toString().also {
+            _activeConversationId.value = it
+        }
+        val isNewConversation = _messages.value.isEmpty()
 
         val userMsg = UiChatMessage(isUser = true, text = trimmed, imageDataUrl = attached)
         val assistantMsg = UiChatMessage(isUser = false, text = "", isStreaming = true)
@@ -339,34 +432,104 @@ class MainViewModel @Inject constructor(
 
         chatJob?.cancel()
         chatJob = viewModelScope.launch {
-            sseClient.streamChat(running.port, localApiKey, history)
+            if (isNewConversation) {
+                val title = trimmed.ifBlank { "画像チャット" }.take(32)
+                chatDao.upsertConversation(
+                    ConversationEntity(
+                        id = convId,
+                        title = title,
+                        modelId = activeModel?.id,
+                        modelName = activeModel?.displayName,
+                        createdAt = now,
+                        updatedAt = now,
+                    ),
+                )
+            } else {
+                chatDao.touchConversation(convId, now, activeModel?.id, activeModel?.displayName)
+            }
+            chatDao.upsertMessage(
+                ChatMessageEntity(
+                    id = userMsg.id,
+                    conversationId = convId,
+                    isUser = true,
+                    text = userMsg.text,
+                    reasoning = "",
+                    imageDataUrl = userMsg.imageDataUrl,
+                    tokensPerSecond = null,
+                    draftAcceptancePercent = null,
+                    createdAt = now,
+                ),
+            )
+
+            var rawContent = ""
+            var externalReasoning = ""
+            var tps: Double? = null
+            var accept: Double? = null
+
+            sseClient.streamChat(running.port, currentApiKey(settings.value), history)
                 .catch { e ->
+                    val errText = rawContent.ifBlank { "応答エラー: ${e.message}" }
                     _messages.update { list ->
                         list.map {
                             if (it.id == assistantMsg.id) {
-                                it.copy(text = it.text.ifBlank { "応答エラー: ${e.message}" }, isStreaming = false)
+                                it.copy(text = errText, isStreaming = false, isThinkingInProgress = false)
                             } else it
                         }
                     }
+                    chatDao.upsertMessage(
+                        ChatMessageEntity(
+                            id = assistantMsg.id,
+                            conversationId = convId,
+                            isUser = false,
+                            text = errText,
+                            reasoning = externalReasoning,
+                            imageDataUrl = null,
+                            tokensPerSecond = tps,
+                            draftAcceptancePercent = accept,
+                            createdAt = now + 1,
+                        ),
+                    )
                 }
                 .collect { delta ->
+                    when (delta) {
+                        is StreamDelta.Content -> rawContent += delta.text
+                        is StreamDelta.Reasoning -> externalReasoning += delta.text
+                        is StreamDelta.Speed -> {
+                            tps = delta.tokensPerSecond ?: tps
+                            accept = delta.draftAcceptance ?: accept
+                        }
+                        StreamDelta.Done -> Unit
+                    }
+                    val parsed = ReasoningParser.split(rawContent, externalReasoning)
+                    val done = delta is StreamDelta.Done
                     _messages.update { list ->
                         list.map {
                             if (it.id != assistantMsg.id) return@map it
-                            when (delta) {
-                                is io.github.tokumeiesu.expressllama.core.runtime.StreamDelta.Content ->
-                                    it.copy(text = it.text + delta.text)
-                                is io.github.tokumeiesu.expressllama.core.runtime.StreamDelta.Reasoning ->
-                                    it.copy(reasoning = it.reasoning + delta.text)
-                                is io.github.tokumeiesu.expressllama.core.runtime.StreamDelta.Speed ->
-                                    it.copy(
-                                        tokensPerSecond = delta.tokensPerSecond ?: it.tokensPerSecond,
-                                        draftAcceptancePercent = delta.draftAcceptance ?: it.draftAcceptancePercent,
-                                    )
-                                io.github.tokumeiesu.expressllama.core.runtime.StreamDelta.Done ->
-                                    it.copy(isStreaming = false)
-                            }
+                            it.copy(
+                                text = parsed.visibleText,
+                                reasoning = parsed.reasoningText,
+                                tokensPerSecond = tps,
+                                draftAcceptancePercent = accept,
+                                isStreaming = !done,
+                                isThinkingInProgress = !done && parsed.isThinkingInProgress,
+                            )
                         }
+                    }
+                    if (done) {
+                        chatDao.upsertMessage(
+                            ChatMessageEntity(
+                                id = assistantMsg.id,
+                                conversationId = convId,
+                                isUser = false,
+                                text = parsed.visibleText,
+                                reasoning = parsed.reasoningText,
+                                imageDataUrl = null,
+                                tokensPerSecond = tps,
+                                draftAcceptancePercent = accept,
+                                createdAt = System.currentTimeMillis(),
+                            ),
+                        )
+                        chatDao.touchConversation(convId, System.currentTimeMillis(), activeModel?.id, activeModel?.displayName)
                     }
                 }
         }
@@ -374,11 +537,14 @@ class MainViewModel @Inject constructor(
 
     fun stopGeneration() {
         chatJob?.cancel()
-        _messages.update { list -> list.map { if (it.isStreaming) it.copy(isStreaming = false) else it } }
+        _messages.update { list ->
+            list.map { if (it.isStreaming) it.copy(isStreaming = false, isThinkingInProgress = false) else it }
+        }
     }
 
     fun newChat() {
         stopGeneration()
+        _activeConversationId.value = null
         _messages.value = emptyList()
     }
 
@@ -397,7 +563,7 @@ class MainViewModel @Inject constructor(
         viewModelScope.launch {
             _isSearchingHf.value = true
             runCatching {
-                hfClient.searchGgufModels(_hfQuery.value, _hfFilter.value)
+                createHfClient().searchGgufModels(_hfQuery.value, _hfFilter.value)
             }.onSuccess { list ->
                 _hfResults.value = list
             }.onFailure { e ->
@@ -411,9 +577,10 @@ class MainViewModel @Inject constructor(
         viewModelScope.launch {
             _exploreSheet.value = ExploreSheetState(repoId = repoId, isLoading = true)
             runCatching {
-                val details = hfClient.fetchRepoDetails(repoId)
+                val client = createHfClient()
+                val details = client.fetchRepoDetails(repoId)
                 cachedRepoFiles = details
-                val bundles = hfClient.groupQuantBundles(details.first)
+                val bundles = client.groupQuantBundles(details.first)
                 val recommended = pickRecommendedBundle(bundles)
                 _exploreSheet.value = ExploreSheetState(
                     repoId = repoId,
@@ -439,7 +606,7 @@ class MainViewModel @Inject constructor(
         viewModelScope.launch {
             _exploreSheet.update { it?.copy(isResolvingSidecars = true) }
             runCatching {
-                hfClient.resolveDownloadPlan(repoId, bundle, cached.first, cached.second, enableRangeProbe = true)
+                createHfClient().resolveDownloadPlan(repoId, bundle, cached.first, cached.second, enableRangeProbe = true)
             }.onSuccess { plan ->
                 val defaultPaths = plan.sidecars.filter { it.selectedByDefault }.map { it.file.downloadUrl }.toSet()
                 _exploreSheet.update {
@@ -468,16 +635,27 @@ class MainViewModel @Inject constructor(
         val st = _exploreSheet.value ?: return
         val plan = st.downloadPlan ?: return
         val selected = plan.sidecars.filter { it.file.downloadUrl in st.selectedSidecarPaths }
-        downloadManager.enqueuePlan(
+        val s = settings.value
+        val err = downloadManager.enqueuePlan(
             plan = plan,
             selectedSidecars = selected,
-            modelsRootDir = settings.value.modelsDir,
-            hfToken = settings.value.hfToken,
+            modelsRootDir = s.modelsDir,
+            hfToken = s.hfToken,
+            wifiOnly = s.wifiOnlyDownloads,
             onBatchCompleted = { scanModels() },
         )
-        _exploreSheet.value = null
-        _statusMessage.value = "本体と対応サイドカー (${selected.size}件) をダウンロード開始しました"
+        if (err != null) {
+            _statusMessage.value = err
+        } else {
+            _exploreSheet.value = null
+            _statusMessage.value = "本体と対応サイドカー (${selected.size}件) をダウンロード開始しました"
+        }
     }
+
+    fun pauseDownload(taskId: String) = downloadManager.pauseTask(taskId)
+    fun resumeOrRetryDownload(taskId: String) = downloadManager.resumeOrRetryTask(taskId)
+    fun removeDownload(taskId: String) = downloadManager.removeTask(taskId)
+    fun clearFinishedDownloads() = downloadManager.clearFinished()
 
     fun dismissExploreSheet() {
         _exploreSheet.value = null
@@ -493,7 +671,31 @@ class MainViewModel @Inject constructor(
             ?: bundles.firstOrNull()
     }
 
-    // ---- GitHub Releases self-update & unknown-sources permission flow ----
+    // ---- GitHub Releases self-update & sidecar index refresh ----
+
+    fun refreshSidecarIndexFromGitHub() {
+        viewModelScope.launch {
+            val repo = settings.value.githubRepo.trim().ifBlank { BuildConfig.DEFAULT_GITHUB_REPO }
+            val url = "https://raw.githubusercontent.com/$repo/main/sidecar-index.json"
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    httpClient.newCall(Request.Builder().url(url).build()).execute().use { resp ->
+                        if (!resp.isSuccessful) error("HTTP ${resp.code}")
+                        val body = resp.body?.string().orEmpty()
+                        val parsed = json.decodeFromString<SidecarIndex>(body)
+                        body to parsed
+                    }
+                }
+            }
+            result.onSuccess { (raw, parsed) ->
+                activeSidecarIndex = parsed
+                settingsStore.update { it.copy(cachedSidecarIndexJson = raw) }
+                _statusMessage.value = "サイドカー索引を更新しました (${parsed.entries.size}件)"
+            }.onFailure { e ->
+                _statusMessage.value = "サイドカー索引の更新に失敗しました: ${e.message}"
+            }
+        }
+    }
 
     fun checkForUpdates(silent: Boolean = false) {
         viewModelScope.launch {
@@ -576,9 +778,30 @@ class MainViewModel @Inject constructor(
 
     fun updateSettings(transform: (AppSettings) -> AppSettings) {
         viewModelScope.launch {
+            val prevAuto = settings.value.autoCheckUpdates
             settingsStore.update(transform)
-            scanModels()
+            val next = settingsStore.settingsFlow.first()
+            if (prevAuto != next.autoCheckUpdates) {
+                UpdateCheckWorker.schedule(context, next.autoCheckUpdates)
+            }
+            scanModels(next)
         }
+    }
+
+    fun addExtraScanDir(path: String) {
+        val clean = path.trim()
+        if (clean.isEmpty()) return
+        updateSettings { s ->
+            if (clean in s.extraScanDirs) s else s.copy(extraScanDirs = s.extraScanDirs + clean)
+        }
+    }
+
+    fun removeExtraScanDir(path: String) {
+        updateSettings { s -> s.copy(extraScanDirs = s.extraScanDirs.filterNot { it == path }) }
+    }
+
+    fun notify(message: String) {
+        _statusMessage.value = message
     }
 
     fun dismissStatusMessage() {

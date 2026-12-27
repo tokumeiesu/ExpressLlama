@@ -19,6 +19,7 @@ object AutoAcceleratorSelector {
         installedVariant: EngineVariant,
         failures: Set<AccelerationFailureRecord> = emptySet(),
         port: Int = 8080,
+        host: String = "127.0.0.1",
         apiKey: String? = null,
     ): ResolvedLaunchConfig {
         val failedPairs = failures
@@ -66,6 +67,7 @@ object AutoAcceleratorSelector {
             kvCacheTypeK = kvK,
             kvCacheTypeV = kvV,
             port = port,
+            host = host,
             apiKey = apiKey,
             customArgs = overrides.customArgs,
         )
@@ -329,11 +331,12 @@ object AutoAcceleratorSelector {
         kvCacheTypeK: String?,
         kvCacheTypeV: String?,
         port: Int,
+        host: String,
         apiKey: String?,
         customArgs: String,
     ): List<String> = buildList {
         add("-m"); add(model.primaryFilePath)
-        add("--host"); add("127.0.0.1")
+        add("--host"); add(host)
         add("--port"); add(port.toString())
         add("-c"); add(contextSize.toString())
         add("-t"); add(threads.toString())

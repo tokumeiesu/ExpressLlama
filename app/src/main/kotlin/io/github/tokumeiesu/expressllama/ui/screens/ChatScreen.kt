@@ -26,16 +26,18 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Memory
-import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.ElevatedCard
@@ -67,14 +69,18 @@ import androidx.compose.ui.unit.dp
 import io.github.tokumeiesu.expressllama.core.model.ModelAsset
 import io.github.tokumeiesu.expressllama.core.runtime.RuntimeTelemetry
 import io.github.tokumeiesu.expressllama.core.runtime.ServerState
+import io.github.tokumeiesu.expressllama.data.db.ConversationEntity
 import io.github.tokumeiesu.expressllama.ui.MainViewModel
 import io.github.tokumeiesu.expressllama.ui.UiChatMessage
+import io.github.tokumeiesu.expressllama.ui.components.MarkdownText
 import io.github.tokumeiesu.expressllama.ui.formatBytes
 
 @Composable
 fun ChatScreen(
     models: List<ModelAsset>,
     activeModelId: String?,
+    conversations: List<ConversationEntity>,
+    activeConversationId: String?,
     serverState: ServerState,
     telemetry: RuntimeTelemetry,
     messages: List<UiChatMessage>,
@@ -84,6 +90,7 @@ fun ChatScreen(
 ) {
     var input by remember { mutableStateOf("") }
     var showModelPicker by remember { mutableStateOf(false) }
+    var showHistorySheet by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
     val activeModel = models.firstOrNull { it.id == activeModelId }
     val isGenerating = messages.any { it.isStreaming }
@@ -97,14 +104,23 @@ fun ChatScreen(
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        // Expressive top bar: model pill + live auto-selected accelerator badge.
+        // Expressive top bar: history button + model pill + new chat.
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 10.dp),
+                .padding(horizontal = 12.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            FilledIconButton(
+                onClick = { showHistorySheet = true },
+                colors = IconButtonDefaults.filledIconButtonColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    contentColor = MaterialTheme.colorScheme.onSurface,
+                ),
+            ) {
+                Icon(Icons.Rounded.History, contentDescription = "会話履歴")
+            }
             Surface(
                 onClick = { showModelPicker = true },
                 shape = RoundedCornerShape(24.dp),
@@ -138,7 +154,7 @@ fun ChatScreen(
             }
         }
 
-        // Live accelerator chip (zero Termux jargon, shows auto-picked NPU/GPU/DFlash2/MTP status).
+        // Live auto-selected accelerator badge.
         when (serverState) {
             is ServerState.Running -> {
                 Row(
@@ -210,7 +226,6 @@ fun ChatScreen(
             ServerState.Stopped -> Unit
         }
 
-        // Message list or empty PocketPal-style welcome screen.
         if (messages.isEmpty()) {
             Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                 Column(
@@ -276,7 +291,6 @@ fun ChatScreen(
             }
         }
 
-        // Attachment chip preview
         AnimatedVisibility(visible = pendingAttachment != null) {
             AssistChip(
                 onClick = { viewModel.clearAttachment() },
@@ -287,7 +301,6 @@ fun ChatScreen(
             )
         }
 
-        // Expressive floating rounded input dock.
         Surface(
             shape = RoundedCornerShape(30.dp),
             color = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -340,6 +353,59 @@ fun ChatScreen(
                             imageVector = if (generating) Icons.Rounded.Stop else Icons.AutoMirrored.Rounded.Send,
                             contentDescription = if (generating) "停止" else "送信",
                         )
+                    }
+                }
+            }
+        }
+    }
+
+    if (showHistorySheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showHistorySheet = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        ) {
+            Column(modifier = Modifier.padding(horizontal = 20.dp).padding(bottom = 28.dp)) {
+                Text("会話履歴", style = MaterialTheme.typography.titleLarge)
+                Spacer(Modifier.height(12.dp))
+                if (conversations.isEmpty()) {
+                    Text(
+                        "保存された会話はまだありません。",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    conversations.forEach { conv ->
+                        val isCurrent = conv.id == activeConversationId
+                        ElevatedCard(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 4.dp)
+                                .clickable {
+                                    viewModel.selectConversation(conv.id)
+                                    showHistorySheet = false
+                                },
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(start = 14.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        conv.title,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = if (isCurrent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    conv.modelName?.let {
+                                        Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                }
+                                IconButton(onClick = { viewModel.deleteConversation(conv.id) }) {
+                                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "削除")
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -401,6 +467,7 @@ fun ChatScreen(
 @Composable
 private fun ChatBubble(msg: UiChatMessage) {
     var showReasoning by remember { mutableStateOf(false) }
+    val contentColor = if (msg.isUser) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = if (msg.isUser) Arrangement.End else Arrangement.Start,
@@ -412,10 +479,10 @@ private fun ChatBubble(msg: UiChatMessage) {
                 RoundedCornerShape(24.dp, 24.dp, 24.dp, 6.dp)
             },
             color = if (msg.isUser) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
-            modifier = Modifier.widthIn(max = 320.dp),
+            modifier = Modifier.widthIn(max = 330.dp),
         ) {
             Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
-                if (!msg.isUser && msg.reasoning.isNotBlank()) {
+                if (!msg.isUser && (msg.reasoning.isNotBlank() || msg.isThinkingInProgress)) {
                     Row(
                         modifier = Modifier
                             .clip(RoundedCornerShape(10.dp))
@@ -423,8 +490,16 @@ private fun ChatBubble(msg: UiChatMessage) {
                             .padding(bottom = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
+                        if (msg.isThinkingInProgress) {
+                            LoadingIndicator(modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                        }
                         Text(
-                            text = if (showReasoning) "思考を隠す" else "思考を表示",
+                            text = when {
+                                msg.isThinkingInProgress -> "思考中…"
+                                showReasoning -> "思考を隠す"
+                                else -> "思考を表示"
+                            },
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.primary,
                             fontWeight = FontWeight.SemiBold,
@@ -436,7 +511,7 @@ private fun ChatBubble(msg: UiChatMessage) {
                             tint = MaterialTheme.colorScheme.primary,
                         )
                     }
-                    AnimatedVisibility(visible = showReasoning) {
+                    AnimatedVisibility(visible = showReasoning && msg.reasoning.isNotBlank()) {
                         Text(
                             text = msg.reasoning,
                             style = MaterialTheme.typography.bodyMedium,
@@ -445,13 +520,18 @@ private fun ChatBubble(msg: UiChatMessage) {
                         )
                     }
                 }
-                if (msg.isStreaming && msg.text.isEmpty()) {
+                if (msg.isStreaming && msg.text.isEmpty() && !msg.isThinkingInProgress) {
                     LoadingIndicator(modifier = Modifier.size(28.dp))
-                } else {
+                } else if (msg.isUser) {
                     Text(
                         text = msg.text,
                         style = MaterialTheme.typography.bodyLarge,
-                        color = if (msg.isUser) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+                        color = contentColor,
+                    )
+                } else if (msg.text.isNotEmpty()) {
+                    MarkdownText(
+                        markdown = msg.text,
+                        textColor = contentColor,
                     )
                 }
                 if (!msg.isUser && msg.tokensPerSecond != null && !msg.isStreaming) {

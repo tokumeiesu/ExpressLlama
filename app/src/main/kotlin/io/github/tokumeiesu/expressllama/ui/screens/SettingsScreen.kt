@@ -5,17 +5,20 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material3.Button
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -28,7 +31,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import io.github.tokumeiesu.expressllama.BuildConfig
 import io.github.tokumeiesu.expressllama.core.model.BackendType
@@ -49,7 +54,10 @@ fun SettingsScreen(
     viewModel: MainViewModel,
 ) {
     val ctx = LocalContext.current
+    @Suppress("DEPRECATION")
+    val clipboard = LocalClipboardManager.current
     var modelsDirInput by remember(settings.modelsDir) { mutableStateOf(settings.modelsDir) }
+    var extraDirInput by remember { mutableStateOf("") }
     var githubRepoInput by remember(settings.githubRepo) { mutableStateOf(settings.githubRepo) }
     var hfTokenInput by remember(settings.hfToken) { mutableStateOf(settings.hfToken) }
 
@@ -113,6 +121,9 @@ fun SettingsScreen(
                             }
                         }
                     }
+                    OutlinedButton(onClick = { viewModel.refreshSidecarIndexFromGitHub() }, modifier = Modifier.fillMaxWidth()) {
+                        Text("DFlash / MTP サイドカー索引を最新化")
+                    }
                     OutlinedTextField(
                         value = githubRepoInput,
                         onValueChange = { githubRepoInput = it },
@@ -151,6 +162,79 @@ fun SettingsScreen(
                     )
                     OutlinedButton(onClick = { viewModel.updateSettings { it.copy(modelsDir = modelsDirInput.trim()) } }) {
                         Text("保存先を更新")
+                    }
+
+                    if (settings.extraScanDirs.isNotEmpty()) {
+                        Text("追加スキャンフォルダ", style = MaterialTheme.typography.labelLarge)
+                        settings.extraScanDirs.forEach { dir ->
+                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                                Text(dir, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+                                IconButton(onClick = { viewModel.removeExtraScanDir(dir) }) {
+                                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "削除")
+                                }
+                            }
+                        }
+                    }
+                    OutlinedTextField(
+                        value = extraDirInput,
+                        onValueChange = { extraDirInput = it },
+                        label = { Text("追加スキャン先（例: /storage/emulated/0/Models）") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            viewModel.addExtraScanDir(extraDirInput)
+                            extraDirInput = ""
+                        },
+                    ) {
+                        Text("フォルダを追加")
+                    }
+
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                        Text("Wi-Fi 接続時のみダウンロード", modifier = Modifier.weight(1f))
+                        Switch(
+                            checked = settings.wifiOnlyDownloads,
+                            onCheckedChange = { checked -> viewModel.updateSettings { it.copy(wifiOnlyDownloads = checked) } },
+                        )
+                    }
+                }
+            }
+        }
+
+        // Local OpenAI-compatible Server Card
+        item {
+            ElevatedCard(shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("OpenAI 互換ローカルサーバー", style = MaterialTheme.typography.titleMedium)
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                        Text("LAN 内の他端末から接続を許可", modifier = Modifier.weight(1f))
+                        Switch(
+                            checked = settings.exposeLanApi,
+                            onCheckedChange = { checked -> viewModel.updateSettings { it.copy(exposeLanApi = checked) } },
+                        )
+                    }
+                    Text(
+                        "URL: ${viewModel.localServerEndpoint()}",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.secondary,
+                    )
+                    if (settings.exposeLanApi && settings.lanApiKey.isNotBlank()) {
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                            Text(
+                                "API Key: ${settings.lanApiKey}",
+                                style = MaterialTheme.typography.labelMedium,
+                                modifier = Modifier.weight(1f),
+                            )
+                            IconButton(
+                                onClick = {
+                                    clipboard.setText(AnnotatedString(settings.lanApiKey))
+                                    viewModel.notify("API キーをコピーしました")
+                                },
+                            ) {
+                                Icon(Icons.Rounded.ContentCopy, contentDescription = "コピー")
+                            }
+                        }
                     }
                 }
             }
@@ -211,7 +295,7 @@ fun SettingsScreen(
                         )
                     }
                     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                        Text("起動時に更新を自動チェック", modifier = Modifier.weight(1f))
+                        Text("バックグラウンドで更新を定期通知", modifier = Modifier.weight(1f))
                         Switch(
                             checked = settings.autoCheckUpdates,
                             onCheckedChange = { checked -> viewModel.updateSettings { it.copy(autoCheckUpdates = checked) } },

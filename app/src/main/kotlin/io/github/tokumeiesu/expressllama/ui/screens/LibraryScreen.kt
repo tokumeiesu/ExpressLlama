@@ -18,7 +18,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.ClearAll
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Tune
@@ -34,6 +37,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -94,31 +98,59 @@ fun LibraryScreen(
 
         if (downloads.isNotEmpty()) {
             item {
-                Text("ダウンロード状況", style = MaterialTheme.typography.titleMedium)
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    Text("ダウンロード状況", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                    if (downloads.any { it.status == DownloadStatus.COMPLETED }) {
+                        TextButton(onClick = { viewModel.clearFinishedDownloads() }) {
+                            Icon(Icons.Rounded.ClearAll, null, Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("完了を消去")
+                        }
+                    }
+                }
             }
             items(downloads, key = { it.id }) { task ->
                 ElevatedCard(shape = RoundedCornerShape(20.dp), modifier = Modifier.fillMaxWidth()) {
                     Column(modifier = Modifier.padding(14.dp)) {
-                        Text("${task.title} · ${task.label}", style = MaterialTheme.typography.labelLarge)
-                        Spacer(Modifier.height(6.dp))
-                        if (task.status == DownloadStatus.DOWNLOADING || task.status == DownloadStatus.QUEUED) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("${task.title} · ${task.label}", style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(
+                                    text = when (task.status) {
+                                        DownloadStatus.QUEUED -> "待機中"
+                                        DownloadStatus.DOWNLOADING -> "${formatBytes(task.downloadedBytes)} / ${formatBytes(task.totalBytes)}"
+                                        DownloadStatus.PAUSED -> "一時停止 (${formatBytes(task.downloadedBytes)} / ${formatBytes(task.totalBytes)})"
+                                        DownloadStatus.COMPLETED -> "完了 (${formatBytes(task.totalBytes)})"
+                                        DownloadStatus.FAILED -> "エラー: ${task.error.orEmpty()}"
+                                    },
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (task.status == DownloadStatus.FAILED) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            when (task.status) {
+                                DownloadStatus.DOWNLOADING, DownloadStatus.QUEUED -> {
+                                    IconButton(onClick = { viewModel.pauseDownload(task.id) }) {
+                                        Icon(Icons.Rounded.Pause, contentDescription = "一時停止")
+                                    }
+                                }
+                                DownloadStatus.PAUSED, DownloadStatus.FAILED -> {
+                                    IconButton(onClick = { viewModel.resumeOrRetryDownload(task.id) }) {
+                                        Icon(Icons.Rounded.PlayArrow, contentDescription = "再開")
+                                    }
+                                }
+                                DownloadStatus.COMPLETED -> Unit
+                            }
+                            IconButton(onClick = { viewModel.removeDownload(task.id) }) {
+                                Icon(Icons.Rounded.DeleteOutline, contentDescription = "削除")
+                            }
+                        }
+                        if (task.status == DownloadStatus.DOWNLOADING || task.status == DownloadStatus.QUEUED || task.status == DownloadStatus.PAUSED) {
+                            Spacer(Modifier.height(6.dp))
                             LinearWavyProgressIndicator(
                                 progress = { task.progress },
                                 modifier = Modifier.fillMaxWidth(),
                             )
                         }
-                        Spacer(Modifier.height(4.dp))
-                        Text(
-                            text = when (task.status) {
-                                DownloadStatus.QUEUED -> "待機中"
-                                DownloadStatus.DOWNLOADING -> "${formatBytes(task.downloadedBytes)} / ${formatBytes(task.totalBytes)}"
-                                DownloadStatus.PAUSED -> "一時停止"
-                                DownloadStatus.COMPLETED -> "完了 (${formatBytes(task.totalBytes)})"
-                                DownloadStatus.FAILED -> "エラー: ${task.error.orEmpty()}"
-                            },
-                            style = MaterialTheme.typography.labelMedium,
-                            color = if (task.status == DownloadStatus.FAILED) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
                     }
                 }
             }
