@@ -22,6 +22,10 @@ object AutoAcceleratorSelector {
         host: String = "127.0.0.1",
         apiKey: String? = null,
         engineCapabilities: EngineCapabilities = EngineCapabilities.DEFAULT,
+        openClCacheDir: String? = null,
+        forceNoHost: Boolean = false,
+        forceAdrenoLargeBuffer: Boolean = false,
+        forceDisableCompanions: Boolean = false,
     ): ResolvedLaunchConfig {
         val failedPairs = failures
             .filter { it.modelId == model.id }
@@ -39,9 +43,13 @@ object AutoAcceleratorSelector {
         } else if (dynamicSpecOverride == "none") {
             SpeculativeMode.NONE to null
         } else if (dynamicSpecOverride != null) {
-            val matchedDraft = model.sidecars.firstOrNull { sc ->
-                sc.fileName.contains(dynamicSpecOverride.removePrefix("draft-"), ignoreCase = true)
-            }?.filePath
+            val matchedDraft = if (dynamicSpecOverride == "draft-mtp" && model.hasEmbeddedMtp) {
+                null
+            } else {
+                model.sidecars.firstOrNull { sc ->
+                    sc.fileName.contains(dynamicSpecOverride.removePrefix("draft-"), ignoreCase = true)
+                }?.filePath
+            }
             SpeculativeMode.AUTO to matchedDraft
         } else {
             chooseSpeculative(hardware, model, backend, overrides, failedPairs)
@@ -60,6 +68,11 @@ object AutoAcceleratorSelector {
 
         val deviceArg = buildDeviceArg(backend, model, hardware, overrides)
         val (loadMode, lazyMode) = chooseLoadModes(backend, model, overrides)
+        val residentBytes = model.estimatedResidentBytes
+        val fitAuto = backend != BackendType.CPU &&
+            engineCapabilities.supportsFit &&
+            (residentBytes > (hardware.usableLlmRamBytes * 0.70).toLong() ||
+                (model.isMoe && residentBytes > (hardware.usableLlmRamBytes * 0.60).toLong()))
         val contextSize = chooseContextSize(hardware, model, overrides)
         val threads = chooseThreads(hardware, backend)
         val flashAttn = if (overrides.flashAttention != "auto") {
@@ -78,7 +91,9 @@ object AutoAcceleratorSelector {
 
         val explicitEnabled = overrides.enabledSidecarPaths?.toSet()
         fun isEnabled(sc: SidecarAsset, defaultOn: Boolean): Boolean =
-            if (explicitEnabled != null) sc.filePath in explicitEnabled else defaultOn
+            if (forceDisableCompanions) false
+            else if (explicitEnabled != null) sc.filePath in explicitEnabled
+            else defaultOn
 
         val mmprojPath = model.sidecars
             .firstOrNull { it.kind == SidecarKind.MMPROJ && isEnabled(it, true) }
@@ -94,7 +109,24 @@ object AutoAcceleratorSelector {
             appliedLabels = appliedCompanions,
         )
 
-        val env = buildEnv(backend, engineNativeLibDir, hardware)
+        val fitTargetMiB = if (fitAuto && (backend == BackendType.OPENCL_ADRENO || backend == BackendType.VULKAN)) {
+            val osReserveMiB = ((hardware.totalRamBytes - hardware.usableLlmRamBytes) / (1024L * 1024L)).toInt()
+            // OpenCL already subtracts 1 GiB from global_mem_size; reserve realistic Android OS headroom.
+            val subtractOpenClMargin = if (backend == BackendType.OPENCL_ADRENO) 1024 else 0
+            (osReserveMiB - subtractOpenClMargin).coerceIn(1536, 4096)
+        } else {
+            null
+        }
+
+        val env = buildEnv(
+            backend = backend,
+            engineNativeLibDir = engineNativeLibDir,
+            hardware = hardware,
+            model = model,
+            deviceArg = deviceArg,
+            openClCacheDir = openClCacheDir,
+            forceAdrenoLargeBuffer = forceAdrenoLargeBuffer,
+        )
         val cliArgs = buildCliArgs(
             model = model,
             deviceArg = deviceArg,
@@ -108,6 +140,10 @@ object AutoAcceleratorSelector {
             lazyMode = lazyMode,
             flashAttention = flashAttn,
             contextSize = contextSize,
+            explicitContextOverride = overrides.contextSize > 0,
+            fitAuto = fitAuto,
+            fitTargetMiB = fitTargetMiB,
+            forceNoHost = forceNoHost,
             threads = threads,
             kvCacheTypeK = kvK,
             kvCacheTypeV = kvV,
@@ -120,12 +156,16 @@ object AutoAcceleratorSelector {
         )
 
         val badge = buildBadgeLabel(backend, hardware, activeSpecTypeValue, appliedCompanions.size)
-        val reason = buildReasonSummary(backend, hardware, model, activeSpecTypeValue, appliedCompanions)
+        val reason = buildReasonSummary(backend, hardware, model, activeSpecTypeValue, appliedCompanions, lazyMode, fitAuto)
 
         return ResolvedLaunchConfig(
             backend = backend,
             deviceArg = deviceArg,
-            nGpuLayers = if (backend == BackendType.CPU) 0 else 99,
+            nGpuLayers = when {
+                backend == BackendType.CPU -> 0
+                fitAuto -> -1
+                else -> 99
+            },
             speculative = specMode,
             draftModelPath = draftPath,
             mmprojPath = mmprojPath,
@@ -143,6 +183,7 @@ object AutoAcceleratorSelector {
             badgeLabel = badge,
             reasonSummary = reason,
             appliedCompanions = appliedCompanions,
+            fitAuto = fitAuto,
         )
     }
 
@@ -230,17 +271,19 @@ object AutoAcceleratorSelector {
             }
         }
 
+        val residentBytes = model.estimatedResidentBytes
+
         // On pure CPU devices, only enable DFlash/MTP if there is comfortable RAM headroom;
         // Snapdragon 8 Elite (Oryon + GPU/NPU) runs them freely when accelerator-backed.
         val allowSpeculative = backend != BackendType.CPU ||
-            hardware.estimateRamFit(model.totalSizeBytes) == RamFitLevel.COMFORTABLE
+            hardware.estimateRamFit(residentBytes) == RamFitLevel.COMFORTABLE
 
         if (!allowSpeculative) return SpeculativeMode.NONE to null
 
         for ((mode, draftPath) in candidates) {
             if ((backend to mode) !in failedPairs) {
                 val draftSize = draftPath?.let { p -> model.sidecars.firstOrNull { it.filePath == p }?.sizeBytes } ?: 0L
-                if (hardware.estimateRamFit(model.totalSizeBytes + draftSize) != RamFitLevel.EXCEEDS) {
+                if (hardware.estimateRamFit(residentBytes + draftSize) != RamFitLevel.EXCEEDS) {
                     return mode to draftPath
                 }
             }
@@ -254,15 +297,16 @@ object AutoAcceleratorSelector {
         hardware: HardwareProfile,
         overrides: ModelLaunchOverrides,
     ): String? {
+        val residentBytes = model.estimatedResidentBytes
         return when (backend) {
             BackendType.HEXAGON_HTP -> {
                 val sessions = if (overrides.htpSessionCount > 0) {
                     overrides.htpSessionCount.coerceIn(1, 4)
-                } else if (model.totalSizeBytes <= HTP_SINGLE_SESSION_LIMIT_BYTES) {
+                } else if (residentBytes <= HTP_SINGLE_SESSION_LIMIT_BYTES) {
                     1
                 } else {
                     // Layer-split across virtual HTP sessions to stay inside each ~3.5 GiB VA window.
-                    val needed = ((model.totalSizeBytes + HTP_SINGLE_SESSION_LIMIT_BYTES - 1) / HTP_SINGLE_SESSION_LIMIT_BYTES).toInt()
+                    val needed = ((residentBytes + HTP_SINGLE_SESSION_LIMIT_BYTES - 1) / HTP_SINGLE_SESSION_LIMIT_BYTES).toInt()
                     needed.coerceIn(2, 4)
                 }
                 if (sessions == 1) "HTP0:0" else (0 until sessions).joinToString(",") { "HTP0:$it" }
@@ -278,16 +322,21 @@ object AutoAcceleratorSelector {
         model: ModelAsset,
         overrides: ModelLaunchOverrides,
     ): Pair<LoadMode, LazyMode> {
-        val multiSessionHtp = backend == BackendType.HEXAGON_HTP && model.totalSizeBytes > HTP_SINGLE_SESSION_LIMIT_BYTES
+        val residentBytes = model.estimatedResidentBytes
+        val multiSessionHtp = backend == BackendType.HEXAGON_HTP &&
+            !model.hasPerLayerEmbeddingsOrEngram &&
+            residentBytes > HTP_SINGLE_SESSION_LIMIT_BYTES
         val loadMode = when {
             overrides.loadMode != LoadMode.AUTO -> overrides.loadMode
+            model.hasPerLayerEmbeddingsOrEngram -> LoadMode.MMAP // Keep PLE/Engram shards on UFS storage via mmap lazy read.
             multiSessionHtp -> LoadMode.NONE // Matches upstream llama.cpp Snapdragon multi-session guidance.
             else -> LoadMode.MMAP
         }
         val lazyMode = when {
             overrides.lazyMode != LazyMode.AUTO -> overrides.lazyMode
             loadMode != LoadMode.MMAP -> LazyMode.OFF // lazy-mode requires mmap.
-            model.hasPerLayerEmbeddingsOrEngram || model.totalSizeBytes > 4L * GIB -> LazyMode.AUTO
+            model.hasPerLayerEmbeddingsOrEngram -> LazyMode.ON
+            residentBytes > 4L * GIB -> LazyMode.AUTO
             else -> LazyMode.OFF
         }
         return loadMode to lazyMode
@@ -299,7 +348,7 @@ object AutoAcceleratorSelector {
         overrides: ModelLaunchOverrides,
     ): Int {
         if (overrides.contextSize > 0) return overrides.contextSize
-        val remaining = hardware.usableLlmRamBytes - model.totalSizeBytes
+        val remaining = hardware.usableLlmRamBytes - model.estimatedResidentBytes
         return when {
             remaining >= 5L * GIB -> 16384
             remaining >= 3L * GIB -> 8192
@@ -350,12 +399,25 @@ object AutoAcceleratorSelector {
         backend: BackendType,
         engineNativeLibDir: String,
         hardware: HardwareProfile,
+        model: ModelAsset,
+        deviceArg: String?,
+        openClCacheDir: String?,
+        forceAdrenoLargeBuffer: Boolean,
     ): Map<String, String> = buildMap {
         // Deliberately do NOT append /vendor/lib64 to LD_LIBRARY_PATH (breaks Hexagon per llama.cpp#27677).
         put("LD_LIBRARY_PATH", engineNativeLibDir)
         if (backend == BackendType.HEXAGON_HTP) {
             put("ADSP_LIBRARY_PATH", engineNativeLibDir)
-            put("GGML_HEXAGON_DEVICES", "HTP0")
+            put("GGML_HEXAGON_LIBHTP_DIR", engineNativeLibDir)
+            put("GGML_HEXAGON_DEVICES", deviceArg?.takeIf { it.startsWith("HTP") } ?: "HTP0:0")
+        }
+        if (backend == BackendType.OPENCL_ADRENO) {
+            if (!openClCacheDir.isNullOrBlank()) {
+                put("GGML_OPENCL_KERNEL_CACHE_DIR", openClCacheDir)
+            }
+            if (forceAdrenoLargeBuffer || model.estimatedResidentBytes > 3L * GIB) {
+                put("GGML_OPENCL_ADRENO_USE_LARGE_BUFFER", "1")
+            }
         }
         if (backend == BackendType.VULKAN && hardware.vulkanCoopmatDisabled) {
             put("GGML_VK_DISABLE_COOPMAT", "1")
@@ -453,6 +515,10 @@ object AutoAcceleratorSelector {
         lazyMode: LazyMode,
         flashAttention: String,
         contextSize: Int,
+        explicitContextOverride: Boolean,
+        fitAuto: Boolean,
+        fitTargetMiB: Int?,
+        forceNoHost: Boolean,
         threads: Int,
         kvCacheTypeK: String?,
         kvCacheTypeV: String?,
@@ -466,7 +532,9 @@ object AutoAcceleratorSelector {
         add("-m"); add(model.primaryFilePath)
         add("--host"); add(host)
         add("--port"); add(port.toString())
-        add("-c"); add(contextSize.toString())
+        if (!fitAuto || explicitContextOverride) {
+            add("-c"); add(contextSize.toString())
+        }
         add("-t"); add(threads.toString())
         add("--jinja")
         if (engineCapabilities.supportsLoadMode) {
@@ -478,7 +546,20 @@ object AutoAcceleratorSelector {
         if (deviceArg != null) {
             add("--device"); add(deviceArg)
         }
-        add("-ngl"); add(if (backend == BackendType.CPU) "0" else "99")
+        if (fitAuto) {
+            add("--fit"); add("on")
+            if (fitTargetMiB != null && engineCapabilities.supportsFitTarget) {
+                add("--fit-target"); add(fitTargetMiB.toString())
+            }
+            if (!explicitContextOverride && engineCapabilities.supportsFitCtx) {
+                add("--fit-ctx"); add("2048")
+            }
+        } else {
+            add("-ngl"); add(if (backend == BackendType.CPU) "0" else "99")
+        }
+        if (forceNoHost && backend == BackendType.HEXAGON_HTP && engineCapabilities.supportsNoHost) {
+            add("--no-host")
+        }
         add("-fa"); add(flashAttention)
         if (!kvCacheTypeK.isNullOrBlank()) {
             add("-ctk"); add(kvCacheTypeK)
@@ -496,7 +577,9 @@ object AutoAcceleratorSelector {
             add("--spec-type"); add(specTypeValue)
             if (!draftModelPath.isNullOrBlank() && engineCapabilities.supportsDraftModel) {
                 add("-md"); add(draftModelPath)
-                add("-ngld"); add(if (backend == BackendType.CPU) "0" else "99")
+                if (!fitAuto) {
+                    add("-ngld"); add(if (backend == BackendType.CPU) "0" else "99")
+                }
             }
             if (draftMaxTokens > 0 && engineCapabilities.supportsFlag("--spec-draft-n-max")) {
                 add("--spec-draft-n-max"); add(draftMaxTokens.toString())
@@ -544,6 +627,8 @@ object AutoAcceleratorSelector {
         model: ModelAsset,
         specTypeValue: String?,
         appliedCompanions: List<String>,
+        lazyMode: LazyMode,
+        fitAuto: Boolean,
     ): String {
         val parts = mutableListOf<String>()
         when (backend) {
@@ -552,6 +637,8 @@ object AutoAcceleratorSelector {
             BackendType.VULKAN -> parts += "${hardware.gpuName.ifBlank { "Vulkan GPU" }} を自動選択"
             BackendType.CPU, BackendType.AUTO -> parts += "互換性優先のため ARM64 CPU を自動選択"
         }
+        if (lazyMode == LazyMode.ON) parts += "UFS遅延読込"
+        if (fitAuto) parts += "RAM+GPU自動配置(--fit)"
         specTypeValue?.takeIf { it.isNotBlank() && it != "none" }?.let { st ->
             parts += "${EngineCapabilities.formatSpecDisplayName(st)} ($st) を適用"
         }

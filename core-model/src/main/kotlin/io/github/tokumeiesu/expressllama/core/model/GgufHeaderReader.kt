@@ -17,6 +17,7 @@ data class GgufMetadata(
     val nextnPredictLayers: Int = 0,
     val blockCount: Int = 0,
     val contextLength: Int = 0,
+    val expertCount: Int = 0,
     val vocabSize: Int? = null,
     val tokenizerModel: String? = null,
     val hasDFlashKeys: Boolean = false,
@@ -28,6 +29,7 @@ data class GgufMetadata(
     val rawScalarStrings: Map<String, String> = emptyMap(),
 ) {
     val hasEmbeddedMtp: Boolean get() = nextnPredictLayers > 0
+    val isMoe: Boolean get() = expertCount > 0
 
     fun classifyCompanionFromMetadata(): SidecarKind? {
         val gType = generalType?.lowercase().orEmpty()
@@ -103,6 +105,7 @@ object GgufHeaderReader {
         var nextnPredictLayers = 0
         var blockCount = 0
         var contextLength = 0
+        var expertCount = 0
         var vocabSize: Int? = null
         var tokenizerModel: String? = null
         var hasDFlashKeys = false
@@ -177,6 +180,7 @@ object GgufHeaderReader {
                         }
                         lowerKey.endsWith(".block_count") -> blockCount = v
                         lowerKey.endsWith(".context_length") && v > 0 -> contextLength = maxOf(contextLength, v)
+                        lowerKey.endsWith(".expert_count") && v > 0 -> expertCount = maxOf(expertCount, v)
                         lowerKey.endsWith(".vocab_size") -> vocabSize = v
                     }
                 }
@@ -190,6 +194,7 @@ object GgufHeaderReader {
                     when {
                         lowerKey.endsWith(".nextn_predict_layers") -> nextnPredictLayers = maxOf(nextnPredictLayers, v.toInt())
                         lowerKey.endsWith(".context_length") && v in 1L..2_000_000L -> contextLength = maxOf(contextLength, v.toInt())
+                        lowerKey.endsWith(".expert_count") && v in 1L..1_000_000L -> expertCount = maxOf(expertCount, v.toInt())
                         lowerKey.endsWith(".vocab_size") -> vocabSize = v.toInt()
                     }
                 }
@@ -233,6 +238,7 @@ object GgufHeaderReader {
             nextnPredictLayers = nextnPredictLayers,
             blockCount = blockCount,
             contextLength = contextLength,
+            expertCount = expertCount,
             vocabSize = vocabSize,
             tokenizerModel = tokenizerModel,
             hasDFlashKeys = hasDFlashKeys,

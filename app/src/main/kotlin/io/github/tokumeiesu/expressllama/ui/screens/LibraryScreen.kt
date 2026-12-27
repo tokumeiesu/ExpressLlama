@@ -198,10 +198,25 @@ fun LibraryScreen(
                     Text(model.displayName, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        "${formatBytes(model.totalSizeBytes)} · ${model.quantLabel.ifBlank { model.quantKind.name }}",
+                        buildString {
+                            append(formatBytes(model.totalSizeBytes))
+                            if (model.lazyDiskBytes > 0L) {
+                                append(" (RAM約 ${formatBytes(model.estimatedResidentBytes)} + UFS遅延 ${formatBytes(model.lazyDiskBytes)})")
+                            }
+                            append(" · ")
+                            append(model.quantLabel.ifBlank { model.quantKind.name })
+                        },
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    if (model.hasMissingShards) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            "分割ファイル不足 (${model.shardPaths.size}/${model.expectedShardCount}) — 全シャードを同じフォルダに配置してください",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
                     Spacer(Modifier.height(8.dp))
                     Row(
                         modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -220,6 +235,8 @@ fun LibraryScreen(
                                 }
                             }
                         }
+                        if (model.isMoe) TagChip("MoE")
+                        if (model.hasPerLayerEmbeddingsOrEngram) TagChip("UFS遅延読込")
                         if (model.hasEmbeddedMtp) TagChip("同梱MTP")
                         val groupedKinds = model.sidecars.groupBy { it.kind }
                         groupedKinds.forEach { (kind, list) ->

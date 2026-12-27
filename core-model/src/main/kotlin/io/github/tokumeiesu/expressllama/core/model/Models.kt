@@ -139,6 +139,13 @@ data class EngineCapabilities(
     val supportsVocoder: Boolean get() = supportsFlag("--model-vocoder") || supportsFlag("-mv")
     val supportsLoadMode: Boolean get() = supportsFlag("--load-mode")
     val supportsLazyMode: Boolean get() = supportsFlag("--lazy-mode")
+    val supportsFit: Boolean get() = supportsFlag("--fit") || supportsFlag("-fit")
+    val supportsFitTarget: Boolean get() = supportsFlag("--fit-target") || supportsFlag("-fitt")
+    val supportsFitCtx: Boolean get() = supportsFlag("--fit-ctx") || supportsFlag("-fitc")
+    val supportsMoeCacheFit: Boolean get() = supportsFlag("--moe-cache-fit")
+    val supportsMoeCacheMib: Boolean get() = supportsFlag("--moe-cache-mib")
+    val supportsNCpuMoe: Boolean get() = supportsFlag("--n-cpu-moe") || supportsFlag("-ncmoe")
+    val supportsNoHost: Boolean get() = supportsFlag("--no-host")
 
     fun supportsSidecar(kind: SidecarKind, customCliFlag: String? = null): Boolean = when {
         !customCliFlag.isNullOrBlank() -> supportsFlag(customCliFlag)
@@ -511,15 +518,24 @@ data class ModelAsset(
     val repoId: String,
     val primaryFilePath: String,
     val shardPaths: List<String> = emptyList(),
+    val expectedShardCount: Int = 1,
     val totalSizeBytes: Long,
+    val lazyDiskBytes: Long = 0L,
     val quantLabel: String = "",
     val quantKind: GgufQuantKind = GgufQuantKind.OTHER,
     val architecture: String? = null,
     val maxContextLength: Int = 0,
+    val isMoe: Boolean = false,
+    val expertCount: Int = 0,
     val hasEmbeddedMtp: Boolean = false,
     val hasPerLayerEmbeddingsOrEngram: Boolean = false,
     val sidecars: List<SidecarAsset> = emptyList(),
 ) {
+    /** Approximate RAM/VRAM footprint excluding lazy-read UFS/SSD shards (e.g. PLE/Engram tables). */
+    val estimatedResidentBytes: Long
+        get() = (totalSizeBytes - lazyDiskBytes).coerceAtLeast(0L)
+    val hasMissingShards: Boolean
+        get() = expectedShardCount > 1 && shardPaths.size < expectedShardCount
     val hasMmproj: Boolean get() = sidecars.any { it.kind == SidecarKind.MMPROJ }
     val hasExternalMtp: Boolean get() = sidecars.any { it.kind == SidecarKind.MTP_HEAD }
     val hasDFlash2: Boolean get() = sidecars.any { it.kind == SidecarKind.DRAFT_DFLASH2 }
@@ -584,4 +600,5 @@ data class ResolvedLaunchConfig(
     val badgeLabel: String,
     val reasonSummary: String,
     val appliedCompanions: List<String> = emptyList(),
+    val fitAuto: Boolean = false,
 )

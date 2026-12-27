@@ -92,11 +92,12 @@ class SharedModelScanner {
                 }
 
                 for (f in singles) {
-                    results += buildAsset(f, listOf(f), folder, sidecars, headers[f])
+                    results += buildAsset(f, listOf(f), expectedShardCount = 1, folder, sidecars, headers[f], headers)
                 }
                 for ((_, shards) in shardGroups) {
                     val sorted = shards.sortedBy { StoragePaths.parseShard(it.name)?.index ?: 0 }
-                    results += buildAsset(sorted.first(), sorted, folder, sidecars, headers[sorted.first()])
+                    val expected = StoragePaths.parseShard(sorted.first().name)?.total ?: sorted.size
+                    results += buildAsset(sorted.first(), sorted, expectedShardCount = expected, folder, sidecars, headers[sorted.first()], headers)
                 }
             }
         }
@@ -106,9 +107,11 @@ class SharedModelScanner {
     private fun buildAsset(
         primary: File,
         allShards: List<File>,
+        expectedShardCount: Int,
         folder: File,
         sidecars: List<SidecarAsset>,
         header: GgufMetadata?,
+        allHeaders: Map<File, GgufMetadata?>,
     ): ModelAsset {
         val quantLabel = StoragePaths.detectQuantLabel(primary.name)
         val repoGuess = folder.name.replace("__", "/")
@@ -117,6 +120,19 @@ class SharedModelScanner {
             .take(8)
             .joinToString("") { "%02x".format(it) }
 
+        val lazyBytes = if (header?.hasPerLayerEmbeddingOrEngram == true && allShards.size >= 2) {
+            allShards.drop(1).sumOf { shard ->
+                val sh = allHeaders[shard]
+                if (sh != null && sh.tensorCount in 1L..4L && shard.length() >= 4L * 1024L * 1024L * 1024L) {
+                    shard.length()
+                } else {
+                    0L
+                }
+            }
+        } else {
+            0L
+        }
+
         return ModelAsset(
             id = id,
             displayName = header?.modelName?.takeIf { it.isNotBlank() }
@@ -124,11 +140,15 @@ class SharedModelScanner {
             repoId = repoGuess,
             primaryFilePath = primary.absolutePath,
             shardPaths = allShards.map { it.absolutePath },
+            expectedShardCount = expectedShardCount,
             totalSizeBytes = allShards.sumOf { it.length() },
+            lazyDiskBytes = lazyBytes,
             quantLabel = quantLabel,
             quantKind = StoragePaths.classifyQuantKind(primary.name),
             architecture = header?.architecture,
             maxContextLength = header?.contextLength ?: 0,
+            isMoe = header?.isMoe == true,
+            expertCount = header?.expertCount ?: 0,
             hasEmbeddedMtp = header?.hasEmbeddedMtp == true,
             hasPerLayerEmbeddingsOrEngram = header?.hasPerLayerEmbeddingOrEngram == true,
             sidecars = sidecars.sortedWith(compareBy({ it.kind.ordinal }, { it.fileName.lowercase() })),

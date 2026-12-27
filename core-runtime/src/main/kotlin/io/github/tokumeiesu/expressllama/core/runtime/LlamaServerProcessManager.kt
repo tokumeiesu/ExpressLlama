@@ -15,11 +15,83 @@ import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.util.concurrent.TimeUnit
 
+enum class FailureKind {
+    MISSING_FILE_OR_SHARD,
+    INVALID_FLAG,
+    COMPANION_OR_SPEC,
+    MEMORY_OR_MMAP,
+    BACKEND_ERROR,
+    UNKNOWN,
+}
+
+object FailureClassifier {
+    fun classify(logs: List<String>): FailureKind {
+        val text = logs.joinToString("\n").lowercase()
+        return when {
+            text.contains("failed to open") && text.contains(".gguf") ||
+                text.contains("no such file") ||
+                text.contains("missing split") ||
+                text.contains("split file") ||
+                text.contains("not all splits") ||
+                text.contains("permission denied") -> FailureKind.MISSING_FILE_OR_SHARD
+            text.contains("invalid argument") ||
+                text.contains("unknown argument") ||
+                text.contains("error: invalid") ||
+                text.contains("argument has been removed") ||
+                text.contains("unknown value for") -> FailureKind.INVALID_FLAG
+            text.contains("failed to load lora") ||
+                text.contains("lora") && text.contains("error") ||
+                text.contains("failed to load draft") ||
+                text.contains("failed to create mtp") ||
+                text.contains("speculative") && (text.contains("fail") || text.contains("error") || text.contains("not compatible")) ||
+                text.contains("mmproj") && (text.contains("fail") || text.contains("error")) ||
+                text.contains("control vector") && text.contains("fail") -> FailureKind.COMPANION_OR_SPEC
+            text.contains("out of memory") ||
+                text.contains("failed to allocate") ||
+                text.contains("bad_alloc") ||
+                text.contains("cl_out_of_resources") ||
+                text.contains("cl_mem_object_allocation_failure") ||
+                text.contains("max mem alloc size") ||
+                text.contains("iova") ||
+                text.contains("mmap") && text.contains("fail") ||
+                text.contains("failed to create_context") ||
+                text.contains("ggml_assert") && text.contains("buf") -> FailureKind.MEMORY_OR_MMAP
+            text.contains("0x80000414") ||
+                text.contains("ggml-hex:") && text.contains("failed") ||
+                text.contains("vk_error") ||
+                text.contains("opencl") && (text.contains("error") || text.contains("fail") || text.contains("not available")) ||
+                text.contains("clcreate") ||
+                text.contains("device not found") ||
+                text.contains("invalid device") ||
+                text.contains("open session") && text.contains("fail") -> FailureKind.BACKEND_ERROR
+            else -> FailureKind.UNKNOWN
+        }
+    }
+
+    fun extractConciseError(logs: List<String>): String? {
+        val errorLines = logs.filter { line ->
+            val l = line.lowercase()
+            l.contains("error") || l.contains("err ") || l.contains("failed") ||
+                l.contains("exception") || l.contains("abort") || l.contains("cannot ") ||
+                l.contains("invalid argument") || l.contains("no such file") ||
+                l.contains("0x80000414") || l.contains("vk_error") || l.contains("out of memory")
+        }
+        return errorLines.lastOrNull()?.trim()?.take(220)
+            ?: logs.lastOrNull { it.isNotBlank() }?.trim()?.take(220)
+    }
+}
+
 sealed interface ServerState {
     data object Stopped : ServerState
     data class Starting(val badgeLabel: String, val reason: String) : ServerState
     data class Running(val port: Int, val config: ResolvedLaunchConfig, val detectedHtpArch: String?) : ServerState
-    data class Failed(val message: String, val lastLogs: List<String>) : ServerState
+    data class Failed(
+        val message: String,
+        val lastLogs: List<String>,
+        val failureKind: FailureKind = FailureKind.UNKNOWN,
+        val conciseError: String? = null,
+        val config: ResolvedLaunchConfig? = null,
+    ) : ServerState
 }
 
 data class RuntimeTelemetry(
@@ -48,9 +120,31 @@ class LlamaServerProcessManager(
     private val _capabilities = MutableStateFlow(EngineCapabilities.DEFAULT)
     val capabilities: StateFlow<EngineCapabilities> = _capabilities.asStateFlow()
 
+    private val _lastProbeOutput = MutableStateFlow("")
+    val lastProbeOutput: StateFlow<String> = _lastProbeOutput.asStateFlow()
+
+    fun mergeCapabilitiesFromManifest(manifestCaps: EngineCapabilities) {
+        val current = _capabilities.value
+        val mergedFlags = current.supportedFlags + manifestCaps.supportedFlags
+        val mergedSpecs = (current.speculativeTypes + manifestCaps.speculativeTypes).distinct()
+        if (mergedFlags.isEmpty() && mergedSpecs.isEmpty()) return
+        val build = maxOf(current.probedAtBuild, manifestCaps.probedAtBuild)
+        val features = EngineCapabilities.buildDiscoveredFeatures(
+            flags = mergedFlags,
+            specTypes = mergedSpecs,
+            source = if (current.isProbed) "engine_probe+manifest" else "engine_manifest",
+        )
+        _capabilities.value = EngineCapabilities(
+            supportedFlags = mergedFlags,
+            speculativeTypes = mergedSpecs,
+            discoveredFeatures = features,
+            probedAtBuild = build,
+        )
+    }
+
     /**
      * Silently runs `--list-devices` and `--help` on the installed engine plugin APK to discover
-     * backend availability and supported CLI flags (e.g. --lora, --control-vector, --mmproj, future flags)
+     * backend availability and supported CLI flags (e.g. --lora, --control-vector, --mmproj, --fit, future flags)
      * without showing a terminal or requiring a manual benchmark button.
      */
     suspend fun silentProbe(engine: InstalledEngine, baseProfile: HardwareProfile): HardwareProfile =
@@ -60,7 +154,8 @@ class LlamaServerProcessManager(
                 put("LD_LIBRARY_PATH", engine.nativeLibDir)
                 if (engine.availableHtpArches.isNotEmpty()) {
                     put("ADSP_LIBRARY_PATH", engine.nativeLibDir)
-                    put("GGML_HEXAGON_DEVICES", "HTP0")
+                    put("GGML_HEXAGON_LIBHTP_DIR", engine.nativeLibDir)
+                    put("GGML_HEXAGON_DEVICES", "HTP0:0")
                 }
             }
 
@@ -69,28 +164,54 @@ class LlamaServerProcessManager(
                 pb.redirectErrorStream(true)
                 pb.environment().putAll(envMap)
                 val proc = pb.start()
-                val out = BufferedReader(InputStreamReader(proc.inputStream)).readText()
-                proc.waitFor(5, TimeUnit.SECONDS)
-                if (proc.isAlive) proc.destroyForcibly()
-                out
-            }.getOrDefault("")
+                val outBuf = StringBuilder()
+                val reader = Thread {
+                    runCatching {
+                        BufferedReader(InputStreamReader(proc.inputStream)).useLines { lines ->
+                            lines.forEach { line ->
+                                if (outBuf.length < 256_000) outBuf.appendLine(line)
+                            }
+                        }
+                    }
+                }.apply { isDaemon = true; start() }
+                val finished = proc.waitFor(10, TimeUnit.SECONDS)
+                if (!finished) {
+                    proc.destroyForcibly()
+                    outBuf.appendLine("[probe timeout after 10s]")
+                }
+                reader.join(500)
+                outBuf.toString()
+            }.getOrElse { "[probe error: ${it.message}]" }
 
             runCatching {
                 val helpOut = runQuick("--help")
-                if (helpOut.isNotBlank()) {
-                    _capabilities.value = EngineCapabilities.parseHelpOutput(helpOut, engine.llamaBuild)
+                if (helpOut.isNotBlank() && !helpOut.startsWith("[probe error")) {
+                    val parsed = EngineCapabilities.parseHelpOutput(helpOut, engine.llamaBuild)
+                    val cur = _capabilities.value
+                    val mergedFlags = parsed.supportedFlags + cur.supportedFlags
+                    val mergedSpecs = (parsed.speculativeTypes + cur.speculativeTypes).distinct()
+                    _capabilities.value = EngineCapabilities(
+                        supportedFlags = mergedFlags,
+                        speculativeTypes = mergedSpecs,
+                        discoveredFeatures = EngineCapabilities.buildDiscoveredFeatures(mergedFlags, mergedSpecs, "engine_probe"),
+                        probedAtBuild = engine.llamaBuild,
+                    )
                 }
 
                 val out = runQuick("--list-devices")
+                _lastProbeOutput.value = out.trim().take(4000)
                 val hasHtp = out.contains("HTP0", ignoreCase = true) || out.contains("Hexagon", ignoreCase = true)
                 val hasOpenCl = out.contains("GPUOpenCL", ignoreCase = true) || out.contains("OpenCL", ignoreCase = true)
                 val hasVulkan = out.contains("Vulkan0", ignoreCase = true)
                 val arch = Regex("""Hexagon Arch version (v\d+)""", RegexOption.IGNORE_CASE)
                     .find(out)?.groupValues?.get(1) ?: baseProfile.htpArch
+                val hexFailed = out.contains("0x80000414") ||
+                    out.contains("failed to open session", ignoreCase = true) ||
+                    out.contains("failed to load libcdsprpc", ignoreCase = true)
 
                 baseProfile.copy(
                     htpArch = arch,
-                    hexagonProbeOk = hasHtp && !out.contains("0x80000414"),
+                    hexagonProbeOk = hasHtp && !hexFailed,
                     openClProbeOk = hasOpenCl,
                     vulkanProbeOk = hasVulkan && (baseProfile.isMaliOrNonQualcommGpu || !out.contains("VK_ERROR")),
                 )
@@ -117,7 +238,13 @@ class LlamaServerProcessManager(
         val proc = try {
             pb.start()
         } catch (e: Exception) {
-            _state.value = ServerState.Failed("エンジン起動に失敗しました: ${e.message}", emptyList())
+            _state.value = ServerState.Failed(
+                message = "エンジン起動に失敗しました: ${e.message}",
+                lastLogs = emptyList(),
+                failureKind = FailureKind.UNKNOWN,
+                conciseError = e.message,
+                config = config,
+            )
             return@withContext false
         }
         process = proc
@@ -145,9 +272,14 @@ class LlamaServerProcessManager(
             if (!proc.isAlive) {
                 readerThread.join(500)
                 val logs = synchronized(logRing) { logRing.toList() }
+                val kind = FailureClassifier.classify(logs)
+                val concise = FailureClassifier.extractConciseError(logs)
                 _state.value = ServerState.Failed(
-                    "エンジンが異常終了しました (code=${proc.exitValue()})",
-                    logs.takeLast(30),
+                    message = "エンジンが異常終了しました (code=${proc.exitValue()})",
+                    lastLogs = logs.takeLast(40),
+                    failureKind = kind,
+                    conciseError = concise,
+                    config = config,
                 )
                 return@withContext false
             }
@@ -163,7 +295,15 @@ class LlamaServerProcessManager(
 
         stop()
         val logs = synchronized(logRing) { logRing.toList() }
-        _state.value = ServerState.Failed("モデルの読み込みがタイムアウトしました", logs.takeLast(30))
+        val kind = FailureClassifier.classify(logs)
+        val concise = FailureClassifier.extractConciseError(logs)
+        _state.value = ServerState.Failed(
+            message = "モデルの読み込みがタイムアウトしました",
+            lastLogs = logs.takeLast(40),
+            failureKind = kind,
+            conciseError = concise,
+            config = config,
+        )
         false
     }
 

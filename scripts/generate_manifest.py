@@ -44,6 +44,7 @@ def main() -> None:
     parser.add_argument("--llama-tag", default="")
     parser.add_argument("--llama-build", type=int, default=0)
     parser.add_argument("--page-size-16k", action="store_true")
+    parser.add_argument("--capabilities-json", type=Path, default=None)
     parser.add_argument("--notes", default="")
     args = parser.parse_args()
 
@@ -74,6 +75,12 @@ def main() -> None:
         entry["llamaTag"] = args.llama_tag or args.version_name
         entry["llamaBuild"] = args.llama_build or args.version_code
         entry["pageSize16kAligned"] = args.page_size_16k
+        if args.capabilities_json and args.capabilities_json.is_file():
+            caps = json.loads(args.capabilities_json.read_text(encoding="utf-8"))
+            entry["capabilities"] = {
+                "speculativeTypes": caps.get("speculativeTypes", []),
+                "supportedFlags": caps.get("supportedFlags", []),
+            }
         manifest.setdefault("engines", {})[variant] = entry
 
     args.manifest.parent.mkdir(parents=True, exist_ok=True)

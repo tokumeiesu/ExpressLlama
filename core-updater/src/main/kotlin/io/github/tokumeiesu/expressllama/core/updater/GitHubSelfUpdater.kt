@@ -42,6 +42,12 @@ data class ReleaseEntry(
 )
 
 @Serializable
+data class EngineCapabilitiesManifest(
+    val speculativeTypes: List<String> = emptyList(),
+    val supportedFlags: List<String> = emptyList(),
+)
+
+@Serializable
 data class EngineReleaseEntry(
     val variant: String,
     val packageName: String,
@@ -56,6 +62,7 @@ data class EngineReleaseEntry(
     val publishedAt: String = "",
     val channel: String = "nightly",
     val notes: String = "",
+    val capabilities: EngineCapabilitiesManifest? = null,
 )
 
 sealed interface AvailableUpdate {

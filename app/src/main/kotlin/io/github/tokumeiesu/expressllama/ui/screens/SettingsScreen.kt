@@ -109,9 +109,21 @@ fun SettingsScreen(
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.secondary,
                     )
-                    if (engineCapabilities.isProbed) {
+                    if (hardware.isSnapdragon && !hardware.hexagonProbeOk && installedEngines.isNotEmpty()) {
                         Text(
-                            "エンジン検出機能: ${engineCapabilities.displaySummary()} (${engineCapabilities.supportedFlags.size} flags)",
+                            "Hexagon NPU が検出されませんでした。端末の FastRPC / 権限状況は下の「診断レポートをコピー」から確認できます。",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.tertiary,
+                        )
+                    }
+                    if (engineCapabilities.isProbed) {
+                        val memCaps = buildList {
+                            if (engineCapabilities.supportsFit) add("--fit")
+                            if (engineCapabilities.supportsLazyMode) add("UFS遅延")
+                            if (engineCapabilities.supportsMoeCacheFit) add("MoEキャッシュ")
+                        }.joinToString(" / ")
+                        Text(
+                            "エンジン検出機能: ${engineCapabilities.displaySummary()}${if (memCaps.isNotBlank()) " · $memCaps" else ""} (${engineCapabilities.supportedFlags.size} flags)",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )

@@ -14,6 +14,7 @@ data class InstalledEngine(
     val nativeLibDir: String,
     val serverBinary: File,
     val availableHtpArches: List<String>,
+    val capabilitiesJson: String? = null,
 )
 
 class EnginePluginLocator(private val context: Context) {
@@ -44,6 +45,11 @@ class EnginePluginLocator(private val context: Context) {
             ?.sorted()
             ?: emptyList()
 
+        val capsJson = runCatching {
+            pm.getResourcesForApplication(variant.packageName).assets.open("capabilities.json")
+                .bufferedReader().use { it.readText() }
+        }.getOrNull()
+
         InstalledEngine(
             variant = variant,
             packageName = variant.packageName,
@@ -53,6 +59,7 @@ class EnginePluginLocator(private val context: Context) {
             nativeLibDir = libDir,
             serverBinary = server,
             availableHtpArches = htpArches,
+            capabilitiesJson = capsJson,
         )
     }.getOrNull()
 

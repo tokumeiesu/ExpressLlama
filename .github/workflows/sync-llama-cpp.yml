@@ -118,6 +118,20 @@ jobs:
             echo "page_16k=false" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Extract llama.cpp capabilities from upstream tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check-upstream.outputs.llama_tag }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/cap-src" engine-plugin-snapdragon/src/main/assets
+          gh api "repos/ggml-org/llama.cpp/contents/common/speculative.cpp?ref=${TAG}" -H 'Accept: application/vnd.github.raw' > "$RUNNER_TEMP/cap-src/speculative.cpp" || true
+          gh api "repos/ggml-org/llama.cpp/contents/common/arg.cpp?ref=${TAG}" -H 'Accept: application/vnd.github.raw' > "$RUNNER_TEMP/cap-src/arg.cpp" || true
+          python3 scripts/extract_llama_capabilities.py \
+            --spec-cpp "$RUNNER_TEMP/cap-src/speculative.cpp" \
+            --arg-cpp "$RUNNER_TEMP/cap-src/arg.cpp" \
+            --llama-tag "$TAG" \
+            --out engine-plugin-snapdragon/src/main/assets/capabilities.json
+
       - name: Build Snapdragon Engine Plugin APK
         id: build
         env:
@@ -165,6 +179,7 @@ jobs:
             --version-name "$TAG" --version-code "$BUILD_NUM" --download-url "$URL"
             --signer-sha256 "$SIGNER_SHA" --channel nightly
             --llama-tag "$TAG" --llama-build "$BUILD_NUM"
+            --capabilities-json engine-plugin-snapdragon/src/main/assets/capabilities.json
             --notes "Repackaged from ggml-org/llama.cpp ${TAG} (Hexagon NPU + Adreno OpenCL + CPU)")
           if [[ "$PAGE_16K" == "true" ]]; then
             FLAGS+=(--page-size-16k)
@@ -229,6 +244,15 @@ jobs:
           chmod +x scripts/build_vulkan_plugin.sh
           ./scripts/build_vulkan_plugin.sh llama-cpp-src
 
+      - name: Extract llama.cpp capabilities from source checkout
+        env:
+          TAG: ${{ needs.check-upstream.outputs.llama_tag }}
+        run: |
+          python3 scripts/extract_llama_capabilities.py \
+            --src-dir llama-cpp-src \
+            --llama-tag "$TAG" \
+            --out engine-plugin-vulkan/src/main/assets/capabilities.json
+
       - name: Restore signing keystore (optional secret)
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
@@ -275,6 +299,7 @@ jobs:
             --version-name "$TAG" --version-code "$BUILD_NUM" --download-url "$URL" \
             --signer-sha256 "$SIGNER_SHA" --channel nightly \
             --llama-tag "$TAG" --llama-build "$BUILD_NUM" --page-size-16k \
+            --capabilities-json engine-plugin-vulkan/src/main/assets/capabilities.json \
             --notes "Cross-compiled ggml-org/llama.cpp ${TAG} with Vulkan (ARM Mali / Immortalis / Adreno / Tensor) + CPU"
           if gh release view "$REL_TAG" >/dev/null 2>&1; then
             gh release upload "$REL_TAG" "dist/${APK_NAME}" "dist/manifest.json" --clobber

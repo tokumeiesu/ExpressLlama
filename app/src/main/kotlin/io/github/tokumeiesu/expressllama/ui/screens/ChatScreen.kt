@@ -83,11 +83,16 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.rounded.AttachFile
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.Menu
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import io.github.tokumeiesu.expressllama.core.model.EngineCapabilities
 import io.github.tokumeiesu.expressllama.ui.PendingFileAttachment
 import kotlinx.coroutines.launch
@@ -110,6 +115,9 @@ fun ChatScreen(
     var input by remember { mutableStateOf("") }
     var showModelPicker by remember { mutableStateOf(false) }
     var showAttachSheet by remember { mutableStateOf(false) }
+    var showErrorSheet by remember { mutableStateOf(false) }
+    @Suppress("DEPRECATION")
+    val clipboard = LocalClipboardManager.current
     val listState = rememberLazyListState()
     val activeModel = models.firstOrNull { it.id == activeModelId }
     val isGenerating = messages.any { it.isStreaming }
@@ -236,17 +244,37 @@ fun ChatScreen(
             }
 
             is ServerState.Failed -> {
+                val fail = serverState
                 Surface(
+                    onClick = { showErrorSheet = true },
                     shape = RoundedCornerShape(18.dp),
                     color = MaterialTheme.colorScheme.errorContainer,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp).fillMaxWidth(),
                 ) {
-                    Text(
-                        text = serverState.message,
+                    Column(
                         modifier = Modifier.padding(14.dp),
-                        color = MaterialTheme.colorScheme.onErrorContainer,
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = fail.message,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            style = MaterialTheme.typography.titleSmall,
+                        )
+                        fail.conciseError?.takeIf { it.isNotBlank() }?.let { errLine ->
+                            Text(
+                                text = errLine,
+                                color = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.88f),
+                                style = MaterialTheme.typography.bodySmall,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Text(
+                            text = "タップして詳細ログ・コピーを表示",
+                            color = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.72f),
+                            style = MaterialTheme.typography.labelSmall,
+                        )
+                    }
                 }
             }
 
@@ -513,6 +541,7 @@ fun ChatScreen(
                                     Text(
                                         buildString {
                                             append(formatBytes(model.totalSizeBytes))
+                                            if (model.lazyDiskBytes > 0L) append(" (UFS遅延 ${formatBytes(model.lazyDiskBytes)})")
                                             if (preview != null) append(" · 自動: ${preview.badgeLabel}")
                                         },
                                         style = MaterialTheme.typography.labelMedium,
@@ -521,6 +550,74 @@ fun ChatScreen(
                                 }
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showErrorSheet && serverState is ServerState.Failed) {
+        ModalBottomSheet(
+            onDismissRequest = { showErrorSheet = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        ) {
+            Column(
+                modifier = Modifier
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp)
+                    .navigationBarsPadding()
+                    .imePadding()
+                    .padding(bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text("起動エラーの詳細", style = MaterialTheme.typography.titleLarge)
+                Text(
+                    text = "${serverState.message} (${serverState.failureKind.name})",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+                serverState.conciseError?.takeIf { it.isNotBlank() }?.let { errLine ->
+                    Text(errLine, style = MaterialTheme.typography.bodyMedium)
+                }
+                OutlinedButton(
+                    onClick = {
+                        clipboard.setText(AnnotatedString(viewModel.buildDiagnosticReport()))
+                        viewModel.notify("診断レポート（ログ含む）をコピーしました")
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(Icons.Rounded.ContentCopy, null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("診断レポートとログをコピー")
+                }
+                serverState.config?.let { cfg ->
+                    val redacted = cfg.cliArgs.toMutableList().apply {
+                        val k = indexOf("--api-key")
+                        if (k >= 0 && k + 1 < size) this[k + 1] = "[REDACTED]"
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = "backend=${cfg.backend} device=${cfg.deviceArg ?: "CPU"} fit=${cfg.fitAuto} load=${cfg.loadMode} lazy=${cfg.lazyMode}\n${redacted.joinToString(" ")}",
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                            modifier = Modifier.padding(12.dp),
+                        )
+                    }
+                }
+                if (serverState.lastLogs.isNotEmpty()) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = serverState.lastLogs.joinToString("\n"),
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                            modifier = Modifier.padding(12.dp),
+                        )
                     }
                 }
             }

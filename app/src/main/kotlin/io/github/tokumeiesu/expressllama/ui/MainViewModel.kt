@@ -34,6 +34,7 @@ import io.github.tokumeiesu.expressllama.core.model.ResolvedLaunchConfig
 import io.github.tokumeiesu.expressllama.core.model.SpeculativeMode
 import io.github.tokumeiesu.expressllama.core.runtime.ChatPayloadMessage
 import io.github.tokumeiesu.expressllama.core.runtime.EnginePluginLocator
+import io.github.tokumeiesu.expressllama.core.runtime.FailureKind
 import io.github.tokumeiesu.expressllama.core.runtime.HardwareDetector
 import io.github.tokumeiesu.expressllama.core.runtime.InstalledEngine
 import io.github.tokumeiesu.expressllama.core.runtime.LlamaServerProcessManager
@@ -294,6 +295,21 @@ class MainViewModel @Inject constructor(
             }
             val base = hardwareDetector.detectBaseProfile()
             val preferred = engines.firstOrNull { it.variant == base.preferredEngineVariant } ?: engines.firstOrNull()
+            if (preferred != null) {
+                preferred.capabilitiesJson?.let { raw ->
+                    runCatching {
+                        json.decodeFromString<io.github.tokumeiesu.expressllama.core.updater.EngineCapabilitiesManifest>(raw)
+                    }.onSuccess { cap ->
+                        processManager.mergeCapabilitiesFromManifest(
+                            EngineCapabilities.fromManifest(
+                                specTypes = cap.speculativeTypes,
+                                flags = cap.supportedFlags.toSet(),
+                                engineBuild = preferred.llamaBuild,
+                            ),
+                        )
+                    }
+                }
+            }
             _hardware.value = if (preferred != null) {
                 processManager.silentProbe(preferred, base)
             } else {
@@ -346,6 +362,9 @@ class MainViewModel @Inject constructor(
             ?.hostAddress
     }.getOrNull()
 
+    private fun openClCacheDir(): String =
+        File(context.cacheDir, "opencl-cache").apply { mkdirs() }.absolutePath
+
     fun previewConfigFor(model: ModelAsset): ResolvedLaunchConfig? {
         val engine = pickEngineForDevice() ?: return null
         val s = settings.value
@@ -361,6 +380,7 @@ class MainViewModel @Inject constructor(
             host = currentHost(s),
             apiKey = currentApiKey(s),
             engineCapabilities = engineCapabilities.value,
+            openClCacheDir = openClCacheDir(),
         )
     }
 
@@ -387,16 +407,26 @@ class MainViewModel @Inject constructor(
                 _statusMessage.value = "エンジンプラグインが未インストールです。設定画面から最新エンジンを取得してください。"
                 return@launch
             }
+            if (model.hasMissingShards) {
+                _statusMessage.value = "分割 GGUF が不足しています (${model.shardPaths.size}/${model.expectedShardCount})。全シャードを同じフォルダへ配置してください。"
+                return@launch
+            }
             settingsStore.update { it.copy(activeModelId = model.id) }
             val s = settings.value
-            val overrides = effectiveOverrides(model.id, s)
+            val baseOverrides = effectiveOverrides(model.id, s)
+            var currentOverrides = baseOverrides
             val failedSet = s.failureHistory.toMutableSet()
+            var forceNoHost = false
+            var forceAdrenoLargeBuffer = false
+            var forceDisableCompanions = false
+            var triedDisableOptional = false
+            var triedSafeMemory = false
 
-            repeat(3) {
+            for (attempt in 0 until 4) {
                 val cfg = AutoAcceleratorSelector.resolve(
                     hardware = _hardware.value,
                     model = model,
-                    overrides = overrides,
+                    overrides = currentOverrides,
                     engineNativeLibDir = engine.nativeLibDir,
                     installedVariant = engine.variant,
                     failures = failedSet,
@@ -404,6 +434,10 @@ class MainViewModel @Inject constructor(
                     host = currentHost(s),
                     apiKey = currentApiKey(s),
                     engineCapabilities = engineCapabilities.value,
+                    openClCacheDir = openClCacheDir(),
+                    forceNoHost = forceNoHost,
+                    forceAdrenoLargeBuffer = forceAdrenoLargeBuffer,
+                    forceDisableCompanions = forceDisableCompanions,
                 )
                 EngineForegroundService.start(context, "${model.displayName} (${cfg.badgeLabel})")
                 val ok = processManager.start(engine, cfg, localPort)
@@ -411,14 +445,61 @@ class MainViewModel @Inject constructor(
                     _statusMessage.value = "${model.displayName} を準備しました (${cfg.badgeLabel})"
                     return@launch
                 }
-                failedSet += AccelerationFailureRecord(
-                    modelId = model.id,
-                    backend = cfg.backend,
-                    speculative = cfg.speculative,
-                    reason = "auto_fallback",
-                )
-                settingsStore.update { it.copy(failureHistory = failedSet.toList()) }
-                if (overrides.backend != BackendType.AUTO && overrides.speculative != SpeculativeMode.AUTO) {
+
+                val failState = serverState.value as? ServerState.Failed
+                val kind = failState?.failureKind ?: FailureKind.UNKNOWN
+
+                // Never downgrade backend or poison failureHistory for file/shard/flag errors.
+                if (kind == FailureKind.MISSING_FILE_OR_SHARD || kind == FailureKind.INVALID_FLAG) {
+                    EngineForegroundService.stop(context)
+                    return@launch
+                }
+
+                // 1) Try disabling optional companions / speculative decoding while staying on the same GPU/NPU.
+                if ((kind == FailureKind.COMPANION_OR_SPEC || kind == FailureKind.UNKNOWN) && !triedDisableOptional) {
+                    val hasOptional = cfg.appliedCompanions.isNotEmpty() || cfg.speculative != SpeculativeMode.NONE
+                    if (hasOptional) {
+                        triedDisableOptional = true
+                        forceDisableCompanions = true
+                        currentOverrides = currentOverrides.copy(
+                            speculative = SpeculativeMode.NONE,
+                            speculativeTypeId = "none",
+                        )
+                        continue
+                    }
+                }
+
+                // 2) Try safer memory settings on the same accelerator before falling back to CPU/other backend.
+                if (kind == FailureKind.MEMORY_OR_MMAP && !triedSafeMemory && cfg.backend != BackendType.CPU) {
+                    triedSafeMemory = true
+                    if (cfg.backend == BackendType.OPENCL_ADRENO) forceAdrenoLargeBuffer = true
+                    if (cfg.backend == BackendType.HEXAGON_HTP) forceNoHost = true
+                    if (cfg.loadMode == io.github.tokumeiesu.expressllama.core.model.LoadMode.MMAP && !model.hasPerLayerEmbeddingsOrEngram) {
+                        currentOverrides = currentOverrides.copy(loadMode = io.github.tokumeiesu.expressllama.core.model.LoadMode.NONE)
+                    }
+                    continue
+                }
+
+                // 3) Respect explicit manual backend override instead of silently dropping to CPU.
+                if (baseOverrides.backend != BackendType.AUTO) {
+                    EngineForegroundService.stop(context)
+                    return@launch
+                }
+
+                // 4) Record failure only for genuine backend/unresolved runtime failures.
+                if (kind == FailureKind.BACKEND_ERROR || kind == FailureKind.UNKNOWN) {
+                    failedSet += AccelerationFailureRecord(
+                        modelId = model.id,
+                        backend = cfg.backend,
+                        speculative = cfg.speculative,
+                        reason = failState?.conciseError?.take(80) ?: kind.name.lowercase(),
+                    )
+                    settingsStore.update { it.copy(failureHistory = failedSet.toList()) }
+                } else {
+                    EngineForegroundService.stop(context)
+                    return@launch
+                }
+                if (cfg.backend == BackendType.CPU) {
                     EngineForegroundService.stop(context)
                     return@launch
                 }
@@ -1004,6 +1085,11 @@ class MainViewModel @Inject constructor(
             appendLine("GPU: ${hw.gpuVendor} / ${hw.gpuName}")
             appendLine("RAM: total=${formatBytes(hw.totalRamBytes)} avail=${formatBytes(hw.availableRamBytes)} cores=${hw.cpuCores}")
             appendLine("Probe: HTP=${hw.hexagonProbeOk}(${hw.htpArch ?: "-"}) OpenCL=${hw.openClProbeOk} Vulkan=${hw.vulkanProbeOk} coopmatDisabled=${hw.vulkanCoopmatDisabled}")
+            val probeOut = processManager.lastProbeOutput.value
+            if (probeOut.isNotBlank()) {
+                appendLine("--- --list-devices probe output ---")
+                appendLine(probeOut.take(1500))
+            }
             appendLine("Installed Engines:")
             if (engs.isEmpty()) {
                 appendLine("  (none)")
@@ -1013,18 +1099,32 @@ class MainViewModel @Inject constructor(
                 }
             }
             val caps = engineCapabilities.value
-            appendLine("Engine Capabilities: probed=${caps.isProbed} (flags=${caps.supportedFlags.size}) specTypes=${caps.speculativeTypes.joinToString(",")} lora=${caps.supportsLora} loraScaled=${caps.supportsLoraScaled} cvec=${caps.supportsControlVector} mmproj=${caps.supportsMmproj} spec=${caps.supportsSpecType} vocoder=${caps.supportsVocoder}")
+            appendLine("Engine Capabilities: probed=${caps.isProbed} (flags=${caps.supportedFlags.size}) specTypes=${caps.speculativeTypes.joinToString(",")} fit=${caps.supportsFit} moeCacheFit=${caps.supportsMoeCacheFit} lazy=${caps.supportsLazyMode} lora=${caps.supportsLora} loraScaled=${caps.supportsLoraScaled} cvec=${caps.supportsControlVector} mmproj=${caps.supportsMmproj} spec=${caps.supportsSpecType} vocoder=${caps.supportsVocoder}")
             appendLine("Shared Models Dir: ${s.modelsDir} (allFilesAccess=${hasAllFilesAccess()})")
             appendLine("Models Found: ${_models.value.size}")
+            _models.value.firstOrNull { it.id == s.activeModelId }?.let { am ->
+                appendLine("Active Model: ${am.displayName} (arch=${am.architecture ?: "?"}, shards=${am.shardPaths.size}/${am.expectedShardCount}, total=${formatBytes(am.totalSizeBytes)}, lazyUfs=${formatBytes(am.lazyDiskBytes)}, moe=${am.isMoe}/${am.expertCount}, ple=${am.hasPerLayerEmbeddingsOrEngram}, mtp=${am.hasEmbeddedMtp})")
+            }
             appendLine("Server State: ${state::class.simpleName}")
             if (state is ServerState.Running) {
-                appendLine("Active Config: badge=${state.config.badgeLabel}, device=${state.config.deviceArg}, spec=${state.config.speculative}, load=${state.config.loadMode}, lazy=${state.config.lazyMode}, companions=${state.config.appliedCompanions.joinToString(",")}")
+                appendLine("Active Config: badge=${state.config.badgeLabel}, device=${state.config.deviceArg}, fitAuto=${state.config.fitAuto}, spec=${state.config.speculative}, load=${state.config.loadMode}, lazy=${state.config.lazyMode}, companions=${state.config.appliedCompanions.joinToString(",")}")
+            } else if (state is ServerState.Failed) {
+                appendLine("Failure Kind: ${state.failureKind}")
+                state.conciseError?.let { appendLine("Concise Error: $it") }
+                state.config?.let { c ->
+                    val redactedArgs = c.cliArgs.toMutableList().apply {
+                        val keyIdx = indexOf("--api-key")
+                        if (keyIdx >= 0 && keyIdx + 1 < size) this[keyIdx + 1] = "[REDACTED]"
+                    }
+                    appendLine("Failed Config: backend=${c.backend}, device=${c.deviceArg}, fitAuto=${c.fitAuto}, load=${c.loadMode}, lazy=${c.lazyMode}, envKeys=${c.env.keys.joinToString(",")}")
+                    appendLine("Failed Args: ${redactedArgs.joinToString(" ")}")
+                }
             }
             appendLine("Failure History (${s.failureHistory.size}):")
             s.failureHistory.takeLast(10).forEach { f ->
                 appendLine("  - ${f.modelId}: ${f.backend} / ${f.speculative} (${f.reason})")
             }
-            val logs = processManager.recentLogs().takeLast(30)
+            val logs = processManager.recentLogs().takeLast(40)
             if (logs.isNotEmpty()) {
                 appendLine("--- Recent llama-server logs ---")
                 logs.forEach { appendLine(it) }
