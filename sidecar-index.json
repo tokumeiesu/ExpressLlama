@@ -1,0 +1,50 @@
+{
+  "schema": 1,
+  "updatedAt": "2026-12-27T00:00:00Z",
+  "entries": [
+    {
+      "baseModelPattern": "(?i)gemma-?4-?12b-?it",
+      "sidecars": [
+        {
+          "kind": "DRAFT_DFLASH",
+          "repoId": "williamliao/gemma-4-12B-it-DFlash-GGUF",
+          "preferredQuantPatterns": ["Q4_K_M", "Q4_0", "Q8_0"],
+          "notes": "DFlash draft model converted from z-lab/gemma4-12B-it-DFlash"
+        }
+      ]
+    },
+    {
+      "baseModelPattern": "(?i)qwen-?3\\.?5-?9b",
+      "sidecars": [
+        {
+          "kind": "DRAFT_DFLASH",
+          "repoId": "onion515/Qwen3.5-9B-DFlash-GGUF",
+          "preferredQuantPatterns": ["Q4_K_M", "Q4_0", "Q8_0"],
+          "notes": "DFlash draft model converted from z-lab/Qwen3.5-9B-DFlash"
+        }
+      ]
+    },
+    {
+      "baseModelPattern": "(?i)qwen-?3\\.?6-?27b",
+      "sidecars": [
+        {
+          "kind": "DRAFT_DFLASH",
+          "repoId": "Alittlehammmer/Qwen3.6-27B-DFlash-GGUF-llama.cpp",
+          "preferredQuantPatterns": ["Q4_K_M", "Q4_0", "Q8_0"],
+          "notes": "DFlash draft model for Qwen3.6-27B"
+        }
+      ]
+    },
+    {
+      "baseModelPattern": "(?i)qwen-?3\\.?6-?35b-?a3b",
+      "sidecars": [
+        {
+          "kind": "DRAFT_DFLASH",
+          "repoId": "pythoneer/qwen36-35b-a3b-dflash-llamacpp",
+          "preferredQuantPatterns": ["Q4_K_M", "Q4_0", "Q8_0"],
+          "notes": "DFlash draft model for Qwen3.6-35B-A3B"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-feature
+        android:name="android.hardware.vulkan.version"
+        android:required="false" />
+
+    <application
+        android:allowBackup="false"
+        android:extractNativeLibs="true"
+        android:hasCode="false"
+        android:label="ExpressLlama Engine (Vulkan ${llamaTag})">
+
+        <meta-data
+            android:name="io.github.tokumeiesu.expressllama.engine.variant"
+            android:value="${engineVariant}" />
+        <meta-data
+            android:name="io.github.tokumeiesu.expressllama.engine.llama_tag"
+            android:value="${llamaTag}" />
+        <meta-data
+            android:name="io.github.tokumeiesu.expressllama.engine.llama_build"
+            android:value="${llamaBuild}" />
+        <meta-data
+            android:name="io.github.tokumeiesu.expressllama.engine.backends"
+            android:value="${engineBackends}" />
+    </application>
+</manifest>

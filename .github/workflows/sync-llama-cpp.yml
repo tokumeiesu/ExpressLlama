@@ -1,0 +1,268 @@
+name: Sync llama.cpp Engine Plugins
+
+on:
+  schedule:
+    # Check upstream ggml-org/llama.cpp twice daily (UTC).
+    - cron: "0 3,15 * * *"
+  workflow_dispatch:
+    inputs:
+      llama_tag:
+        description: "Optional specific ggml-org/llama.cpp release tag (e.g. b13733). Leave empty for latest."
+        required: false
+        type: string
+      force_rebuild:
+        description: "Rebuild even if tag already exists in this repository."
+        required: false
+        default: false
+        type: boolean
+      build_vulkan:
+        description: "Build Vulkan engine plugin (ARM Mali / Immortalis / Adreno / Tensor)."
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  check-upstream:
+    runs-on: ubuntu-24.04
+    outputs:
+      llama_tag: ${{ steps.resolve.outputs.llama_tag }}
+      llama_build: ${{ steps.resolve.outputs.llama_build }}
+      should_build: ${{ steps.resolve.outputs.should_build }}
+    steps:
+      - name: Resolve latest llama.cpp tag with Android Snapdragon binary
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.llama_tag }}
+          FORCE: ${{ inputs.force_rebuild }}
+        run: |
+          if [[ -n "$INPUT_TAG" ]]; then
+            TAG="$INPUT_TAG"
+          else
+            # Pick the newest release (including pre-releases, since bNNNNN builds are pre-releases)
+            # that includes the official Android arm64 Snapdragon tarball.
+            TAG="$(gh api 'repos/ggml-org/llama.cpp/releases?per_page=20' \
+              --jq '.[] | select(.tag_name | test("^b[0-9]+$")) | select([.assets[].name] | any(endswith("-bin-android-arm64-snapdragon.tar.gz"))) | .tag_name' \
+              | head -n 1)"
+          fi
+          if [[ -z "$TAG" ]]; then
+            echo "No suitable upstream llama.cpp release found." >&2
+            exit 1
+          fi
+          BUILD_NUM="${TAG#b}"
+          echo "llama_tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "llama_build=$BUILD_NUM" >> "$GITHUB_OUTPUT"
+
+          PLUGIN_TAG="engine-snapdragon-${TAG}"
+          if [[ "$FORCE" != "true" ]] && gh release view "$PLUGIN_TAG" >/dev/null 2>&1; then
+            echo "Already released: $PLUGIN_TAG"
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  engine-snapdragon:
+    needs: check-upstream
+    if: needs.check-upstream.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    outputs:
+      apk_name: ${{ steps.build.outputs.apk_name }}
+      page_16k: ${{ steps.stage.outputs.page_16k }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          java-version: "21"
+          distribution: temurin
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Restore signing keystore (optional secret)
+        id: keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [[ -n "$KEYSTORE_BASE64" ]]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            echo "KEYSTORE_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+            echo "has_keystore=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "WARNING: KEYSTORE_BASE64 not set; falling back to debug signing."
+            echo "has_keystore=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download official llama.cpp Android Snapdragon tarball
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check-upstream.outputs.llama_tag }}
+        run: |
+          gh release download "$TAG" -R ggml-org/llama.cpp \
+            --pattern "*-bin-android-arm64-snapdragon.tar.gz" \
+            --dir "$RUNNER_TEMP/dl"
+
+      - name: Stage into engine-plugin-snapdragon jniLibs
+        id: stage
+        run: |
+          TARBALL="$(ls "$RUNNER_TEMP/dl"/*-bin-android-arm64-snapdragon.tar.gz | head -n 1)"
+          chmod +x scripts/package_snapdragon_plugin.sh
+          OUTPUT="$(./scripts/package_snapdragon_plugin.sh "$TARBALL" | tee /dev/stderr)"
+          if echo "$OUTPUT" | grep -q "PAGE_SIZE_16K=true"; then
+            echo "page_16k=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "page_16k=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build Snapdragon Engine Plugin APK
+        id: build
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          TAG: ${{ needs.check-upstream.outputs.llama_tag }}
+          BUILD_NUM: ${{ needs.check-upstream.outputs.llama_build }}
+        run: |
+          chmod +x gradlew
+          ./gradlew :engine-plugin-snapdragon:assembleRelease \
+            -PllamaTag="$TAG" -PllamaBuild="$BUILD_NUM" --no-daemon
+          SRC_APK="engine-plugin-snapdragon/build/outputs/apk/release/engine-plugin-snapdragon-release.apk"
+          OUT_APK="dist/expressllama-engine-snapdragon-${TAG}.apk"
+          mkdir -p dist
+          cp "$SRC_APK" "$OUT_APK"
+          echo "apk_name=expressllama-engine-snapdragon-${TAG}.apk" >> "$GITHUB_OUTPUT"
+
+      - name: Verify APK signer SHA-256
+        id: signer
+        run: |
+          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)"
+          CERT_SHA="$("$APKSIGNER" verify --print-certs "dist/${{ steps.build.outputs.apk_name }}" \
+            | awk '/Signer #1 certificate SHA-256 digest:/ {print $NF}')"
+          echo "signer_sha256=$CERT_SHA" >> "$GITHUB_OUTPUT"
+          echo "Signer SHA-256: $CERT_SHA"
+
+      - name: Upload Snapdragon release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check-upstream.outputs.llama_tag }}
+          BUILD_NUM: ${{ needs.check-upstream.outputs.llama_build }}
+          APK_NAME: ${{ steps.build.outputs.apk_name }}
+          SIGNER_SHA: ${{ steps.signer.outputs.signer_sha256 }}
+          PAGE_16K: ${{ steps.stage.outputs.page_16k }}
+        run: |
+          REL_TAG="engine-snapdragon-${TAG}"
+          URL="https://github.com/${{ github.repository }}/releases/download/${REL_TAG}/${APK_NAME}"
+          FLAGS=(--manifest dist/manifest.json --kind engine-snapdragon --apk "dist/${APK_NAME}"
+            --version-name "$TAG" --version-code "$BUILD_NUM" --download-url "$URL"
+            --signer-sha256 "$SIGNER_SHA" --channel nightly
+            --llama-tag "$TAG" --llama-build "$BUILD_NUM"
+            --notes "Repackaged from ggml-org/llama.cpp ${TAG} (Hexagon NPU + Adreno OpenCL + CPU)")
+          if [[ "$PAGE_16K" == "true" ]]; then
+            FLAGS+=(--page-size-16k)
+          fi
+          python3 scripts/generate_manifest.py "${FLAGS[@]}"
+          gh release create "$REL_TAG" "dist/${APK_NAME}" "dist/manifest.json" \
+            --title "Snapdragon Engine ${TAG}" \
+            --notes "Automatic repackage of ggml-org/llama.cpp \`${TAG}\` (Hexagon HTP v73/v75/v79/v81 + Adreno OpenCL + ARM64 CPU)."
+          if gh release view engine-snapdragon-latest >/dev/null 2>&1; then
+            gh release upload engine-snapdragon-latest "dist/manifest.json" --clobber
+          else
+            gh release create engine-snapdragon-latest "dist/manifest.json" \
+              --title "Latest Snapdragon Engine Manifest" \
+              --notes "Rolling manifest pointing to the newest Snapdragon engine plugin APK."
+          fi
+
+  engine-vulkan:
+    needs: check-upstream
+    if: needs.check-upstream.outputs.should_build == 'true' && (inputs.build_vulkan == true || github.event_name == 'schedule')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          java-version: "21"
+          distribution: temurin
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install NDK r29 and build tools
+        run: |
+          sdkmanager "ndk;29.0.14206865" "cmake;3.31.6" "ninja-build" || sdkmanager "ndk;29.0.14206865"
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends ninja-build libvulkan-dev
+          echo "ANDROID_NDK=${ANDROID_HOME}/ndk/29.0.14206865" >> "$GITHUB_ENV"
+
+      - name: Install LunarG Vulkan SDK (modern glslc with GL_KHR_cooperative_matrix)
+        run: |
+          wget -qO - https://packages.lunarg.com/lunarg-signing-key-pub.asc | sudo tee /etc/apt/trusted.gpg.d/lunarg.asc >/dev/null
+          sudo wget -qO /etc/apt/sources.list.d/lunarg-vulkan-noble.list https://packages.lunarg.com/vulkan/lunarg-vulkan-noble.list
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends vulkan-sdk
+          echo "VULKAN_GLSLC_EXECUTABLE=$(command -v glslc)" >> "$GITHUB_ENV"
+
+      - name: Checkout ggml-org/llama.cpp at resolved tag
+        uses: actions/checkout@v4
+        with:
+          repository: ggml-org/llama.cpp
+          ref: ${{ needs.check-upstream.outputs.llama_tag }}
+          path: llama-cpp-src
+          fetch-depth: 1
+
+      - name: Cross-compile Vulkan backend (ARM Mali / Immortalis / Adreno / Tensor)
+        run: |
+          chmod +x scripts/build_vulkan_plugin.sh
+          ./scripts/build_vulkan_plugin.sh llama-cpp-src
+
+      - name: Restore signing keystore (optional secret)
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [[ -n "$KEYSTORE_BASE64" ]]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            echo "KEYSTORE_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build Vulkan Engine Plugin APK
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          TAG: ${{ needs.check-upstream.outputs.llama_tag }}
+          BUILD_NUM: ${{ needs.check-upstream.outputs.llama_build }}
+        run: |
+          chmod +x gradlew
+          ./gradlew :engine-plugin-vulkan:assembleRelease \
+            -PllamaTag="$TAG" -PllamaBuild="$BUILD_NUM" --no-daemon
+          mkdir -p dist
+          cp engine-plugin-vulkan/build/outputs/apk/release/engine-plugin-vulkan-release.apk \
+            "dist/expressllama-engine-vulkan-${TAG}.apk"
+
+      - name: Upload Vulkan release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check-upstream.outputs.llama_tag }}
+          BUILD_NUM: ${{ needs.check-upstream.outputs.llama_build }}
+        run: |
+          APK_NAME="expressllama-engine-vulkan-${TAG}.apk"
+          REL_TAG="engine-vulkan-${TAG}"
+          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)"
+          SIGNER_SHA="$("$APKSIGNER" verify --print-certs "dist/${APK_NAME}" \
+            | awk '/Signer #1 certificate SHA-256 digest:/ {print $NF}')"
+          URL="https://github.com/${{ github.repository }}/releases/download/${REL_TAG}/${APK_NAME}"
+          python3 scripts/generate_manifest.py \
+            --manifest dist/manifest.json --kind engine-vulkan --apk "dist/${APK_NAME}" \
+            --version-name "$TAG" --version-code "$BUILD_NUM" --download-url "$URL" \
+            --signer-sha256 "$SIGNER_SHA" --channel nightly \
+            --llama-tag "$TAG" --llama-build "$BUILD_NUM" --page-size-16k \
+            --notes "Cross-compiled ggml-org/llama.cpp ${TAG} with Vulkan (ARM Mali / Immortalis / Adreno / Tensor) + CPU"
+          gh release create "$REL_TAG" "dist/${APK_NAME}" "dist/manifest.json" \
+            --title "Vulkan Engine ${TAG} (Mali / Adreno / Tensor)" \
+            --notes "Vulkan + ARM64 CPU engine plugin built from ggml-org/llama.cpp \`${TAG}\` using LunarG Vulkan SDK glslc."
+          if gh release view engine-vulkan-latest >/dev/null 2>&1; then
+            gh release upload engine-vulkan-latest "dist/manifest.json" --clobber
+          else
+            gh release create engine-vulkan-latest "dist/manifest.json" \
+              --title "Latest Vulkan Engine Manifest" \
+              --notes "Rolling manifest pointing to the newest Vulkan engine plugin APK (Mali / Immortalis / Adreno / Tensor)."
+          fi

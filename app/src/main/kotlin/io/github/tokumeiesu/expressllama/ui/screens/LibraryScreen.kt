@@ -1,0 +1,284 @@
+package io.github.tokumeiesu.expressllama.ui.screens
+
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material3.Button
+import androidx.compose.material3.ElevatedCard
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearWavyProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import io.github.tokumeiesu.expressllama.core.model.BackendType
+import io.github.tokumeiesu.expressllama.core.model.LoadMode
+import io.github.tokumeiesu.expressllama.core.model.ModelAsset
+import io.github.tokumeiesu.expressllama.core.model.ModelLaunchOverrides
+import io.github.tokumeiesu.expressllama.core.model.SpeculativeMode
+import io.github.tokumeiesu.expressllama.data.AppSettings
+import io.github.tokumeiesu.expressllama.data.DownloadStatus
+import io.github.tokumeiesu.expressllama.data.DownloadTaskState
+import io.github.tokumeiesu.expressllama.ui.MainViewModel
+import io.github.tokumeiesu.expressllama.ui.formatBytes
+
+@Composable
+fun LibraryScreen(
+    models: List<ModelAsset>,
+    downloads: List<DownloadTaskState>,
+    settings: AppSettings,
+    viewModel: MainViewModel,
+    onLoaded: () -> Unit,
+) {
+    var editingModel by remember { mutableStateOf<ModelAsset?>(null) }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        item {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("モデルライブラリ", style = MaterialTheme.typography.headlineSmall)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Rounded.FolderOpen, null, Modifier.size(14.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            settings.modelsDir,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                IconButton(onClick = { viewModel.scanModels() }) {
+                    Icon(Icons.Rounded.Refresh, contentDescription = "再スキャン")
+                }
+            }
+        }
+
+        if (downloads.isNotEmpty()) {
+            item {
+                Text("ダウンロード状況", style = MaterialTheme.typography.titleMedium)
+            }
+            items(downloads, key = { it.id }) { task ->
+                ElevatedCard(shape = RoundedCornerShape(20.dp), modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.padding(14.dp)) {
+                        Text("${task.title} · ${task.label}", style = MaterialTheme.typography.labelLarge)
+                        Spacer(Modifier.height(6.dp))
+                        if (task.status == DownloadStatus.DOWNLOADING || task.status == DownloadStatus.QUEUED) {
+                            LinearWavyProgressIndicator(
+                                progress = { task.progress },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = when (task.status) {
+                                DownloadStatus.QUEUED -> "待機中"
+                                DownloadStatus.DOWNLOADING -> "${formatBytes(task.downloadedBytes)} / ${formatBytes(task.totalBytes)}"
+                                DownloadStatus.PAUSED -> "一時停止"
+                                DownloadStatus.COMPLETED -> "完了 (${formatBytes(task.totalBytes)})"
+                                DownloadStatus.FAILED -> "エラー: ${task.error.orEmpty()}"
+                            },
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (task.status == DownloadStatus.FAILED) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+        }
+
+        item {
+            Text("保存済みモデル (${models.size})", style = MaterialTheme.typography.titleMedium)
+        }
+
+        if (models.isEmpty()) {
+            item {
+                Surface(
+                    shape = RoundedCornerShape(22.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        "このフォルダに .gguf ファイルを置くか、「モデル検索」からダウンロードすると自動で認識します（分割 GGUF や DFlash2 / MTP / mmproj も自動紐付け）。",
+                        modifier = Modifier.padding(16.dp),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+
+        items(models, key = { it.id }) { model ->
+            val preview = viewModel.previewConfigFor(model)
+            ElevatedCard(shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Text(model.displayName, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "${formatBytes(model.totalSizeBytes)} · ${model.quantLabel.ifBlank { model.quantKind.name }}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        if (preview != null) {
+                            Surface(shape = RoundedCornerShape(10.dp), color = MaterialTheme.colorScheme.secondaryContainer) {
+                                Row(Modifier.padding(horizontal = 8.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(Icons.Rounded.Bolt, null, Modifier.size(14.dp), tint = MaterialTheme.colorScheme.onSecondaryContainer)
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(
+                                        "自動: ${preview.badgeLabel}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    )
+                                }
+                            }
+                        }
+                        if (model.hasEmbeddedMtp) TagChip("同梱MTP")
+                        model.sidecars.forEach { TagChip(it.kind.name) }
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = {
+                                viewModel.loadModel(model)
+                                onLoaded()
+                            },
+                            shape = RoundedCornerShape(20.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Icon(Icons.Rounded.PlayArrow, null, Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("使う")
+                        }
+                        OutlinedButton(
+                            onClick = { editingModel = model },
+                            shape = RoundedCornerShape(20.dp),
+                        ) {
+                            Icon(Icons.Rounded.Tune, null, Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("オプション")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    editingModel?.let { model ->
+        val existing = settings.modelOverrides[model.id] ?: ModelLaunchOverrides()
+        var backend by remember { mutableStateOf(existing.backend) }
+        var spec by remember { mutableStateOf(existing.speculative) }
+        var loadMode by remember { mutableStateOf(existing.loadMode) }
+        var customArgs by remember { mutableStateOf(existing.customArgs) }
+
+        ModalBottomSheet(
+            onDismissRequest = { editingModel = null },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        ) {
+            Column(modifier = Modifier.padding(horizontal = 20.dp).padding(bottom = 28.dp)) {
+                Text("詳細オプション（任意）", style = MaterialTheme.typography.titleLarge)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "通常は「自動」のままで最適な NPU / GPU と DFlash2・MTP を選択します。",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(12.dp))
+                Text("バックエンド", style = MaterialTheme.typography.labelLarge)
+                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    BackendType.entries.forEach { b ->
+                        FilterChip(selected = backend == b, onClick = { backend = b }, label = { Text(b.name) })
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                Text("高速化（投機デコード）", style = MaterialTheme.typography.labelLarge)
+                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    SpeculativeMode.entries.forEach { sm ->
+                        FilterChip(selected = spec == sm, onClick = { spec = sm }, label = { Text(sm.name) })
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                Text("読み込み方式 (--load-mode)", style = MaterialTheme.typography.labelLarge)
+                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    LoadMode.entries.forEach { lm ->
+                        FilterChip(selected = loadMode == lm, onClick = { loadMode = lm }, label = { Text(lm.cliValue) })
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = customArgs,
+                    onValueChange = { customArgs = it },
+                    label = { Text("追加引数（任意）") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(14.dp))
+                Button(
+                    onClick = {
+                        viewModel.saveModelOverride(
+                            model.id,
+                            existing.copy(backend = backend, speculative = spec, loadMode = loadMode, customArgs = customArgs),
+                        )
+                        editingModel = null
+                    },
+                    shape = RoundedCornerShape(22.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("保存")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TagChip(label: String) {
+    Surface(shape = RoundedCornerShape(10.dp), color = MaterialTheme.colorScheme.surfaceContainerHighest) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+        )
+    }
+}

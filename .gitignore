@@ -1,0 +1,30 @@
+# Gradle
+.gradle/
+build/
+!gradle/wrapper/gradle-wrapper.jar
+
+# Local / IDE
+local.properties
+.idea/
+*.iml
+.vscode/
+.DS_Store
+
+# Signing keys & secrets (NEVER commit)
+*.jks
+*.keystore
+signing.properties
+
+# Native / prebuilt engine artifacts (packaged in CI)
+engine-plugin-*/src/main/jniLibs/
+*.tar.gz
+*.apk
+*.aab
+*.idsig
+dist/
+
+# Logs / temp / Python cache
+*.log
+.tmp/
+__pycache__/
+*.pyc

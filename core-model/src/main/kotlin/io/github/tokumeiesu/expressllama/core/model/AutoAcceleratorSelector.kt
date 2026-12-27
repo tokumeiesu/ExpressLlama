@@ -1,0 +1,455 @@
+package io.github.tokumeiesu.expressllama.core.model
+
+/**
+ * Automatically selects the newest compatible speculative decoding technology and best
+ * accelerator backend (Snapdragon Hexagon HTP, Adreno OpenCL, Vulkan for Mali/Adreno/Tensor, or CPU)
+ * without requiring the user to press a manual benchmark button.
+ *
+ * Manual user overrides are always respected. Prior runtime failures trigger silent fallback.
+ */
+object AutoAcceleratorSelector {
+    private const val GIB = 1024L * 1024L * 1024L
+    private const val HTP_SINGLE_SESSION_LIMIT_BYTES = 3L * GIB // HTP single session VA limit is ~3.5 GiB
+
+    fun resolve(
+        hardware: HardwareProfile,
+        model: ModelAsset,
+        overrides: ModelLaunchOverrides = ModelLaunchOverrides(),
+        engineNativeLibDir: String,
+        installedVariant: EngineVariant,
+        failures: Set<AccelerationFailureRecord> = emptySet(),
+        port: Int = 8080,
+        apiKey: String? = null,
+    ): ResolvedLaunchConfig {
+        val failedPairs = failures
+            .filter { it.modelId == model.id }
+            .map { it.backend to it.speculative }
+            .toSet()
+
+        val backend = chooseBackend(hardware, model, overrides, installedVariant, failedPairs)
+        val (specMode, draftPath) = chooseSpeculative(hardware, model, backend, overrides, failedPairs)
+        val deviceArg = buildDeviceArg(backend, model, hardware, overrides)
+        val (loadMode, lazyMode) = chooseLoadModes(backend, model, overrides)
+        val contextSize = chooseContextSize(hardware, model, overrides)
+        val threads = chooseThreads(hardware, backend)
+        val flashAttn = if (overrides.flashAttention != "auto") {
+            overrides.flashAttention
+        } else {
+            // Keep auto for normal runs; OpenCL + speculative sometimes prefers off on older drivers.
+            "auto"
+        }
+
+        val (kvK, kvV) = chooseKvCacheTypes(backend, overrides)
+        val draftMax = chooseDraftMax(backend, specMode, overrides)
+        val draftPMin = if (specMode == SpeculativeMode.DRAFT_DFLASH2 || specMode == SpeculativeMode.DRAFT_DSPARK) {
+            0.0f
+        } else {
+            null
+        }
+        val mmprojPath = model.sidecars.firstOrNull { it.kind == SidecarKind.MMPROJ }?.filePath
+
+        val env = buildEnv(backend, engineNativeLibDir, hardware)
+        val cliArgs = buildCliArgs(
+            model = model,
+            deviceArg = deviceArg,
+            backend = backend,
+            specMode = specMode,
+            draftModelPath = draftPath,
+            mmprojPath = mmprojPath,
+            draftMaxTokens = draftMax,
+            draftPMin = draftPMin,
+            loadMode = loadMode,
+            lazyMode = lazyMode,
+            flashAttention = flashAttn,
+            contextSize = contextSize,
+            threads = threads,
+            kvCacheTypeK = kvK,
+            kvCacheTypeV = kvV,
+            port = port,
+            apiKey = apiKey,
+            customArgs = overrides.customArgs,
+        )
+
+        val badge = buildBadgeLabel(backend, hardware, specMode)
+        val reason = buildReasonSummary(backend, hardware, model, specMode)
+
+        return ResolvedLaunchConfig(
+            backend = backend,
+            deviceArg = deviceArg,
+            nGpuLayers = if (backend == BackendType.CPU) 0 else 99,
+            speculative = specMode,
+            draftModelPath = draftPath,
+            mmprojPath = mmprojPath,
+            draftMaxTokens = draftMax,
+            draftPMin = draftPMin,
+            loadMode = loadMode,
+            lazyMode = lazyMode,
+            flashAttention = flashAttn,
+            contextSize = contextSize,
+            threads = threads,
+            kvCacheTypeK = kvK,
+            kvCacheTypeV = kvV,
+            env = env,
+            cliArgs = cliArgs,
+            badgeLabel = badge,
+            reasonSummary = reason,
+        )
+    }
+
+    private fun chooseBackend(
+        hardware: HardwareProfile,
+        model: ModelAsset,
+        overrides: ModelLaunchOverrides,
+        installedVariant: EngineVariant,
+        failedPairs: Set<Pair<BackendType, SpeculativeMode>>,
+    ): BackendType {
+        if (overrides.backend != BackendType.AUTO) return overrides.backend
+
+        fun isFailed(b: BackendType) = failedPairs.any { it.first == b && it.second == SpeculativeMode.NONE }
+
+        val htpFriendlyQuant = model.quantKind == GgufQuantKind.Q4_0 ||
+            model.quantKind == GgufQuantKind.Q8_0 ||
+            model.quantKind == GgufQuantKind.MXFP4
+
+        if (installedVariant == EngineVariant.SNAPDRAGON && hardware.isSnapdragon) {
+            // Snapdragon (e.g. 8 Elite SM8750 / Hexagon v79):
+            // Use Hexagon NPU for HTP-optimal quants (Q4_0, MXFP4, Q8_0).
+            if (htpFriendlyQuant && hardware.hexagonProbeOk && !isFailed(BackendType.HEXAGON_HTP)) {
+                return BackendType.HEXAGON_HTP
+            }
+            // For UD-* / K-quants / I-quants, prefer Adreno OpenCL if healthy.
+            if (hardware.openClProbeOk && !isFailed(BackendType.OPENCL_ADRENO)) {
+                return BackendType.OPENCL_ADRENO
+            }
+            // Fall back to Hexagon NPU even on mixed quants if OpenCL is unavailable.
+            if (hardware.hexagonProbeOk && !isFailed(BackendType.HEXAGON_HTP)) {
+                return BackendType.HEXAGON_HTP
+            }
+            if (hardware.vulkanProbeOk && !isFailed(BackendType.VULKAN)) {
+                return BackendType.VULKAN
+            }
+            return BackendType.CPU
+        }
+
+        // Vulkan engine plugin (ARM Mali / Immortalis / Google Tensor / Dimensity / Exynos / Adreno Vulkan).
+        if (installedVariant == EngineVariant.VULKAN && hardware.vulkanProbeOk && !isFailed(BackendType.VULKAN)) {
+            return BackendType.VULKAN
+        }
+
+        return BackendType.CPU
+    }
+
+    private fun chooseSpeculative(
+        hardware: HardwareProfile,
+        model: ModelAsset,
+        backend: BackendType,
+        overrides: ModelLaunchOverrides,
+        failedPairs: Set<Pair<BackendType, SpeculativeMode>>,
+    ): Pair<SpeculativeMode, String?> {
+        if (overrides.speculative == SpeculativeMode.NONE) {
+            return SpeculativeMode.NONE to null
+        }
+
+        val candidates = mutableListOf<Pair<SpeculativeMode, String?>>()
+        if (overrides.speculative != SpeculativeMode.AUTO) {
+            val sidecar = when (overrides.speculative) {
+                SpeculativeMode.DRAFT_DFLASH2 -> model.sidecars.firstOrNull { it.kind == SidecarKind.DRAFT_DFLASH2 }?.filePath
+                SpeculativeMode.DRAFT_DFLASH -> model.sidecars.firstOrNull { it.kind == SidecarKind.DRAFT_DFLASH }?.filePath
+                SpeculativeMode.DRAFT_DSPARK -> model.sidecars.firstOrNull { it.kind == SidecarKind.DRAFT_DSPARK }?.filePath
+                SpeculativeMode.DRAFT_MTP -> model.sidecars.firstOrNull { it.kind == SidecarKind.MTP_HEAD }?.filePath
+                else -> null
+            }
+            return overrides.speculative to sidecar
+        }
+
+        // Prefer newest speculative decoding technology: DFlash2 > DFlash > DSpark > MTP (embedded/sidecar).
+        model.sidecars.firstOrNull { it.kind == SidecarKind.DRAFT_DFLASH2 }?.let {
+            candidates += SpeculativeMode.DRAFT_DFLASH2 to it.filePath
+        }
+        model.sidecars.firstOrNull { it.kind == SidecarKind.DRAFT_DFLASH }?.let {
+            candidates += SpeculativeMode.DRAFT_DFLASH to it.filePath
+        }
+        model.sidecars.firstOrNull { it.kind == SidecarKind.DRAFT_DSPARK }?.let {
+            candidates += SpeculativeMode.DRAFT_DSPARK to it.filePath
+        }
+        if (model.hasEmbeddedMtp) {
+            candidates += SpeculativeMode.DRAFT_MTP to null
+        } else {
+            model.sidecars.firstOrNull { it.kind == SidecarKind.MTP_HEAD }?.let {
+                candidates += SpeculativeMode.DRAFT_MTP to it.filePath
+            }
+        }
+
+        // On pure CPU devices, only enable DFlash/MTP if there is comfortable RAM headroom;
+        // Snapdragon 8 Elite (Oryon + GPU/NPU) runs them freely when accelerator-backed.
+        val allowSpeculative = backend != BackendType.CPU ||
+            hardware.estimateRamFit(model.totalSizeBytes) == RamFitLevel.COMFORTABLE
+
+        if (!allowSpeculative) return SpeculativeMode.NONE to null
+
+        for ((mode, draftPath) in candidates) {
+            if ((backend to mode) !in failedPairs) {
+                val draftSize = draftPath?.let { p -> model.sidecars.firstOrNull { it.filePath == p }?.sizeBytes } ?: 0L
+                if (hardware.estimateRamFit(model.totalSizeBytes + draftSize) != RamFitLevel.EXCEEDS) {
+                    return mode to draftPath
+                }
+            }
+        }
+        return SpeculativeMode.NONE to null
+    }
+
+    private fun buildDeviceArg(
+        backend: BackendType,
+        model: ModelAsset,
+        hardware: HardwareProfile,
+        overrides: ModelLaunchOverrides,
+    ): String? {
+        return when (backend) {
+            BackendType.HEXAGON_HTP -> {
+                val sessions = if (overrides.htpSessionCount > 0) {
+                    overrides.htpSessionCount.coerceIn(1, 4)
+                } else if (model.totalSizeBytes <= HTP_SINGLE_SESSION_LIMIT_BYTES) {
+                    1
+                } else {
+                    // Layer-split across virtual HTP sessions to stay inside each ~3.5 GiB VA window.
+                    val needed = ((model.totalSizeBytes + HTP_SINGLE_SESSION_LIMIT_BYTES - 1) / HTP_SINGLE_SESSION_LIMIT_BYTES).toInt()
+                    needed.coerceIn(2, 4)
+                }
+                if (sessions == 1) "HTP0:0" else (0 until sessions).joinToString(",") { "HTP0:$it" }
+            }
+            BackendType.OPENCL_ADRENO -> "GPUOpenCL"
+            BackendType.VULKAN -> "Vulkan0"
+            BackendType.CPU, BackendType.AUTO -> null
+        }
+    }
+
+    private fun chooseLoadModes(
+        backend: BackendType,
+        model: ModelAsset,
+        overrides: ModelLaunchOverrides,
+    ): Pair<LoadMode, LazyMode> {
+        val multiSessionHtp = backend == BackendType.HEXAGON_HTP && model.totalSizeBytes > HTP_SINGLE_SESSION_LIMIT_BYTES
+        val loadMode = when {
+            overrides.loadMode != LoadMode.AUTO -> overrides.loadMode
+            multiSessionHtp -> LoadMode.NONE // Matches upstream llama.cpp Snapdragon multi-session guidance.
+            else -> LoadMode.MMAP
+        }
+        val lazyMode = when {
+            overrides.lazyMode != LazyMode.AUTO -> overrides.lazyMode
+            loadMode != LoadMode.MMAP -> LazyMode.OFF // lazy-mode requires mmap.
+            model.hasPerLayerEmbeddingsOrEngram || model.totalSizeBytes > 4L * GIB -> LazyMode.AUTO
+            else -> LazyMode.OFF
+        }
+        return loadMode to lazyMode
+    }
+
+    private fun chooseContextSize(
+        hardware: HardwareProfile,
+        model: ModelAsset,
+        overrides: ModelLaunchOverrides,
+    ): Int {
+        if (overrides.contextSize > 0) return overrides.contextSize
+        val remaining = hardware.usableLlmRamBytes - model.totalSizeBytes
+        return when {
+            remaining >= 5L * GIB -> 16384
+            remaining >= 3L * GIB -> 8192
+            remaining >= 1536L * 1024 * 1024 -> 4096
+            else -> 2048
+        }
+    }
+
+    private fun chooseThreads(hardware: HardwareProfile, backend: BackendType): Int {
+        val cores = hardware.cpuCores.coerceAtLeast(2)
+        return when {
+            backend == BackendType.HEXAGON_HTP -> 4
+            hardware.isSnapdragon8Elite -> 6 // Oryon 2 Prime + 4 Perf sweet spot avoiding E-core stalls.
+            else -> (cores - 2).coerceIn(2, 6)
+        }
+    }
+
+    private fun chooseKvCacheTypes(
+        backend: BackendType,
+        overrides: ModelLaunchOverrides,
+    ): Pair<String?, String?> {
+        if (overrides.kvCacheTypeK != null || overrides.kvCacheTypeV != null) {
+            return overrides.kvCacheTypeK to overrides.kvCacheTypeV
+        }
+        return when (backend) {
+            // Do NOT force q8_0 KV cache on Adreno OpenCL by default (avoids init crash on affected drivers).
+            BackendType.OPENCL_ADRENO -> null to null
+            BackendType.HEXAGON_HTP -> "q8_0" to "q8_0"
+            BackendType.VULKAN, BackendType.CPU, BackendType.AUTO -> null to null
+        }
+    }
+
+    private fun chooseDraftMax(
+        backend: BackendType,
+        specMode: SpeculativeMode,
+        overrides: ModelLaunchOverrides,
+    ): Int {
+        if (overrides.draftMaxTokens > 0) return overrides.draftMaxTokens
+        return when (specMode) {
+            SpeculativeMode.DRAFT_DFLASH2, SpeculativeMode.DRAFT_DSPARK -> if (backend == BackendType.OPENCL_ADRENO) 7 else 7
+            SpeculativeMode.DRAFT_DFLASH -> if (backend == BackendType.OPENCL_ADRENO) 7 else 12
+            SpeculativeMode.DRAFT_MTP -> 2
+            else -> 0
+        }
+    }
+
+    private fun buildEnv(
+        backend: BackendType,
+        engineNativeLibDir: String,
+        hardware: HardwareProfile,
+    ): Map<String, String> = buildMap {
+        // Deliberately do NOT append /vendor/lib64 to LD_LIBRARY_PATH (breaks Hexagon per llama.cpp#27677).
+        put("LD_LIBRARY_PATH", engineNativeLibDir)
+        if (backend == BackendType.HEXAGON_HTP) {
+            put("ADSP_LIBRARY_PATH", engineNativeLibDir)
+            put("GGML_HEXAGON_DEVICES", "HTP0")
+        }
+        if (backend == BackendType.VULKAN && hardware.vulkanCoopmatDisabled) {
+            put("GGML_VK_DISABLE_COOPMAT", "1")
+        }
+    }
+
+    private fun buildCliArgs(
+        model: ModelAsset,
+        deviceArg: String?,
+        backend: BackendType,
+        specMode: SpeculativeMode,
+        draftModelPath: String?,
+        mmprojPath: String?,
+        draftMaxTokens: Int,
+        draftPMin: Float?,
+        loadMode: LoadMode,
+        lazyMode: LazyMode,
+        flashAttention: String,
+        contextSize: Int,
+        threads: Int,
+        kvCacheTypeK: String?,
+        kvCacheTypeV: String?,
+        port: Int,
+        apiKey: String?,
+        customArgs: String,
+    ): List<String> = buildList {
+        add("-m"); add(model.primaryFilePath)
+        add("--host"); add("127.0.0.1")
+        add("--port"); add(port.toString())
+        add("-c"); add(contextSize.toString())
+        add("-t"); add(threads.toString())
+        add("--jinja")
+        add("--load-mode"); add(loadMode.cliValue)
+        if (lazyMode != LazyMode.OFF && loadMode == LoadMode.MMAP) {
+            add("--lazy-mode"); add(lazyMode.cliValue)
+        }
+        if (deviceArg != null) {
+            add("--device"); add(deviceArg)
+        }
+        add("-ngl"); add(if (backend == BackendType.CPU) "0" else "99")
+        add("-fa"); add(flashAttention)
+        if (!kvCacheTypeK.isNullOrBlank()) {
+            add("-ctk"); add(kvCacheTypeK)
+        }
+        if (!kvCacheTypeV.isNullOrBlank()) {
+            add("-ctv"); add(kvCacheTypeV)
+        }
+        if (!mmprojPath.isNullOrBlank()) {
+            add("--mmproj"); add(mmprojPath)
+        }
+        if (specMode != SpeculativeMode.NONE) {
+            val specArg = when (specMode) {
+                SpeculativeMode.DRAFT_DFLASH2 -> "draft-dflash2"
+                SpeculativeMode.DRAFT_DFLASH -> "draft-dflash"
+                SpeculativeMode.DRAFT_DSPARK -> "draft-dspark"
+                SpeculativeMode.DRAFT_MTP -> "draft-mtp"
+                else -> ""
+            }
+            if (specArg.isNotEmpty()) {
+                add("--spec-type"); add(specArg)
+                if (!draftModelPath.isNullOrBlank()) {
+                    add("-md"); add(draftModelPath)
+                    add("-ngld"); add(if (backend == BackendType.CPU) "0" else "99")
+                }
+                if (draftMaxTokens > 0) {
+                    add("--spec-draft-n-max"); add(draftMaxTokens.toString())
+                }
+                if (draftPMin != null && draftPMin > 0f) {
+                    add("--spec-draft-p-min"); add(draftPMin.toString())
+                }
+            }
+        }
+        if (!apiKey.isNullOrBlank()) {
+            add("--api-key"); add(apiKey)
+        }
+        if (customArgs.isNotBlank()) {
+            addAll(splitArgs(customArgs))
+        }
+    }
+
+    private fun buildBadgeLabel(
+        backend: BackendType,
+        hardware: HardwareProfile,
+        specMode: SpeculativeMode,
+    ): String {
+        val hwLabel = when (backend) {
+            BackendType.HEXAGON_HTP -> hardware.htpArch?.let { "HTP $it" } ?: "Hexagon NPU"
+            BackendType.OPENCL_ADRENO -> "Adreno OpenCL"
+            BackendType.VULKAN -> when (hardware.gpuVendor) {
+                GpuVendor.ARM_MALI -> "Vulkan Mali"
+                GpuVendor.GOOGLE_TENSOR -> "Vulkan Tensor"
+                else -> "Vulkan"
+            }
+            BackendType.CPU, BackendType.AUTO -> if (hardware.isSnapdragon8Elite) "Oryon CPU" else "CPU"
+        }
+        val specLabel = when (specMode) {
+            SpeculativeMode.DRAFT_DFLASH2 -> "DFlash2"
+            SpeculativeMode.DRAFT_DFLASH -> "DFlash"
+            SpeculativeMode.DRAFT_DSPARK -> "DSpark"
+            SpeculativeMode.DRAFT_MTP -> "MTP"
+            else -> null
+        }
+        return if (specLabel != null) "$hwLabel · $specLabel" else hwLabel
+    }
+
+    private fun buildReasonSummary(
+        backend: BackendType,
+        hardware: HardwareProfile,
+        model: ModelAsset,
+        specMode: SpeculativeMode,
+    ): String {
+        val parts = mutableListOf<String>()
+        when (backend) {
+            BackendType.HEXAGON_HTP -> parts += "${model.quantKind.name} 量子化に最適な Hexagon NPU を自動選択"
+            BackendType.OPENCL_ADRENO -> parts += "${model.quantLabel.ifBlank { model.quantKind.name }} 混在量子化のため Adreno OpenCL を自動選択"
+            BackendType.VULKAN -> parts += "${hardware.gpuName.ifBlank { "Vulkan GPU" }} を自動選択"
+            BackendType.CPU, BackendType.AUTO -> parts += "互換性優先のため ARM64 CPU を自動選択"
+        }
+        when (specMode) {
+            SpeculativeMode.DRAFT_DFLASH2 -> parts += "最新の DFlash2 を適用"
+            SpeculativeMode.DRAFT_DFLASH -> parts += "DFlash ブロック拡散デコードを適用"
+            SpeculativeMode.DRAFT_DSPARK -> parts += "DSpark を適用"
+            SpeculativeMode.DRAFT_MTP -> parts += "MTP マルチトークン予測を適用"
+            else -> Unit
+        }
+        return parts.joinToString(" / ")
+    }
+
+    internal fun splitArgs(raw: String): List<String> {
+        val result = mutableListOf<String>()
+        val current = StringBuilder()
+        var quote: Char? = null
+        for (ch in raw.trim()) {
+            when {
+                quote != null && ch == quote -> quote = null
+                quote == null && (ch == '"' || ch == '\'') -> quote = ch
+                quote == null && ch.isWhitespace() -> if (current.isNotEmpty()) {
+                    result += current.toString()
+                    current.clear()
+                }
+                else -> current.append(ch)
+            }
+        }
+        if (current.isNotEmpty()) result += current.toString()
+        return result
+    }
+}
