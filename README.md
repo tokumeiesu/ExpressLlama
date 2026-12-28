@@ -1,4 +1,5 @@
 # ExpressLlama
+<img width="3040" height="1904" alt="1211" src="https://github.com/user-attachments/assets/52e1b74b-b57a-4e8e-85fa-dd760b19836c" />
 
 **日本語** | English below
 
