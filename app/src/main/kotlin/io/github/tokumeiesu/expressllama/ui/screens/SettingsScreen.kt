@@ -95,6 +95,9 @@ fun SettingsScreen(
     var extraDirInput by remember { mutableStateOf("") }
     var githubRepoInput by remember(settings.githubRepo) { mutableStateOf(settings.githubRepo) }
     var hfTokenInput by remember(settings.hfToken) { mutableStateOf(settings.hfToken) }
+    val extraScanDirPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) viewModel.addExtraScanDirFromTreeUri(uri)
+    }
     val modelsDirPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) viewModel.setModelsDirFromTreeUri(uri)
     }
@@ -317,13 +320,22 @@ fun SettingsScreen(
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    OutlinedButton(
-                        onClick = {
-                            viewModel.addExtraScanDir(extraDirInput)
-                            extraDirInput = ""
-                        },
-                    ) {
-                        Text("フォルダを追加")
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        OutlinedButton(
+                            onClick = {
+                                viewModel.addExtraScanDir(extraDirInput)
+                                extraDirInput = ""
+                            },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("パスで追加")
+                        }
+                        Button(
+                            onClick = { extraScanDirPicker.launch(null) },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("フォルダを追加")
+                        }
                     }
 
                     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
@@ -432,6 +444,12 @@ fun SettingsScreen(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    OutlinedButton(
+                        onClick = { viewModel.refreshDroidDeckDrivers() },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("DroidDeck 最新 GPU ドライバを確認・自動更新")
+                    }
                     Text("Linux 操作モード（マウス接続は常時自動対応）", style = MaterialTheme.typography.labelMedium)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         LinuxInputMode.entries.forEach { mode ->

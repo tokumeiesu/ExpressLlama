@@ -228,12 +228,14 @@ object FailureClassifier {
             DynamicLinkerResolver.isLinkerFailure(text) -> FailureKind.LINKER_ERROR
             text.contains("failed to open") && text.contains(".gguf") ||
                 text.contains("no such file") ||
+                text.contains("not a directory") ||
                 text.contains("missing split") ||
                 text.contains("split file") ||
                 text.contains("not all splits") ||
                 text.contains("permission denied") -> FailureKind.MISSING_FILE_OR_SHARD
             text.contains("invalid argument") ||
                 text.contains("unknown argument") ||
+                text.contains("error while handling argument") ||
                 text.contains("error: invalid") ||
                 text.contains("argument has been removed") ||
                 text.contains("unknown value for") -> FailureKind.INVALID_FLAG
@@ -736,7 +738,17 @@ class LlamaServerProcessManager(
         _serverProps.value = null
         _state.value = ServerState.Starting(config.badgeLabel, config.reasonSummary)
 
-        val cmd = listOf(engine.serverBinary.absolutePath) + config.cliArgs
+        val safeArgs = config.cliArgs.toMutableList()
+        val slotIdx = safeArgs.indexOf("--slot-save-path")
+        if (slotIdx >= 0 && slotIdx + 1 < safeArgs.size) {
+            val slotDir = File(safeArgs[slotIdx + 1])
+            val ok = runCatching { slotDir.mkdirs(); slotDir.isDirectory }.getOrDefault(false)
+            if (!ok) {
+                safeArgs.removeAt(slotIdx + 1)
+                safeArgs.removeAt(slotIdx)
+            }
+        }
+        val cmd = listOf(engine.serverBinary.absolutePath) + safeArgs
         val pb = ProcessBuilder(cmd).apply {
             redirectErrorStream(true)
             environment().putAll(config.env)

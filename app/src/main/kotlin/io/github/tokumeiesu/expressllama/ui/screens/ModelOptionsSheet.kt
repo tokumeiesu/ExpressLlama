@@ -1,5 +1,9 @@
 package io.github.tokumeiesu.expressllama.ui.screens
 
+import android.net.Uri
+import android.provider.DocumentsContract
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -11,16 +15,24 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AttachFile
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
@@ -34,8 +46,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import java.io.File
 import io.github.tokumeiesu.expressllama.core.model.BackendType
 import io.github.tokumeiesu.expressllama.core.model.EngineCapabilities
 import io.github.tokumeiesu.expressllama.core.model.LoadMode
@@ -76,8 +90,46 @@ fun ModelOptionsSheet(
         }.map { it.filePath }.toSet()
     }
     var enabledPaths by remember(model.id, existing) { mutableStateOf(initialEnabled) }
+    var extraSidecarPaths by remember(model.id, existing) { mutableStateOf(existing.extraSidecarPaths) }
+    var extraSidecarDirs by remember(model.id, existing) { mutableStateOf(existing.extraSidecarDirs) }
     val scalesMap = remember(model.id, existing) {
         mutableStateMapOf<String, Float>().apply { putAll(existing.sidecarScales) }
+    }
+    val ctx = LocalContext.current
+    val extraFilePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+        if (uri != null) {
+            val docId = runCatching { DocumentsContract.getDocumentId(uri) }.getOrNull()
+            val resolved = StoragePaths.resolveTreeUriToPosixPath(docId)
+            if (resolved != null && resolved !in extraSidecarPaths) {
+                extraSidecarPaths = extraSidecarPaths + resolved
+                enabledPaths = enabledPaths + resolved
+            } else if (resolved == null) {
+                // Fallback: copy chosen companion file next to model folder? Leave safe if raw path unavailable.
+                runCatching {
+                    val name = ctx.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                        if (c.moveToFirst()) c.getString(0) else null
+                    } ?: "companion.gguf"
+                    val parent = File(model.primaryFilePath).parentFile ?: return@runCatching
+                    val dest = File(parent, name)
+                    ctx.contentResolver.openInputStream(uri)?.use { input ->
+                        dest.outputStream().use { out -> input.copyTo(out) }
+                    }
+                    if (dest.absolutePath !in extraSidecarPaths) {
+                        extraSidecarPaths = extraSidecarPaths + dest.absolutePath
+                        enabledPaths = enabledPaths + dest.absolutePath
+                    }
+                }
+            }
+        }
+    }
+    val extraDirPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri: Uri? ->
+        if (uri != null) {
+            val docId = runCatching { DocumentsContract.getTreeDocumentId(uri) }.getOrNull()
+            val resolved = StoragePaths.resolveTreeUriToPosixPath(docId)
+            if (resolved != null && resolved !in extraSidecarDirs) {
+                extraSidecarDirs = extraSidecarDirs + resolved
+            }
+        }
     }
 
     ModalBottomSheet(
@@ -108,12 +160,12 @@ fun ModelOptionsSheet(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
 
+            Spacer(Modifier.height(14.dp))
+            HorizontalDivider()
+            Spacer(Modifier.height(10.dp))
+            Text("同梱ファイル・アダプタ連携（ドラフト / mmproj / LoRA）", style = MaterialTheme.typography.labelLarge)
+            Spacer(Modifier.height(4.dp))
             if (model.sidecars.isNotEmpty()) {
-                Spacer(Modifier.height(14.dp))
-                HorizontalDivider()
-                Spacer(Modifier.height(10.dp))
-                Text("同梱ファイル・アダプタ連携", style = MaterialTheme.typography.labelLarge)
-                Spacer(Modifier.height(4.dp))
                 model.sidecars.forEach { sc ->
                     CompanionToggleRow(
                         sc = sc,
@@ -125,6 +177,67 @@ fun ModelOptionsSheet(
                         },
                         onScaleChange = { scalesMap[sc.filePath] = it },
                     )
+                }
+            } else {
+                Text(
+                    "自動検出された同梱ファイルはありません。下のボタンからファイル名またはディレクトリ単位で追加できます。",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (extraSidecarPaths.isNotEmpty()) {
+                Spacer(Modifier.height(6.dp))
+                Text("追加ファイル指定", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.secondary)
+                extraSidecarPaths.forEach { p ->
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                        Text(
+                            File(p).name,
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        IconButton(onClick = { extraSidecarPaths = extraSidecarPaths - p; enabledPaths = enabledPaths - p }, modifier = Modifier.size(30.dp)) {
+                            Icon(Icons.Rounded.DeleteOutline, contentDescription = "削除", modifier = Modifier.size(16.dp))
+                        }
+                    }
+                }
+            }
+            if (extraSidecarDirs.isNotEmpty()) {
+                Spacer(Modifier.height(4.dp))
+                Text("追加ディレクトリ指定", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.secondary)
+                extraSidecarDirs.forEach { d ->
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                        Text(
+                            d,
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        IconButton(onClick = { extraSidecarDirs = extraSidecarDirs - d }, modifier = Modifier.size(30.dp)) {
+                            Icon(Icons.Rounded.DeleteOutline, contentDescription = "削除", modifier = Modifier.size(16.dp))
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                OutlinedButton(
+                    onClick = { extraFilePicker.launch(arrayOf("*/*")) },
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Icon(Icons.Rounded.AttachFile, null, Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("ファイル追加")
+                }
+                OutlinedButton(
+                    onClick = { extraDirPicker.launch(null) },
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Icon(Icons.Rounded.FolderOpen, null, Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("フォルダ追加")
                 }
             }
 
@@ -170,6 +283,8 @@ fun ModelOptionsSheet(
                             customArgs = customArgs,
                             enabledSidecarPaths = enabledPaths.toList(),
                             sidecarScales = scalesMap.toMap(),
+                            extraSidecarPaths = extraSidecarPaths,
+                            extraSidecarDirs = extraSidecarDirs,
                         ),
                     )
                 },

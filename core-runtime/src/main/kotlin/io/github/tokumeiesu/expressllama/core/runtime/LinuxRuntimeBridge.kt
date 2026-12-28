@@ -327,6 +327,7 @@ class LinuxRuntimeBridge(private val context: Context) {
         displayDriverId: String,
         width: Int = 1280,
         height: Int = 720,
+        linuxVulkanIcdPath: String? = null,
     ): List<String> {
         val locale = Locale.getDefault()
         val lang = when (locale.language) {
@@ -375,9 +376,11 @@ class LinuxRuntimeBridge(private val context: Context) {
             add("DD_SYNC_FALLBACK=1")
             add("DD_FSYNC_FIRST=1")
             add("PULSE_SERVER=unix:$GUEST_RUNTIME_DIR/pulse/native")
-            vulkanIcd()?.let { icd ->
-                add("VK_ICD_FILENAMES=${icd.absolutePath}")
-                add("DD_VK_DRIVER=${icd.absolutePath}")
+            val resolvedIcd = linuxVulkanIcdPath?.takeIf { File(it).isFile } ?: vulkanIcd()?.absolutePath
+            resolvedIcd?.let { icd ->
+                add("VK_ICD_FILENAMES=$icd")
+                add("VK_DRIVER_FILES=$icd")
+                add("DD_VK_DRIVER=$icd")
             }
         }
     }
@@ -394,9 +397,10 @@ class LinuxRuntimeBridge(private val context: Context) {
         displayDriverId: String,
         width: Int = 1280,
         height: Int = 720,
+        linuxVulkanIcdPath: String? = null,
     ): List<String> {
         val root = rootfsDir()
-        val envPrefix = buildDroidDeckGuestEnvArgs(displayDriverId, width, height)
+        val envPrefix = buildDroidDeckGuestEnvArgs(displayDriverId, width, height, linuxVulkanIcdPath)
         // DroidDeck's SessionService.MODE_DESKTOP is "lxqt" (NOT "desktop", which execs pcmanfm!).
         val body = when {
             File(root, "usr/local/bin/droiddeck-session").isFile &&
@@ -461,6 +465,7 @@ class LinuxRuntimeBridge(private val context: Context) {
         displayDriverId: String,
         width: Int = 1280,
         height: Int = 720,
+        linuxVulkanIcdPath: String? = null,
         onLog: (String) -> Unit = {},
     ): Process? {
         val status = queryStatus()
@@ -477,7 +482,7 @@ class LinuxRuntimeBridge(private val context: Context) {
         }
         val logFile = File(sharedLinuxDir(), "desktop.log")
         val cmd = buildProotCommand(
-            guestArgs = resolveDesktopStartCommand(displayDriverId, width, height),
+            guestArgs = resolveDesktopStartCommand(displayDriverId, width, height, linuxVulkanIcdPath),
             cwd = "/root",
             fakeRoot = true,
             includeDesktopBinds = true,

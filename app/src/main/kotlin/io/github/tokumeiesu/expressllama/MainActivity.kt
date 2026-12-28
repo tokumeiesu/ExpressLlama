@@ -186,6 +186,8 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
     val updateProgress by viewModel.updateProgress.collectAsState()
     val permissionUpdate by viewModel.pendingPermissionUpdate.collectAsState()
     val hfQuery by viewModel.hfQuery.collectAsState()
+    val hfAuthorQuery by viewModel.hfAuthorQuery.collectAsState()
+    val hfSortOption by viewModel.hfSortOption.collectAsState()
     val selectedFeatureFilterId by viewModel.selectedFeatureFilterId.collectAsState()
     val hfResults by viewModel.hfResults.collectAsState()
     val isSearchingHf by viewModel.isSearchingHf.collectAsState()
@@ -276,8 +278,8 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
                             else Modifier.windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime)),
                         ),
                 ) {
-                    // Chat (0) and Linux fullscreen (3) have no generic top header bar.
-                    if (selectedTab != 0 && selectedTab != 3) {
+                    // Chat (0), Explore (1), and Linux fullscreen (3) have no duplicate top header bar.
+                    if (selectedTab != 0 && selectedTab != 1 && selectedTab != 3) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -298,7 +300,6 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
                             }
                             Text(
                                 text = when (selectedTab) {
-                                    1 -> "モデル検索"
                                     3 -> "Linux デスクトップ"
                                     else -> "設定"
                                 },
@@ -395,6 +396,8 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
                             )
                             1 -> ExploreScreen(
                                 query = hfQuery,
+                                authorQuery = hfAuthorQuery,
+                                sortOption = hfSortOption,
                                 exploreMode = exploreMode,
                                 activeFeatures = activeFeatures,
                                 selectedFeatureFilterId = selectedFeatureFilterId,
@@ -409,6 +412,8 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
                                 settings = settings,
                                 downloads = downloads,
                                 exploreSheet = exploreSheet,
+                                showMenuButton = showMenuButton,
+                                onOpenSidebar = openOrToggleSidebar,
                                 viewModel = viewModel,
                                 onModelSelectedForChat = { selectedTab = 0 },
                             )

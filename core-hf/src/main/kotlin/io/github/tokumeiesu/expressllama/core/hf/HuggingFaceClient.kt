@@ -20,6 +20,16 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.IOException
 
+enum class HfSortOption(val label: String, val apiSort: String?) {
+    TRENDING("Trending", "trendingScore"),
+    MOST_LIKES("Most likes", "likes"),
+    MOST_DOWNLOADS("Most downloads", "downloads"),
+    RECENTLY_CREATED("Recently created", "createdAt"),
+    RECENTLY_UPDATED("Recently updated", "lastModified"),
+    MOST_PARAMETERS("Most parameters", null),
+    LEAST_PARAMETERS("Least parameters", null),
+}
+
 enum class HfSearchFilter(val label: String) {
     ALL("すべて"),
     UNSLOTH_DYNAMIC("Unsloth Dynamic"),
@@ -37,6 +47,7 @@ data class HfModelSummary(
     val tags: List<String> = emptyList(),
     val lastModified: String? = null,
     val gated: Boolean = false,
+    val parameterCount: Long = 0L,
 ) {
     val isUnslothDynamic: Boolean
         get() = id.contains("unsloth", ignoreCase = true) || tags.any { it.contains("dynamic", ignoreCase = true) }
@@ -147,6 +158,11 @@ data class SidecarIndexItem(
 )
 
 @Serializable
+private data class RawSafetensorsInfo(
+    val total: Long? = null,
+)
+
+@Serializable
 private data class RawHfModel(
     val id: String,
     val author: String? = null,
@@ -156,6 +172,7 @@ private data class RawHfModel(
     val lastModified: String? = null,
     val gated: JsonElement? = null,
     val cardData: RawCardData? = null,
+    val safetensors: RawSafetensorsInfo? = null,
     val siblings: List<RawSibling> = emptyList(),
 )
 
@@ -203,31 +220,43 @@ class HuggingFaceClient(
     suspend fun searchGgufModels(
         query: String,
         searchToken: String?,
+        author: String? = null,
+        sort: HfSortOption = HfSortOption.TRENDING,
         limit: Int = 30,
     ): List<HfModelSummary> = withContext(Dispatchers.IO) {
-        val q = query.trim()
+        val rawQ = query.trim()
+        // Support `author:unsloth` or `owner/repo` cleanly in the main search box too!
+        val authorMatch = Regex("""(?:^|\s)author:([^\s]+)""", RegexOption.IGNORE_CASE).find(rawQ)
+        val effectiveAuthor = author?.trim()?.takeIf { it.isNotEmpty() }
+            ?: authorMatch?.groupValues?.get(1)?.trim()
+            ?: if (rawQ.contains('/') && !rawQ.contains(' ')) rawQ.substringBefore('/') else null
+        val cleanedQ = (if (authorMatch != null) rawQ.removeRange(authorMatch.range).trim() else rawQ)
+            .let { q -> if (effectiveAuthor != null && q.contains('/') && !q.contains(' ')) q.substringAfter('/') else q }
         val tok = searchToken?.trim().orEmpty()
         val searchTerm = buildString {
-            append(q)
-            if (tok.isNotEmpty() && !q.contains(tok, ignoreCase = true)) {
+            append(cleanedQ)
+            if (tok.isNotEmpty() && !cleanedQ.contains(tok, ignoreCase = true)) {
                 if (isNotEmpty()) append(' ')
                 append(tok)
             }
         }.trim()
 
+        val apiSort = sort.apiSort ?: "downloads"
+        val fetchLimit = if (sort.apiSort == null) maxOf(limit, 80) else limit
         val url = "$baseUrl/api/models".toHttpUrl().newBuilder()
             .addQueryParameter("filter", "gguf")
-            .addQueryParameter("sort", if (searchTerm.isBlank()) "trendingScore" else "downloads")
+            .addQueryParameter("sort", apiSort)
             .addQueryParameter("direction", "-1")
-            .addQueryParameter("limit", limit.toString())
+            .addQueryParameter("limit", fetchLimit.toString())
             .apply {
+                if (!effectiveAuthor.isNullOrBlank()) addQueryParameter("author", effectiveAuthor)
                 if (searchTerm.isNotEmpty()) addQueryParameter("search", searchTerm)
             }
             .build()
 
         val body = getText(url.toString())
         val raw = json.decodeFromString<List<RawHfModel>>(body)
-        raw.map {
+        val mapped = raw.map {
             val isGated = when (val g = it.gated) {
                 is JsonPrimitive -> g.content != "false" && g.content.isNotBlank()
                 else -> false
@@ -240,8 +269,17 @@ class HuggingFaceClient(
                 tags = it.tags,
                 lastModified = it.lastModified,
                 gated = isGated,
+                parameterCount = it.safetensors?.total ?: estimateParamsFromId(it.id),
             )
         }
+        applyClientSort(mapped, sort, limit)
+    }
+
+    suspend fun fetchRepoReadme(repoId: String): String? = withContext(Dispatchers.IO) {
+        runCatching {
+            val text = getText("$baseUrl/$repoId/raw/main/README.md")
+            stripYamlFrontmatter(text).trim().takeIf { it.isNotEmpty() }
+        }.getOrNull()
     }
 
     suspend fun fetchRepoDetails(repoId: String): Pair<List<HfFileEntry>, List<String>> = withContext(Dispatchers.IO) {
@@ -267,18 +305,31 @@ class HuggingFaceClient(
 
     suspend fun searchDiffusionModels(
         query: String,
+        author: String? = null,
+        sort: HfSortOption = HfSortOption.TRENDING,
         limit: Int = 30,
     ): List<HfModelSummary> = withContext(Dispatchers.IO) {
-        val q = query.trim()
+        val rawQ = query.trim()
+        val authorMatch = Regex("""(?:^|\s)author:([^\s]+)""", RegexOption.IGNORE_CASE).find(rawQ)
+        val effectiveAuthor = author?.trim()?.takeIf { it.isNotEmpty() }
+            ?: authorMatch?.groupValues?.get(1)?.trim()
+            ?: if (rawQ.contains('/') && !rawQ.contains(' ')) rawQ.substringBefore('/') else null
+        val cleanedQ = (if (authorMatch != null) rawQ.removeRange(authorMatch.range).trim() else rawQ)
+            .let { q -> if (effectiveAuthor != null && q.contains('/') && !q.contains(' ')) q.substringAfter('/') else q }
+        val apiSort = sort.apiSort ?: "downloads"
+        val fetchLimit = if (sort.apiSort == null) maxOf(limit, 80) else limit
         val url = "$baseUrl/api/models".toHttpUrl().newBuilder()
             .addQueryParameter("filter", "text-to-image")
-            .addQueryParameter("sort", if (q.isBlank()) "trendingScore" else "downloads")
+            .addQueryParameter("sort", apiSort)
             .addQueryParameter("direction", "-1")
-            .addQueryParameter("limit", limit.toString())
-            .apply { if (q.isNotEmpty()) addQueryParameter("search", q) }
+            .addQueryParameter("limit", fetchLimit.toString())
+            .apply {
+                if (!effectiveAuthor.isNullOrBlank()) addQueryParameter("author", effectiveAuthor)
+                if (cleanedQ.isNotEmpty()) addQueryParameter("search", cleanedQ)
+            }
             .build()
         val raw = json.decodeFromString<List<RawHfModel>>(getText(url.toString()))
-        raw.map {
+        val mapped = raw.map {
             val isGated = when (val g = it.gated) {
                 is JsonPrimitive -> g.content != "false" && g.content.isNotBlank()
                 else -> false
@@ -291,8 +342,10 @@ class HuggingFaceClient(
                 tags = it.tags,
                 lastModified = it.lastModified,
                 gated = isGated,
+                parameterCount = it.safetensors?.total ?: estimateParamsFromId(it.id),
             )
         }
+        applyClientSort(mapped, sort, limit)
     }
 
     suspend fun fetchDiffusionRepoFiles(repoId: String): List<HfFileEntry> = withContext(Dispatchers.IO) {
@@ -522,10 +575,47 @@ class HuggingFaceClient(
                 totalSizeBytes = sorted.sumOf { it.sizeBytes },
             )
         }
+        // Deduplicate only exact same stem/filename copies in subfolders (preferring root level),
+        // so distinct variants like PQ2_0 vs Q2_0 are ALWAYS kept separately!
         return allBundles
             .sortedWith(compareBy({ it.primaryFile.path.count { ch -> ch == '/' } }, { it.totalSizeBytes }))
-            .distinctBy { it.quantLabel.lowercase() }
-            .sortedBy { it.totalSizeBytes }
+            .distinctBy { b ->
+                val fn = b.primaryFile.path.substringAfterLast('/')
+                (StoragePaths.parseShard(fn)?.stem ?: fn.removeSuffix(".gguf")).lowercase()
+            }
+            .sortedWith(compareBy({ it.totalSizeBytes }, { it.primaryFile.path.lowercase() }))
+    }
+
+    companion object {
+        private val PARAM_REGEX = Regex("""(?<![A-Za-z0-9])(\d+(?:\.\d+)?)\s*([BM])(?![A-Za-z0-9])""", RegexOption.IGNORE_CASE)
+
+        fun estimateParamsFromId(repoId: String): Long {
+            val match = PARAM_REGEX.find(repoId.substringAfterLast('/')) ?: return 0L
+            val num = match.groupValues[1].toDoubleOrNull() ?: return 0L
+            return when (match.groupValues[2].uppercase()) {
+                "B" -> (num * 1_000_000_000.0).toLong()
+                "M" -> (num * 1_000_000.0).toLong()
+                else -> 0L
+            }
+        }
+
+        fun stripYamlFrontmatter(markdown: String): String {
+            if (!markdown.startsWith("---")) return markdown
+            val end = markdown.indexOf("\n---", startIndex = 3)
+            return if (end > 0) {
+                val afterFence = markdown.indexOf('\n', startIndex = end + 4)
+                if (afterFence >= 0) markdown.substring(afterFence + 1) else ""
+            } else markdown
+        }
+
+        fun applyClientSort(list: List<HfModelSummary>, sort: HfSortOption, limit: Int): List<HfModelSummary> = when (sort) {
+            HfSortOption.MOST_PARAMETERS -> list.sortedWith(compareByDescending<HfModelSummary> { it.parameterCount }.thenByDescending { it.downloads })
+            HfSortOption.LEAST_PARAMETERS -> list.sortedWith(
+                compareBy<HfModelSummary> { if (it.parameterCount > 0L) it.parameterCount else Long.MAX_VALUE }
+                    .thenByDescending { it.downloads },
+            )
+            else -> list
+        }.take(limit)
     }
 
     /**

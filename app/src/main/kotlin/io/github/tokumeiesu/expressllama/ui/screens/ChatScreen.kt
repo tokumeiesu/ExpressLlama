@@ -1273,6 +1273,9 @@ fun ChatScreen(
     }
 
     if (showModelPicker) {
+        LaunchedEffect(Unit) {
+            viewModel.scanModels()
+        }
         ModalBottomSheet(
             onDismissRequest = { showModelPicker = false },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),

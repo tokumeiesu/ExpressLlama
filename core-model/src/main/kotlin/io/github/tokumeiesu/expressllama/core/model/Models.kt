@@ -597,6 +597,10 @@ data class ModelLaunchOverrides(
     val enabledSidecarPaths: List<String>? = null,
     /** Optional per-file scaling factors for LoRA / control vector / scalable companion files. */
     val sidecarScales: Map<String, Float> = emptyMap(),
+    /** Manually linked companion files (draft/mmproj/LoRA/cvec/vocoder) by absolute file path. */
+    val extraSidecarPaths: List<String> = emptyList(),
+    /** Manually linked companion directories scanned for `.gguf` adapters/drafts for this model. */
+    val extraSidecarDirs: List<String> = emptyList(),
 )
 
 @Serializable

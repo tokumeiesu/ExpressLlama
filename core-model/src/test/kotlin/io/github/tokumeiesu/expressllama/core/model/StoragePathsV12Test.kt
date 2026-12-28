@@ -40,4 +40,10 @@ class StoragePathsV12Test {
         assertEquals("m3", StoragePaths.nextActiveModelIdAfterDelete("missing", "m1", listOf("m3")))
         assertNull(StoragePaths.nextActiveModelIdAfterDelete("missing", "m1", emptyList()))
     }
+
+    @Test
+    fun detectQuantLabel_distinguishesPQ2AndQ2() {
+        assertEquals("PQ2_0", StoragePaths.detectQuantLabel("Ternary-Bonsai-2-9B-PQ2_0.gguf"))
+        assertEquals("Q2_0", StoragePaths.detectQuantLabel("Ternary-Bonsai-2-9B-Q2_0.gguf"))
+    }
 }

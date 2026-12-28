@@ -1,5 +1,6 @@
 package io.github.tokumeiesu.expressllama.ui.screens
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -33,31 +34,40 @@ import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ElevatedCard
+import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -67,7 +77,9 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.tokumeiesu.expressllama.core.hf.HfModelSummary
+import io.github.tokumeiesu.expressllama.core.hf.HfSortOption
 import io.github.tokumeiesu.expressllama.core.hf.ResolvedSidecar
+import io.github.tokumeiesu.expressllama.ui.components.MarkdownText
 import io.github.tokumeiesu.expressllama.core.model.EngineCapabilities
 import io.github.tokumeiesu.expressllama.core.model.FeatureDefinition
 import io.github.tokumeiesu.expressllama.core.model.HardwareProfile
@@ -88,6 +100,8 @@ import io.github.tokumeiesu.expressllama.ui.formatBytes
 @Composable
 fun ExploreScreen(
     query: String,
+    authorQuery: String,
+    sortOption: HfSortOption,
     exploreMode: ExploreMode,
     activeFeatures: List<FeatureDefinition>,
     selectedFeatureFilterId: String?,
@@ -102,11 +116,14 @@ fun ExploreScreen(
     settings: AppSettings,
     downloads: List<DownloadTaskState>,
     exploreSheet: ExploreSheetState?,
+    showMenuButton: Boolean = false,
+    onOpenSidebar: () -> Unit = {},
     viewModel: MainViewModel,
     onModelSelectedForChat: () -> Unit = {},
 ) {
     val filterChips = activeFeatures.filter { it.showAsFilterChip && !it.searchQueryToken.isNullOrBlank() }
     var editingModel by remember { mutableStateOf<ModelAsset?>(null) }
+    var showSortMenu by remember { mutableStateOf(false) }
 
     LaunchedEffect(exploreMode) {
         if (exploreMode != ExploreMode.DOWNLOADED && results.isEmpty()) viewModel.searchHuggingFace()
@@ -114,7 +131,30 @@ fun ExploreScreen(
 
     Column(modifier = Modifier.fillMaxSize()) {
         Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
-            Text("Hugging Face モデル検索", style = MaterialTheme.typography.headlineSmall)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                if (showMenuButton) {
+                    FilledIconButton(
+                        onClick = onOpenSidebar,
+                        colors = IconButtonDefaults.filledIconButtonColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            contentColor = MaterialTheme.colorScheme.onSurface,
+                        ),
+                    ) {
+                        Icon(Icons.Rounded.Menu, contentDescription = "メニューを開く")
+                    }
+                }
+                Text(
+                    "Hugging Face モデル検索",
+                    style = MaterialTheme.typography.headlineSmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+            }
             Spacer(Modifier.height(8.dp))
             Row(
                 modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -148,7 +188,7 @@ fun ExploreScreen(
                     placeholder = {
                         Text(
                             if (exploreMode == ExploreMode.DIFFUSION) "FLUX / SDXL / Qwen-Image など"
-                            else "Qwen4 / Gemma 4 / モデル名など",
+                            else "Qwen4 / Gemma 4 / モデル名（author:名 も可）",
                         )
                     },
                     singleLine = true,
@@ -162,6 +202,64 @@ fun ExploreScreen(
                     keyboardActions = KeyboardActions(onSearch = { viewModel.searchHuggingFace() }),
                     modifier = Modifier.fillMaxWidth(),
                 )
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    OutlinedTextField(
+                        value = authorQuery,
+                        onValueChange = { viewModel.updateHfAuthorQuery(it) },
+                        placeholder = { Text("投稿者名 (例: unsloth)") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(20.dp),
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                        keyboardActions = KeyboardActions(onSearch = { viewModel.searchHuggingFace() }),
+                        modifier = Modifier.weight(1f),
+                    )
+                    Box {
+                        Surface(
+                            onClick = { showSortMenu = true },
+                            shape = RoundedCornerShape(18.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainer,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 14.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Icon(Icons.Rounded.SwapVert, null, Modifier.size(17.dp))
+                                Text(
+                                    "Sort: ${sortOption.label}",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                        DropdownMenu(
+                            expanded = showSortMenu,
+                            onDismissRequest = { showSortMenu = false },
+                            shape = RoundedCornerShape(16.dp),
+                        ) {
+                            HfSortOption.entries.forEach { opt ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            opt.label,
+                                            color = if (opt == sortOption) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                        )
+                                    },
+                                    onClick = {
+                                        viewModel.selectHfSortOption(opt)
+                                        showSortMenu = false
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
                 Spacer(Modifier.height(8.dp))
                 if (exploreMode == ExploreMode.LLM) {
                     Row(
@@ -499,6 +597,7 @@ fun ExploreScreen(
     }
 
     if (exploreSheet != null) {
+        var sheetTab by remember(exploreSheet.repoId) { mutableIntStateOf(0) }
         ModalBottomSheet(
             onDismissRequest = { viewModel.dismissExploreSheet() },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
@@ -520,7 +619,30 @@ fun ExploreScreen(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+                Spacer(Modifier.height(10.dp))
+                PrimaryTabRow(selectedTabIndex = sheetTab) {
+                    Tab(selected = sheetTab == 0, onClick = { sheetTab = 0 }, text = { Text("ファイル") })
+                    Tab(selected = sheetTab == 1, onClick = { sheetTab = 1 }, text = { Text("README") })
+                }
                 Spacer(Modifier.height(12.dp))
+
+                if (sheetTab == 1) {
+                    when {
+                        exploreSheet.isLoadingReadme -> Box(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) {
+                            LoadingIndicator(modifier = Modifier.size(32.dp))
+                        }
+                        exploreSheet.readmeMarkdown.isNullOrBlank() -> Text(
+                            "README.md を取得できませんでした。",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        else -> MarkdownText(
+                            markdown = exploreSheet.readmeMarkdown.take(32_000),
+                            textColor = MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                    return@Column
+                }
 
                 when {
                     exploreSheet.isLoading -> Box(Modifier.fillMaxWidth().padding(28.dp), contentAlignment = Alignment.Center) {
@@ -538,16 +660,40 @@ fun ExploreScreen(
                         if (exploreSheet.diffusionBundles.isEmpty()) {
                             Text("対応ファイルが見つかりませんでした。", style = MaterialTheme.typography.bodyMedium)
                         } else {
-                            Row(
-                                modifier = Modifier.horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 exploreSheet.diffusionBundles.forEach { bundle ->
-                                    FilterChip(
-                                        selected = exploreSheet.selectedDiffusionBundle?.primaryFile?.path == bundle.primaryFile.path,
+                                    val selected = exploreSheet.selectedDiffusionBundle?.primaryFile?.path == bundle.primaryFile.path
+                                    Surface(
                                         onClick = { viewModel.selectExploreDiffusionBundle(bundle) },
-                                        label = { Text("${bundle.label} (${formatBytes(bundle.primaryFile.sizeBytes)})") },
-                                    )
+                                        shape = RoundedCornerShape(14.dp),
+                                        color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainer,
+                                        border = BorderStroke(
+                                            1.dp,
+                                            if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                                        ),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    bundle.primaryFile.path.substringAfterLast('/'),
+                                                    style = MaterialTheme.typography.labelLarge,
+                                                    color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+                                                )
+                                                Text(
+                                                    formatBytes(bundle.primaryFile.sizeBytes),
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                )
+                                            }
+                                            if (selected) {
+                                                Icon(Icons.Rounded.Check, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             exploreSheet.selectedDiffusionBundle?.let { bundle ->
@@ -640,19 +786,44 @@ fun ExploreScreen(
                     }
 
                     else -> {
-                        Text("量子化を選択", style = MaterialTheme.typography.labelLarge)
+                        Text("量子化 / ファイルを選択（全 ${exploreSheet.bundles.size} 件）", style = MaterialTheme.typography.labelLarge)
                         Spacer(Modifier.height(6.dp))
-                        Row(
-                            modifier = Modifier.horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             exploreSheet.bundles.forEach { bundle ->
+                                val selected = exploreSheet.selectedBundle?.primaryFile?.path == bundle.primaryFile.path
                                 val shardSuffix = if (bundle.shardFiles.size > 1) " · ${bundle.shardFiles.size}分割" else ""
-                                FilterChip(
-                                    selected = exploreSheet.selectedBundle?.primaryFile?.path == bundle.primaryFile.path,
+                                val fit = hardware.estimateRamFit(bundle.totalSizeBytes)
+                                Surface(
                                     onClick = { viewModel.selectExploreBundle(bundle) },
-                                    label = { Text("${bundle.quantLabel} (${formatBytes(bundle.totalSizeBytes)}$shardSuffix)") },
-                                )
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainer,
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                                    ),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                bundle.primaryFile.path.substringAfterLast('/'),
+                                                style = MaterialTheme.typography.labelLarge,
+                                                color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+                                            )
+                                            Text(
+                                                "${formatBytes(bundle.totalSizeBytes)}$shardSuffix · ${if (fit == RamFitLevel.EXCEEDS) "メモリ注意" else if (fit == RamFitLevel.TIGHT) "上限付近" else "動作可能"}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = if (fit == RamFitLevel.EXCEEDS) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                        if (selected) {
+                                            Icon(Icons.Rounded.Check, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                                        }
+                                    }
+                                }
                             }
                         }
 

@@ -55,7 +55,7 @@ object StoragePaths {
 
     private val SHARD_REGEX = Regex("""^(.+)-(\d{5})-of-(\d{5})\.gguf$""", RegexOption.IGNORE_CASE)
     private val QUANT_REGEX = Regex(
-        """(?i)(UD-(?:I?Q\d+(?:_[A-Z0-9]+)*)|IQ\d+_[A-Z0-9]+|Q\d+_(?:K_[SML]|K|0|1|NL)|MXFP4|BF16|F16|F32)""",
+        """(?i)(?<![A-Za-z0-9])(UD-(?:I?Q\d+(?:_[A-Z0-9]+)*)|[PT]Q\d+(?:_[A-Z0-9]+)*|IQ\d+_[A-Z0-9]+|Q\d+_(?:K_[SML]|K|0|1|NL|[A-Z0-9]+)|MXFP4|BF16|F16|F32)(?![A-Za-z0-9])""",
     )
 
     fun sanitizeRepoFolder(repoId: String): String =

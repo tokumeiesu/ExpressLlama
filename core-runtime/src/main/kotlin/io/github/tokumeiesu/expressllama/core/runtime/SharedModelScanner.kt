@@ -22,6 +22,8 @@ class SharedModelScanner {
     suspend fun scanDirectories(
         dirs: List<String>,
         extraCompanionRules: List<CompanionRule> = emptyList(),
+        perModelExtraFiles: Map<String, List<String>> = emptyMap(),
+        perModelExtraDirs: Map<String, List<String>> = emptyMap(),
     ): List<ModelAsset> = withContext(Dispatchers.IO) {
         val results = mutableListOf<ModelAsset>()
         for (dirPath in dirs.distinct()) {
@@ -29,7 +31,7 @@ class SharedModelScanner {
             if (!root.isDirectory || !root.canRead()) continue
             val folders = buildList {
                 add(root)
-                root.walkTopDown().maxDepth(3).filter { it.isDirectory && it != root }.forEach(::add)
+                root.walkTopDown().maxDepth(5).filter { it.isDirectory && it != root }.forEach(::add)
             }
             for (folder in folders) {
                 val ggufs = folder.listFiles()?.filter { it.isFile && it.name.endsWith(".gguf", ignoreCase = true) }
@@ -101,7 +103,62 @@ class SharedModelScanner {
                 }
             }
         }
-        results.distinctBy { it.primaryFilePath }.sortedBy { it.displayName.lowercase() }
+        val deduped = results.distinctBy { it.primaryFilePath }.sortedBy { it.displayName.lowercase() }
+        if (perModelExtraFiles.isEmpty() && perModelExtraDirs.isEmpty()) return@withContext deduped
+        deduped.map { asset ->
+            val extraFiles = perModelExtraFiles[asset.id].orEmpty()
+            val extraDirs = perModelExtraDirs[asset.id].orEmpty()
+            if (extraFiles.isEmpty() && extraDirs.isEmpty()) return@map asset
+            val candidateFiles = buildList {
+                extraFiles.forEach { p -> File(p).takeIf { it.isFile }?.let(::add) }
+                extraDirs.forEach { d ->
+                    val dir = File(d)
+                    if (dir.isDirectory && dir.canRead()) {
+                        dir.listFiles()?.filter { it.isFile && it.name.endsWith(".gguf", ignoreCase = true) }?.forEach(::add)
+                    }
+                }
+            }.distinctBy { runCatching { it.canonicalPath }.getOrDefault(it.absolutePath) }
+                .filter { it.absolutePath != asset.primaryFilePath && it.absolutePath !in asset.shardPaths }
+            if (candidateFiles.isEmpty()) return@map asset
+            val existingPaths = asset.sidecars.map { it.filePath }.toSet()
+            val added = candidateFiles.filter { it.absolutePath !in existingPaths }.map { f ->
+                val header = runCatching { GgufHeaderReader.readFile(f) }.getOrNull()
+                val nameMatch = StoragePaths.classifyCompanion(f.name, extraCompanionRules)
+                val metaKind = header?.classifyCompanionFromMetadata()
+                val kind = nameMatch?.kind ?: metaKind ?: SidecarKind.DRAFT_SIMPLE
+                val cliFlag = nameMatch?.cliFlag ?: when (kind) {
+                    SidecarKind.MMPROJ -> "--mmproj"
+                    SidecarKind.LORA_ADAPTER -> "--lora"
+                    SidecarKind.CONTROL_VECTOR -> "--control-vector"
+                    SidecarKind.VOCODER -> "--model-vocoder"
+                    SidecarKind.DRAFT_SIMPLE -> "--model-draft"
+                    else -> null
+                }
+                val scaledFlag = nameMatch?.scaledCliFlag ?: when (kind) {
+                    SidecarKind.LORA_ADAPTER -> "--lora-scaled"
+                    SidecarKind.CONTROL_VECTOR -> "--control-vector-scaled"
+                    else -> null
+                }
+                SidecarAsset(
+                    kind = kind,
+                    filePath = f.absolutePath,
+                    fileName = f.name,
+                    sizeBytes = f.length(),
+                    cliFlag = cliFlag,
+                    scaledCliFlag = scaledFlag,
+                    supportsScaling = nameMatch?.supportsScaling
+                        ?: (kind == SidecarKind.LORA_ADAPTER || kind == SidecarKind.CONTROL_VECTOR),
+                    commaSeparated = nameMatch?.commaSeparated
+                        ?: (kind == SidecarKind.LORA_ADAPTER || kind == SidecarKind.CONTROL_VECTOR),
+                    adapterType = header?.adapterType,
+                    ggufType = header?.generalType,
+                    label = nameMatch?.label?.takeIf { it.isNotBlank() }
+                        ?: StoragePaths.defaultLabelForSidecar(kind, f.name),
+                )
+            }
+            if (added.isEmpty()) asset
+            else asset.copy(sidecars = (asset.sidecars + added).sortedWith(compareBy({ it.kind.ordinal }, { it.fileName.lowercase() })))
+        }
     }
 
     private fun buildAsset(

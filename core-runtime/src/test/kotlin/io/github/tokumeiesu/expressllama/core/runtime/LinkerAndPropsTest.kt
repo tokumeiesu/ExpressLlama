@@ -426,4 +426,12 @@ class LinkerAndPropsTest {
         """.trimIndent()
         assertEquals("こんにちは、 テストです。", WhisperCliArgs.cleanTranscript(raw))
     }
+
+    @Test
+    fun failureClassifier_recognizesSlotSavePathNotADirectory() {
+        val logs = listOf(
+            """error while handling argument "--slot-save-path": not a directory: /data/user/0/io.github.tokumeiesu.expressllama/no_backup/llama-slots""",
+        )
+        assertEquals(FailureKind.MISSING_FILE_OR_SHARD, FailureClassifier.classify(logs))
+    }
 }

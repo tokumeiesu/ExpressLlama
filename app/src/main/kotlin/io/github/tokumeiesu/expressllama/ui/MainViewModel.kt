@@ -17,6 +17,7 @@ import io.github.tokumeiesu.expressllama.core.hf.DiffusionModelBundle
 import io.github.tokumeiesu.expressllama.core.hf.HfFileEntry
 import io.github.tokumeiesu.expressllama.core.hf.HfModelSummary
 import io.github.tokumeiesu.expressllama.core.hf.HfSearchFilter
+import io.github.tokumeiesu.expressllama.core.hf.HfSortOption
 import io.github.tokumeiesu.expressllama.core.hf.HuggingFaceClient
 import io.github.tokumeiesu.expressllama.core.hf.ModelDownloadPlan
 import io.github.tokumeiesu.expressllama.core.hf.QuantBundle
@@ -113,6 +114,7 @@ import io.github.tokumeiesu.expressllama.core.runtime.WhisperRunner
 import io.github.tokumeiesu.expressllama.data.WhisperVoiceRecorder
 import android.provider.DocumentsContract
 import io.github.tokumeiesu.expressllama.linux.DroidDeckDesktopInstaller
+import io.github.tokumeiesu.expressllama.linux.DroidDeckDriverManager
 import io.github.tokumeiesu.expressllama.linux.LinuxInstallProgress
 import io.github.tokumeiesu.expressllama.data.AgentScheduleWorker
 import kotlinx.coroutines.CompletableDeferred
@@ -162,6 +164,8 @@ data class ExploreSheetState(
     val diffusionPlan: DiffusionDownloadPlan? = null,
     val selectedSidecarPaths: Set<String> = emptySet(),
     val isResolvingSidecars: Boolean = false,
+    val readmeMarkdown: String? = null,
+    val isLoadingReadme: Boolean = false,
 )
 
 @HiltViewModel
@@ -330,6 +334,12 @@ class MainViewModel @Inject constructor(
 
     private val _hfQuery = MutableStateFlow("")
     val hfQuery: StateFlow<String> = _hfQuery.asStateFlow()
+
+    private val _hfAuthorQuery = MutableStateFlow("")
+    val hfAuthorQuery: StateFlow<String> = _hfAuthorQuery.asStateFlow()
+
+    private val _hfSortOption = MutableStateFlow(HfSortOption.TRENDING)
+    val hfSortOption: StateFlow<HfSortOption> = _hfSortOption.asStateFlow()
 
     private val _selectedFeatureFilterId = MutableStateFlow<String?>(null)
     val selectedFeatureFilterId: StateFlow<String?> = _selectedFeatureFilterId.asStateFlow()
@@ -550,13 +560,33 @@ class MainViewModel @Inject constructor(
         displayDriverId: String = "system",
         width: Int = 1280,
         height: Int = 720,
+        linuxVulkanIcdPath: String? = null,
         onLog: (String) -> Unit,
     ): Process? = linuxBridge.startDesktopProcess(
         displayDriverId = displayDriverId,
         width = width,
         height = height,
+        linuxVulkanIcdPath = linuxVulkanIcdPath,
         onLog = onLog,
     )
+
+    fun refreshDroidDeckDrivers() {
+        viewModelScope.launch {
+            _statusMessage.value = "DroidDeck 最新 GPU ドライバを確認中…"
+            val pair = DroidDeckDriverManager.ensureLatestInstalled(
+                context = context,
+                gpuName = _hardware.value.gpuName,
+                forceRefresh = true,
+                onStatus = { _statusMessage.value = it },
+            )
+            _statusMessage.value = if (pair != null) {
+                "GPU ドライバ準備完了: ${pair.source} ${pair.versionTag}" +
+                    if (pair.linuxIcdPath != null) " (Linux Vulkan 対応)" else " (表示ドライバのみ)"
+            } else {
+                "GPU ドライバの更新を取得できませんでした（既存/同梱ドライバを使用）"
+            }
+        }
+    }
 
     fun setLinuxInputMode(mode: LinuxInputMode) = updateSettings { it.copy(linuxInputMode = mode) }
 
@@ -655,8 +685,17 @@ class MainViewModel @Inject constructor(
         viewModelScope.launch {
             val dirs = listOf(currentSettings.modelsDir) + currentSettings.extraScanDirs
             runCatching { File(currentSettings.modelsDir).mkdirs() }
+            val extraFiles = currentSettings.modelOverrides.mapValues { it.value.extraSidecarPaths }
+                .filterValues { it.isNotEmpty() }
+            val extraDirs = currentSettings.modelOverrides.mapValues { it.value.extraSidecarDirs }
+                .filterValues { it.isNotEmpty() }
             val scanned = withContext(Dispatchers.IO) {
-                scanner.scanDirectories(dirs, activeSidecarIndex.companionRules)
+                scanner.scanDirectories(
+                    dirs = dirs,
+                    extraCompanionRules = activeSidecarIndex.companionRules,
+                    perModelExtraFiles = extraFiles,
+                    perModelExtraDirs = extraDirs,
+                )
             }
             _models.value = scanned
             val curActive = settings.value.activeModelId
@@ -669,6 +708,24 @@ class MainViewModel @Inject constructor(
                 settingsStore.update { it.copy(activeModelId = nextActive) }
             }
             recomputeContextEstimate()
+        }
+    }
+
+    fun addExtraScanDirFromTreeUri(treeUri: Uri) {
+        viewModelScope.launch {
+            runCatching {
+                val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                context.contentResolver.takePersistableUriPermission(treeUri, flags)
+            }
+            val docId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull()
+            val extRoot = Environment.getExternalStorageDirectory()?.absolutePath ?: "/storage/emulated/0"
+            val resolved = StoragePaths.resolveTreeUriToPosixPath(docId, extRoot)
+            if (resolved == null) {
+                _statusMessage.value = "このフォルダのパスを取得できませんでした。"
+                return@launch
+            }
+            addExtraScanDir(resolved)
+            _statusMessage.value = "スキャンフォルダを追加しました: $resolved"
         }
     }
 
@@ -883,30 +940,38 @@ class MainViewModel @Inject constructor(
      */
     private suspend fun cleanupCachesBeforeModelLoad(): Long = withContext(Dispatchers.IO) {
         var freedBytes = 0L
-        fun sweepDir(dir: File, deleteFile: (File) -> Boolean) {
+        val protectedNames = setOf("opencl-cache", "llama-slots", "guest-runtime", "linker-shim")
+        fun sweepDir(dir: File, removeEmptySubdirs: Boolean, deleteFile: (File) -> Boolean) {
             if (!dir.isDirectory) return
             dir.listFiles()?.forEach { f ->
                 if (f.isFile && deleteFile(f)) {
                     val sz = f.length()
                     if (runCatching { f.delete() }.getOrDefault(false)) freedBytes += sz
-                } else if (f.isDirectory && f.name != "opencl-cache") {
-                    sweepDir(f, deleteFile)
-                    if (f.listFiles().isNullOrEmpty()) runCatching { f.delete() }
+                } else if (f.isDirectory && f.name !in protectedNames) {
+                    sweepDir(f, removeEmptySubdirs, deleteFile)
+                    if (removeEmptySubdirs && f.listFiles().isNullOrEmpty()) runCatching { f.delete() }
                 }
             }
         }
         runCatching {
             val now = System.currentTimeMillis()
-            sweepDir(File(context.cacheDir, "linux-installer")) { it.name.endsWith(".part") || now - it.lastModified() > 3600_000L }
-            sweepDir(File(context.cacheDir, "update-cache")) { it.name.endsWith(".apk") || it.name.endsWith(".part") }
-            sweepDir(context.cacheDir) { f ->
+            sweepDir(File(context.cacheDir, "linux-installer"), removeEmptySubdirs = true) {
+                it.name.endsWith(".part") || now - it.lastModified() > 3600_000L
+            }
+            sweepDir(File(context.cacheDir, "update-cache"), removeEmptySubdirs = true) {
+                it.name.endsWith(".apk") || it.name.endsWith(".part")
+            }
+            sweepDir(context.cacheDir, removeEmptySubdirs = false) { f ->
                 f.parentFile == context.cacheDir && (f.name.endsWith(".tmp") || f.name.endsWith(".part") || f.name.endsWith(".apk"))
             }
-            sweepDir(context.noBackupFilesDir) { f ->
-                f.parentFile?.name == "proot" && now - f.lastModified() > 3600_000L
+            // Only remove stale temp files inside guest-runtime/proot; NEVER delete llama-slots or linker-shim!
+            val prootTmp = File(context.noBackupFilesDir, "guest-runtime/proot")
+            if (prootTmp.isDirectory) {
+                sweepDir(prootTmp, removeEmptySubdirs = false) { f -> now - f.lastModified() > 3600_000L }
             }
             System.gc()
         }
+        slotSaveDir.mkdirs()
         freedBytes
     }
 
@@ -950,6 +1015,7 @@ class MainViewModel @Inject constructor(
         var triedOpenClGemvOnly = false
 
         for (attempt in 0 until 6) {
+            slotSaveDir.mkdirs()
             val cfg = AutoAcceleratorSelector.resolve(
                 hardware = _hardware.value,
                 model = model,
@@ -2184,6 +2250,15 @@ class MainViewModel @Inject constructor(
         _hfQuery.value = q
     }
 
+    fun updateHfAuthorQuery(author: String) {
+        _hfAuthorQuery.value = author
+    }
+
+    fun selectHfSortOption(option: HfSortOption) {
+        _hfSortOption.value = option
+        searchHuggingFace()
+    }
+
     fun selectHfFeatureFilter(featureId: String?) {
         _selectedFeatureFilterId.value = featureId
         searchHuggingFace()
@@ -2194,13 +2269,15 @@ class MainViewModel @Inject constructor(
             _isSearchingHf.value = true
             runCatching {
                 val client = createHfClient()
+                val author = _hfAuthorQuery.value.trim().takeIf { it.isNotEmpty() }
+                val sort = _hfSortOption.value
                 if (_exploreMode.value == ExploreMode.DIFFUSION) {
-                    client.searchDiffusionModels(query = _hfQuery.value)
+                    client.searchDiffusionModels(query = _hfQuery.value, author = author, sort = sort)
                 } else {
                     val token = _selectedFeatureFilterId.value?.let { fid ->
                         _activeFeatures.value.firstOrNull { it.id == fid }?.searchQueryToken
                     }
-                    client.searchGgufModels(query = _hfQuery.value, searchToken = token)
+                    client.searchGgufModels(query = _hfQuery.value, searchToken = token, author = author, sort = sort)
                 }
             }.onSuccess { list ->
                 _hfResults.value = list
@@ -2214,7 +2291,13 @@ class MainViewModel @Inject constructor(
     fun openExploreRepo(repoId: String) {
         viewModelScope.launch {
             val isDiff = _exploreMode.value == ExploreMode.DIFFUSION
-            _exploreSheet.value = ExploreSheetState(repoId = repoId, isDiffusion = isDiff, isLoading = true)
+            _exploreSheet.value = ExploreSheetState(repoId = repoId, isDiffusion = isDiff, isLoading = true, isLoadingReadme = true)
+            launch {
+                val md = runCatching { createHfClient().fetchRepoReadme(repoId) }.getOrNull()
+                _exploreSheet.update { st ->
+                    if (st?.repoId == repoId) st.copy(readmeMarkdown = md, isLoadingReadme = false) else st
+                }
+            }
             runCatching {
                 val client = createHfClient()
                 if (isDiff) {
@@ -2229,15 +2312,19 @@ class MainViewModel @Inject constructor(
                         ?.map { it.file.downloadUrl }
                         ?.toSet()
                         .orEmpty()
-                    _exploreSheet.value = ExploreSheetState(
-                        repoId = repoId,
-                        isDiffusion = true,
-                        isLoading = false,
-                        diffusionBundles = bundles,
-                        selectedDiffusionBundle = recommended,
-                        diffusionPlan = plan,
-                        selectedSidecarPaths = defaultUrls,
-                    )
+                    _exploreSheet.update { cur ->
+                        ExploreSheetState(
+                            repoId = repoId,
+                            isDiffusion = true,
+                            isLoading = false,
+                            diffusionBundles = bundles,
+                            selectedDiffusionBundle = recommended,
+                            diffusionPlan = plan,
+                            selectedSidecarPaths = defaultUrls,
+                            readmeMarkdown = cur?.readmeMarkdown,
+                            isLoadingReadme = cur?.isLoadingReadme ?: false,
+                        )
+                    }
                 } else {
                     val details = client.fetchRepoDetails(repoId)
                     cachedRepoFiles = details
@@ -2249,19 +2336,32 @@ class MainViewModel @Inject constructor(
                         emptyList()
                     }
                     val defaultCompanionUrls = companionOnly.filter { it.selectedByDefault }.map { it.file.downloadUrl }.toSet()
-                    _exploreSheet.value = ExploreSheetState(
-                        repoId = repoId,
-                        isDiffusion = false,
-                        isLoading = false,
-                        bundles = bundles,
-                        selectedBundle = recommended,
-                        companionOnlyItems = companionOnly,
-                        selectedSidecarPaths = defaultCompanionUrls,
-                    )
+                    _exploreSheet.update { cur ->
+                        ExploreSheetState(
+                            repoId = repoId,
+                            isDiffusion = false,
+                            isLoading = false,
+                            bundles = bundles,
+                            selectedBundle = recommended,
+                            companionOnlyItems = companionOnly,
+                            selectedSidecarPaths = defaultCompanionUrls,
+                            readmeMarkdown = cur?.readmeMarkdown,
+                            isLoadingReadme = cur?.isLoadingReadme ?: false,
+                        )
+                    }
                     if (recommended != null) resolveSidecarsFor(repoId, recommended)
                 }
             }.onFailure { e ->
-                _exploreSheet.value = ExploreSheetState(repoId = repoId, isDiffusion = isDiff, isLoading = false, error = e.message)
+                _exploreSheet.update { cur ->
+                    ExploreSheetState(
+                        repoId = repoId,
+                        isDiffusion = isDiff,
+                        isLoading = false,
+                        error = e.message,
+                        readmeMarkdown = cur?.readmeMarkdown,
+                        isLoadingReadme = cur?.isLoadingReadme ?: false,
+                    )
+                }
             }
         }
     }
@@ -2471,6 +2571,7 @@ class MainViewModel @Inject constructor(
 
     fun onActivityResumed() {
         refreshEnvironmentAndProbe()
+        scanModels()
         val apk = downloadedApkPendingInstall
         if (apk != null && apk.exists() && updater.canRequestPackageInstalls()) {
             downloadedApkPendingInstall = null
@@ -2499,6 +2600,7 @@ class MainViewModel @Inject constructor(
                     failureHistory = s.failureHistory.filterNot { it.modelId == modelId },
                 )
             }
+            scanModels(settingsStore.settingsFlow.first())
         }
     }
 

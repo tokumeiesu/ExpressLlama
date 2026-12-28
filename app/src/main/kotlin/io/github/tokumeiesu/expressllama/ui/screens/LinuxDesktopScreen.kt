@@ -72,6 +72,8 @@ import com.droiddeck.launcher.input.EvdevKeys
 import com.droiddeck.launcher.wayland.WaylandCompositor
 import io.github.tokumeiesu.expressllama.core.runtime.LinuxRuntimeStatus
 import io.github.tokumeiesu.expressllama.data.LinuxInputMode
+import io.github.tokumeiesu.expressllama.linux.DroidDeckDriverManager
+import io.github.tokumeiesu.expressllama.linux.DroidDeckDriverPair
 import io.github.tokumeiesu.expressllama.linux.LinuxInstallProgress
 import io.github.tokumeiesu.expressllama.linux.TurnipDriverInfo
 import io.github.tokumeiesu.expressllama.linux.TurnipDriverInstaller
@@ -107,6 +109,7 @@ private object DroidDeckDesktopHost {
     @Volatile var compositorSocketReady: Boolean = false
     @Volatile var guestProcess: Process? = null
     @Volatile var activeDriver: TurnipDriverInfo? = null
+    @Volatile var activeDriverPair: DroidDeckDriverPair? = null
     @Volatile var firstFrameSeen: Boolean = false
     @Volatile var lastSurfaceWidth: Int = 1280
     @Volatile var lastSurfaceHeight: Int = 720
@@ -130,9 +133,10 @@ private object DroidDeckDesktopHost {
     fun ensureBooting(
         context: Context,
         linuxStatus: LinuxRuntimeStatus,
+        gpuName: String,
         rtDir: File,
         sharedDir: File,
-        launchGuest: (driverId: String, width: Int, height: Int, onLog: (String) -> Unit) -> Process?,
+        launchGuest: (driverId: String, linuxIcdPath: String?, width: Int, height: Int, onLog: (String) -> Unit) -> Process?,
     ) {
         if (firstFrameSeen) return
         if (!linuxStatus.rootfsInstalled || !linuxStatus.prootReady || !linuxStatus.waylandReady) return
@@ -185,11 +189,31 @@ private object DroidDeckDesktopHost {
 
             if (guestProcess?.isAlive != true) {
                 clearGuestLogs()
-                _bootState.update { it.copy(status = "KDE Plasma デスクトップを起動中… (${elapsed()}秒)", elapsedSec = elapsed()) }
-                val driver = activeDriver ?: TurnipDriverInstaller.ensureInstalled(context.applicationContext).also {
-                    activeDriver = it
+                val pair = DroidDeckDriverManager.ensureLatestInstalled(
+                    context = context.applicationContext,
+                    gpuName = gpuName,
+                    onStatus = { msg ->
+                        _bootState.update { it.copy(status = "$msg (${elapsed()}秒)", elapsedSec = elapsed()) }
+                    },
+                )
+                activeDriverPair = pair
+                // Verbatim DroidDeck SessionService.kt:1488: tell compositor whether the Linux Vulkan driver
+                // renders directly into Android display buffers before the guest connects!
+                runCatching {
+                    WaylandCompositor.nativeSetDisplayBufferDriver(pair?.rendersToDisplayBuffers == true)
                 }
-                val proc = launchGuest(driver?.id ?: "system", lastSurfaceWidth, lastSurfaceHeight) { line ->
+                _bootState.update {
+                    it.copy(
+                        status = "KDE Plasma デスクトップを起動中 (${pair?.versionTag ?: "system"})… (${elapsed()}秒)",
+                        elapsedSec = elapsed(),
+                    )
+                }
+                val proc = launchGuest(
+                    pair?.id ?: activeDriver?.id ?: "system",
+                    pair?.linuxIcdPath,
+                    lastSurfaceWidth,
+                    lastSurfaceHeight,
+                ) { line ->
                     appendGuestLog(line)
                 }
                 guestProcess = proc
@@ -250,9 +274,10 @@ private object DroidDeckDesktopHost {
     fun restartBoot(
         context: Context,
         linuxStatus: LinuxRuntimeStatus,
+        gpuName: String,
         rtDir: File,
         sharedDir: File,
-        launchGuest: (driverId: String, width: Int, height: Int, onLog: (String) -> Unit) -> Process?,
+        launchGuest: (driverId: String, linuxIcdPath: String?, width: Int, height: Int, onLog: (String) -> Unit) -> Process?,
     ) {
         bootJob?.cancel()
         bootJob = null
@@ -261,7 +286,7 @@ private object DroidDeckDesktopHost {
         firstFrameSeen = false
         clearGuestLogs()
         _bootState.value = LinuxBootState()
-        ensureBooting(context, linuxStatus, rtDir, sharedDir, launchGuest)
+        ensureBooting(context, linuxStatus, gpuName, rtDir, sharedDir, launchGuest)
     }
 
     fun combinedLogDump(sharedDir: File): String = buildString {
@@ -562,10 +587,11 @@ fun LinuxDesktopScreen(
         DroidDeckDesktopHost.ensureBooting(
             context = ctx,
             linuxStatus = linuxStatus,
+            gpuName = viewModel.hardware.value.gpuName,
             rtDir = viewModel.linuxGuestRuntimeDir(),
             sharedDir = viewModel.sharedLinuxDir(),
-            launchGuest = { driverId, w, h, onLog ->
-                viewModel.startLinuxDesktopProcess(driverId, w, h, onLog)
+            launchGuest = { driverId, linuxIcdPath, w, h, onLog ->
+                viewModel.startLinuxDesktopProcess(driverId, w, h, linuxIcdPath, onLog)
             },
         )
     }
@@ -645,8 +671,16 @@ fun LinuxDesktopScreen(
                         override fun surfaceCreated(holder: SurfaceHolder) {
                             val rtDir = viewModel.linuxGuestRuntimeDir()
                             val logPath = File(viewModel.sharedLinuxDir(), "wayland.log")
-                            val driver = DroidDeckDesktopHost.activeDriver ?: TurnipDriverInstaller.ensureInstalled(viewCtx).also {
-                                DroidDeckDesktopHost.activeDriver = it
+                            val pair = DroidDeckDriverManager.currentInstalled(viewCtx)
+                            val driver = if (pair?.androidDriverDir != null && pair.androidLibraryName != null) {
+                                TurnipDriverInfo(pair.id, pair.androidDriverDir, pair.androidLibraryName)
+                            } else {
+                                DroidDeckDesktopHost.activeDriver ?: TurnipDriverInstaller.ensureInstalled(viewCtx).also {
+                                    DroidDeckDesktopHost.activeDriver = it
+                                }
+                            }
+                            runCatching {
+                                WaylandCompositor.nativeSetDisplayBufferDriver(pair?.rendersToDisplayBuffers == true)
                             }
                             val frame = holder.surfaceFrame
                             val w = frame?.width()?.takeIf { it > 0 } ?: viewCtx.resources.displayMetrics.widthPixels
@@ -920,10 +954,11 @@ fun LinuxDesktopScreen(
                                 DroidDeckDesktopHost.restartBoot(
                                     context = ctx,
                                     linuxStatus = linuxStatus,
+                                    gpuName = viewModel.hardware.value.gpuName,
                                     rtDir = viewModel.linuxGuestRuntimeDir(),
                                     sharedDir = viewModel.sharedLinuxDir(),
-                                    launchGuest = { driverId, w, h, onLog ->
-                                        viewModel.startLinuxDesktopProcess(driverId, w, h, onLog)
+                                    launchGuest = { driverId, linuxIcdPath, w, h, onLog ->
+                                        viewModel.startLinuxDesktopProcess(driverId, w, h, linuxIcdPath, onLog)
                                     },
                                 )
                             }) {
