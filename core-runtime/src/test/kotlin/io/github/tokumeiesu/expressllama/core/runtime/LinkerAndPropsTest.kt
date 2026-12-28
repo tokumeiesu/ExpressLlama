@@ -1,20 +1,56 @@
 package io.github.tokumeiesu.expressllama.core.runtime
 
+import io.github.tokumeiesu.expressllama.core.model.EngineVariant
+import io.github.tokumeiesu.expressllama.core.model.GpuVendor
+import io.github.tokumeiesu.expressllama.core.model.HardwareProfile
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
+import java.nio.file.Files
 
 class LinkerAndPropsTest {
+    private val tb322fcAndroid17 = HardwareProfile(
+        socManufacturer = "QTI",
+        socModel = "SM8750P",
+        hardwareName = "qcom",
+        gpuVendor = GpuVendor.QUALCOMM_ADRENO,
+        gpuName = "Adreno (TM) 830",
+        htpArch = "v79",
+        totalRamBytes = 15_890_000_000L,
+        availableRamBytes = 6_474_000_000L,
+        cpuCores = 8,
+    )
+
+    private val snapdragonEngine = InstalledEngine(
+        variant = EngineVariant.SNAPDRAGON,
+        packageName = EngineVariant.SNAPDRAGON.packageName,
+        llamaTag = "b13733",
+        llamaBuild = 13733,
+        backends = setOf("hexagon", "opencl", "cpu"),
+        nativeLibDir = "/data/app/engine/lib/arm64",
+        serverBinary = File("/data/app/engine/lib/arm64/libllama_server.so"),
+        availableHtpArches = listOf("v73", "v75", "v79", "v81", "v85"),
+    )
+
+    private val missingOpenClError = """
+        CANNOT LINK EXECUTABLE "/data/app/~~abc/lib/arm64/libllama_server.so": library "libOpenCL.so" not found: needed by /data/app/~~abc/lib/arm64/libggml-opencl.so in namespace (default)
+    """.trimIndent()
+
+    private val android17LibLogHashError = """
+        CANNOT LINK EXECUTABLE "/data/app/~~abc/lib/arm64/libllama_server.so": cannot locate symbol "_ZNSt3__113__hash_memoryEPKvm" referenced by "/system/lib64/liblog.so"...
+    """.trimIndent()
+
     @Test
     fun dynamicLinkerResolver_parsesRealAndroid17ErrorAndResolvesVendorDir() {
-        val err = """
-            CANNOT LINK EXECUTABLE "/data/app/~~abc/lib/arm64/libllama_server.so": library "libOpenCL.so" not found: needed by /data/app/~~abc/lib/arm64/libggml-opencl.so in namespace (default)
-        """.trimIndent()
+        assertTrue(DynamicLinkerResolver.isLinkerFailure(missingOpenClError))
+        assertTrue(DynamicLinkerResolver.isLinkerFailure(android17LibLogHashError))
+        assertTrue(DynamicLinkerResolver.isLinkerFailure("""cannot locate symbol "_ZNSt3__113__hash_memoryEPKvm""""))
 
-        assertTrue(DynamicLinkerResolver.isLinkerFailure(err))
-        val missing = DynamicLinkerResolver.parseMissingLibraries(err)
+        val missing = DynamicLinkerResolver.parseMissingLibraries(missingOpenClError)
         assertEquals(listOf("libOpenCL.so"), missing)
 
         val dirs = DynamicLinkerResolver.resolveVendorDirsFor(
@@ -23,8 +59,17 @@ class LinkerAndPropsTest {
         )
         assertEquals(listOf("/vendor/lib64"), dirs)
 
-        assertEquals(FailureKind.LINKER_ERROR, FailureClassifier.classify(listOf(err)))
-        val parsed = LlamaServerProcessManager().parseDeviceProbeOutput(err, "v79")
+        val ordered = DynamicLinkerResolver.withSystemDirsFirst(
+            vendorDirs = dirs,
+            dirExists = { d -> d == "/system/lib64" || d == "/system_ext/lib64" || d == "/vendor/lib64" },
+        )
+        assertEquals(listOf("/system/lib64", "/system_ext/lib64", "/vendor/lib64"), ordered)
+
+        assertEquals(FailureKind.LINKER_ERROR, FailureClassifier.classify(listOf(missingOpenClError)))
+        assertEquals(FailureKind.LINKER_ERROR, FailureClassifier.classify(listOf(android17LibLogHashError)))
+        assertTrue(FailureClassifier.extractConciseError(listOf(android17LibLogHashError))!!.contains("__hash_memory"))
+
+        val parsed = LlamaServerProcessManager().parseDeviceProbeOutput(android17LibLogHashError, "v79")
         assertTrue(parsed.linkFailed)
         assertFalse(parsed.hasOpenCl)
         assertFalse(parsed.hasHtp)
@@ -32,7 +77,7 @@ class LinkerAndPropsTest {
     }
 
     @Test
-    fun dynamicLinkerResolver_handlesArbitraryFutureMissingLibrary() {
+    fun dynamicLinkerResolver_handlesArbitraryFutureMissingLibraryAndRejectsTraversal() {
         val err = """library "libFutureNpu.so" not found"""
         assertEquals(listOf("libFutureNpu.so"), DynamicLinkerResolver.parseMissingLibraries(err))
         val dirs = DynamicLinkerResolver.resolveVendorDirsFor(
@@ -40,6 +85,212 @@ class LinkerAndPropsTest {
             fileExists = { path -> path == "/odm/lib64/libFutureNpu.so" },
         )
         assertEquals(listOf("/odm/lib64"), dirs)
+        assertNull(DynamicLinkerResolver.findLibraryPath("../libc.so", fileExists = { true }))
+        assertNull(DynamicLinkerResolver.findLibraryPath("sub/libFoo.so", fileExists = { true }))
+    }
+
+    @Test
+    fun probeWithRunner_prefersShimWhenCleanFailsOnAndroid17() {
+        val shimDir = Files.createTempDirectory("expressllama-shim-test").toFile()
+        try {
+            val links = mutableListOf<Pair<String, String>>()
+            val seenPaths = mutableListOf<String>()
+            val mgr = LlamaServerProcessManager()
+
+            val result = mgr.probeWithRunner(
+                engine = snapdragonEngine,
+                baseProfile = tb322fcAndroid17,
+                shimDir = shimDir,
+                fileExists = { p -> p == "/vendor/lib64/libOpenCL.so" || p == "/system/lib64/libc++.so" },
+                dirExists = { d -> d == "/system/lib64" || d == "/vendor/lib64" },
+                createSymlink = { target, linkPath ->
+                    links += target to linkPath
+                    true
+                },
+                runQuick = { env, args ->
+                    val ld = env["LD_LIBRARY_PATH"].orEmpty()
+                    if (args.contentEquals(arrayOf("--help"))) {
+                        "--load-mode --lazy-mode --fit --spec-type draft-mtp"
+                    } else {
+                        seenPaths += ld
+                        if (ld == snapdragonEngine.nativeLibDir) {
+                            missingOpenClError
+                        } else if (ld == "${snapdragonEngine.nativeLibDir}:${shimDir.absolutePath}") {
+                            "Available devices:\n  HTP0: Hexagon v79\n  GPUOpenCL: Adreno (TM) 830\nHexagon Arch version v79"
+                        } else {
+                            error("Unexpected LD_LIBRARY_PATH: $ld")
+                        }
+                    }
+                },
+            )
+
+            assertEquals(listOf("/vendor/lib64/libOpenCL.so" to File(shimDir, "libOpenCL.so").absolutePath), links)
+            assertEquals(listOf(shimDir.absolutePath), result.extraLibDirs)
+            assertTrue(result.hexagonExtraLibDirs.isEmpty())
+            assertTrue(result.extraEnv.isEmpty())
+            assertTrue(result.openClProbeOk)
+            assertTrue(result.hexagonProbeOk)
+            assertFalse(result.hexagonRequiresCleanEnv)
+            assertTrue(mgr.capabilities.value.isProbed)
+            assertFalse(seenPaths.any { it.contains("/vendor/lib64") })
+        } finally {
+            shimDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun probeWithRunner_fallsBackToSystemFirstAndKeepsShimForHexagon() {
+        val shimDir = Files.createTempDirectory("expressllama-shim-split").toFile()
+        try {
+            val mgr = LlamaServerProcessManager()
+            val result = mgr.probeWithRunner(
+                engine = snapdragonEngine,
+                baseProfile = tb322fcAndroid17,
+                shimDir = shimDir,
+                fileExists = { p -> p == "/vendor/lib64/libOpenCL.so" || p == "/system/lib64/libc++.so" },
+                dirExists = { d -> d == "/system/lib64" || d == "/vendor/lib64" },
+                createSymlink = { _, _ -> true },
+                runQuick = { env, args ->
+                    val ld = env["LD_LIBRARY_PATH"].orEmpty()
+                    if (args.contentEquals(arrayOf("--help"))) {
+                        "--load-mode --fit --spec-type draft-mtp"
+                    } else when (ld) {
+                        snapdragonEngine.nativeLibDir -> missingOpenClError
+                        "${snapdragonEngine.nativeLibDir}:${shimDir.absolutePath}" ->
+                            "Available devices:\n  HTP0: Hexagon Arch version v79"
+                        "${snapdragonEngine.nativeLibDir}:/system/lib64:/vendor/lib64" ->
+                            "Available devices:\n  GPUOpenCL: Adreno (TM) 830"
+                        "${snapdragonEngine.nativeLibDir}:/vendor/lib64" ->
+                            android17LibLogHashError
+                        else -> error("Unexpected LD_LIBRARY_PATH: $ld")
+                    }
+                },
+            )
+
+            assertEquals(listOf("/system/lib64", "/vendor/lib64"), result.extraLibDirs)
+            assertEquals(listOf(shimDir.absolutePath), result.hexagonExtraLibDirs)
+            assertTrue(result.openClProbeOk)
+            assertTrue(result.hexagonProbeOk)
+            assertFalse(result.hexagonRequiresCleanEnv)
+            assertTrue(mgr.capabilities.value.isProbed)
+            assertTrue(result.linkerProbeSummary.contains("sys+vendor:/system/lib64,/vendor/lib64"))
+        } finally {
+            shimDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun probeWithRunner_followsTransitiveMissingLibsInShim() {
+        val shimDir = Files.createTempDirectory("expressllama-shim-hops").toFile()
+        try {
+            val linked = mutableSetOf<String>()
+            val mgr = LlamaServerProcessManager()
+            val result = mgr.probeWithRunner(
+                engine = snapdragonEngine,
+                baseProfile = tb322fcAndroid17,
+                shimDir = shimDir,
+                fileExists = { p -> p == "/vendor/lib64/libOpenCL.so" || p == "/vendor/lib64/libCB.so" },
+                dirExists = { d -> d == "/system/lib64" || d == "/vendor/lib64" },
+                createSymlink = { target, _ ->
+                    linked += File(target).name
+                    true
+                },
+                runQuick = { env, args ->
+                    val ld = env["LD_LIBRARY_PATH"].orEmpty()
+                    if (args.contentEquals(arrayOf("--help"))) {
+                        "--load-mode --fit"
+                    } else if (ld == snapdragonEngine.nativeLibDir) {
+                        missingOpenClError
+                    } else if ("libCB.so" !in linked) {
+                        """CANNOT LINK EXECUTABLE "libllama_server.so": library "libCB.so" not found: needed by libOpenCL.so"""
+                    } else {
+                        "Available devices:\n  HTP0: Hexagon v79\n  GPUOpenCL: Adreno (TM) 830"
+                    }
+                },
+            )
+
+            assertEquals(setOf("libOpenCL.so", "libCB.so"), linked)
+            assertEquals(listOf(shimDir.absolutePath), result.extraLibDirs)
+            assertTrue(result.openClProbeOk)
+            assertTrue(result.hexagonProbeOk)
+        } finally {
+            shimDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun probeWithRunner_usesPreloadFallbackOnlyAfterShimAndSysVendorFail() {
+        val shimDir = Files.createTempDirectory("expressllama-shim-preload").toFile()
+        try {
+            val mgr = LlamaServerProcessManager()
+            val result = mgr.probeWithRunner(
+                engine = snapdragonEngine,
+                baseProfile = tb322fcAndroid17,
+                shimDir = shimDir,
+                fileExists = { p -> p == "/vendor/lib64/libOpenCL.so" || p == "/system/lib64/libc++.so" },
+                dirExists = { d -> d == "/system/lib64" || d == "/vendor/lib64" },
+                createSymlink = { _, _ -> true },
+                runQuick = { env, args ->
+                    val ld = env["LD_LIBRARY_PATH"].orEmpty()
+                    val preload = env["LD_PRELOAD"].orEmpty()
+                    if (args.contentEquals(arrayOf("--help"))) {
+                        "--load-mode --fit"
+                    } else if (ld == "${snapdragonEngine.nativeLibDir}:/vendor/lib64" && preload == "/system/lib64/libc++.so") {
+                        "Available devices:\n  GPUOpenCL: Adreno (TM) 830"
+                    } else if (ld == snapdragonEngine.nativeLibDir) {
+                        missingOpenClError
+                    } else {
+                        android17LibLogHashError
+                    }
+                },
+            )
+
+            assertEquals(listOf("/vendor/lib64"), result.extraLibDirs)
+            assertEquals(mapOf("LD_PRELOAD" to "/system/lib64/libc++.so"), result.extraEnv)
+            assertTrue(result.openClProbeOk)
+            assertFalse(result.hexagonProbeOk)
+            assertTrue(result.linkerProbeSummary.contains("vendor+preload"))
+        } finally {
+            shimDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun probeWithRunner_doesNotCommitBrokenExtraLibDirsWhenAllStrategiesFail() {
+        val shimDir = Files.createTempDirectory("expressllama-shim-fail").toFile()
+        try {
+            var helpCalled = false
+            val mgr = LlamaServerProcessManager()
+            val result = mgr.probeWithRunner(
+                engine = snapdragonEngine,
+                baseProfile = tb322fcAndroid17,
+                shimDir = shimDir,
+                fileExists = { p -> p == "/vendor/lib64/libOpenCL.so" || p == "/system/lib64/libc++.so" },
+                dirExists = { d -> d == "/system/lib64" || d == "/vendor/lib64" },
+                createSymlink = { _, _ -> true },
+                runQuick = { _, args ->
+                    if (args.contentEquals(arrayOf("--help"))) {
+                        helpCalled = true
+                        ""
+                    } else if (args.contentEquals(arrayOf("--list-devices"))) {
+                        android17LibLogHashError
+                    } else {
+                        ""
+                    }
+                },
+            )
+
+            assertTrue(result.extraLibDirs.isEmpty())
+            assertTrue(result.hexagonExtraLibDirs.isEmpty())
+            assertTrue(result.extraEnv.isEmpty())
+            assertFalse(result.openClProbeOk)
+            assertFalse(result.hexagonProbeOk)
+            assertFalse(result.vulkanProbeOk)
+            assertFalse(helpCalled)
+            assertTrue(result.linkerProbeSummary.startsWith("failed("))
+        } finally {
+            shimDir.deleteRecursively()
+        }
     }
 
     @Test

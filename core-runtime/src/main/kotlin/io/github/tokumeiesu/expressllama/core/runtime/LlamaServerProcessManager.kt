@@ -21,6 +21,8 @@ import okhttp3.Request
 import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
+import java.nio.file.Files
+import java.nio.file.Paths
 import java.util.concurrent.TimeUnit
 
 enum class FailureKind {
@@ -39,19 +41,28 @@ enum class FailureKind {
  * Avoids hardcoding specific vendor library names so future llama.cpp backends self-heal too.
  */
 object DynamicLinkerResolver {
-    val STANDARD_VENDOR_LIB_DIRS = listOf(
+    val SYSTEM_LIB_DIRS = listOf(
+        "/system/lib64",
+        "/system_ext/lib64",
+    )
+
+    val VENDOR_LIB_DIRS = listOf(
         "/vendor/lib64",
         "/system/vendor/lib64",
         "/odm/lib64",
         "/vendor/lib64/egl",
-        "/system/lib64",
     )
+
+    val STANDARD_VENDOR_LIB_DIRS = VENDOR_LIB_DIRS + listOf("/system/lib64")
+
+    const val SYSTEM_LIBCXX_PATH = "/system/lib64/libc++.so"
 
     private val MISSING_LIB_REGEX = Regex("""library\s+"([^"]+)"\s+not found""", RegexOption.IGNORE_CASE)
 
     fun isLinkerFailure(text: String): Boolean =
         text.contains("CANNOT LINK EXECUTABLE", ignoreCase = true) ||
             MISSING_LIB_REGEX.containsMatchIn(text) ||
+            text.contains("cannot locate symbol", ignoreCase = true) ||
             text.contains("dlopen failed", ignoreCase = true)
 
     fun parseMissingLibraries(output: String): List<String> =
@@ -60,6 +71,26 @@ object DynamicLinkerResolver {
             .filter { it.isNotEmpty() }
             .distinct()
             .toList()
+
+    fun isSafeLibraryName(name: String): Boolean =
+        name.isNotBlank() &&
+            !name.contains('/') &&
+            !name.contains('\\') &&
+            !name.contains("..") &&
+            name != "."
+
+    fun findLibraryPath(
+        libName: String,
+        searchDirs: List<String> = VENDOR_LIB_DIRS + SYSTEM_LIB_DIRS,
+        fileExists: (String) -> Boolean = { File(it).isFile },
+    ): String? {
+        if (!isSafeLibraryName(libName)) return null
+        for (dir in searchDirs) {
+            val candidate = "${dir.trimEnd('/')}/$libName"
+            if (fileExists(candidate)) return candidate
+        }
+        return null
+    }
 
     fun resolveVendorDirsFor(
         missingLibs: List<String>,
@@ -78,6 +109,58 @@ object DynamicLinkerResolver {
         }
         return found.toList()
     }
+
+    /**
+     * Prepends existing system library directories before vendor directories so older vendor copies
+     * (e.g. /vendor/lib64/libc++.so on Treble/GRF Android 17 devices) never shadow platform libraries
+     * required by /system/lib64/liblog.so or other system libraries.
+     */
+    fun withSystemDirsFirst(
+        vendorDirs: List<String>,
+        dirExists: (String) -> Boolean = { File(it).isDirectory },
+    ): List<String> = (SYSTEM_LIB_DIRS.filter(dirExists) + vendorDirs.filter { it.isNotBlank() }).distinct()
+
+    fun resolvePreloadLibCxx(fileExists: (String) -> Boolean = { File(it).isFile }): String? =
+        SYSTEM_LIBCXX_PATH.takeIf(fileExists)
+
+    fun clearShimDir(shimDir: File) {
+        runCatching {
+            if (shimDir.exists()) {
+                shimDir.listFiles()?.forEach { runCatching { it.delete() } }
+            }
+            shimDir.mkdirs()
+        }
+    }
+
+    fun populateShimDir(
+        shimDir: File,
+        missingLibs: List<String>,
+        alreadyLinked: Set<String> = emptySet(),
+        searchDirs: List<String> = VENDOR_LIB_DIRS + SYSTEM_LIB_DIRS,
+        fileExists: (String) -> Boolean = { File(it).isFile },
+        createSymlink: (target: String, linkPath: String) -> Boolean = ::defaultCreateSymlink,
+    ): List<String> {
+        if (!runCatching { shimDir.mkdirs(); shimDir.isDirectory }.getOrDefault(false)) return emptyList()
+        val added = mutableListOf<String>()
+        for (lib in missingLibs) {
+            if (lib in alreadyLinked || !isSafeLibraryName(lib)) continue
+            val target = findLibraryPath(lib, searchDirs, fileExists) ?: continue
+            val linkFile = File(shimDir, lib)
+            if (createSymlink(target, linkFile.absolutePath)) {
+                added += lib
+            }
+        }
+        return added
+    }
+
+    internal fun defaultCreateSymlink(target: String, linkPath: String): Boolean = runCatching {
+        val link = Paths.get(linkPath)
+        if (Files.exists(link, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            Files.delete(link)
+        }
+        Files.createSymbolicLink(link, Paths.get(target))
+        true
+    }.getOrDefault(false)
 }
 
 /**
@@ -184,7 +267,8 @@ object FailureClassifier {
     fun extractConciseError(logs: List<String>): String? {
         val errorLines = logs.filter { line ->
             val l = line.lowercase()
-            l.contains("cannot link executable") || l.contains("not found") ||
+            l.contains("cannot link executable") || l.contains("cannot locate symbol") ||
+                l.contains("not found") ||
                 l.contains("error") || l.contains("err ") || l.contains("failed") ||
                 l.contains("exception") || l.contains("abort") || l.contains("cannot ") ||
                 l.contains("invalid argument") || l.contains("no such file") ||
@@ -289,102 +373,304 @@ class LlamaServerProcessManager(
     }
 
     /**
-     * Dual-pass silent probe:
-     * 1) Runs with clean LD_LIBRARY_PATH (engine nativeLibDir only) to preserve Hexagon FastRPC HAL fallback (llama.cpp#27677).
-     * 2) If bionic reports missing DT_NEEDED libraries (e.g. libOpenCL.so on Android 16/17), dynamically discovers
-     *    the vendor/system library directories that provide them and re-probes cleanly without hardcoding library names.
+     * Multi-strategy silent probe that handles Android bionic namespace isolation and
+     * Treble/GRF platform-vs-vendor ABI mismatches (e.g. Android 17 /system/lib64/liblog.so
+     * requiring _ZNSt3__113__hash_memoryEPKvm shadowed by older /vendor/lib64/libc++.so):
+     * 1) Clean LD_LIBRARY_PATH (engine nativeLibDir only) to preserve Hexagon FastRPC HAL fallback (llama.cpp#27677).
+     * 2) On missing DT_NEEDED libs, surgical symlink shim dir (only the missing libraries, no /vendor/lib64 on LD_LIBRARY_PATH).
+     * 3) System-first + vendor LD_LIBRARY_PATH (/system/lib64:/system_ext/lib64:/vendor/lib64) so vendor libs never shadow system libs.
+     * 4) Vendor LD_LIBRARY_PATH + LD_PRELOAD=/system/lib64/libc++.so as last-resort fallback.
+     * Never commits a failing linker configuration to HardwareProfile.
      */
-    suspend fun silentProbe(engine: InstalledEngine, baseProfile: HardwareProfile): HardwareProfile =
-        withContext(Dispatchers.IO) {
-            fun makeEnv(extraDirs: List<String>): Map<String, String> = buildMap {
-                val dirs = (listOf(engine.nativeLibDir) + extraDirs).distinct()
-                put("LD_LIBRARY_PATH", dirs.joinToString(":"))
-                if (engine.availableHtpArches.isNotEmpty()) {
-                    put("ADSP_LIBRARY_PATH", engine.nativeLibDir)
-                    put("GGML_HEXAGON_LIBHTP_DIR", engine.nativeLibDir)
-                    put("GGML_HEXAGON_DEVICES", "HTP0:0")
+    suspend fun silentProbe(
+        engine: InstalledEngine,
+        baseProfile: HardwareProfile,
+        shimDir: File? = null,
+    ): HardwareProfile = withContext(Dispatchers.IO) {
+        fun runQuick(envMap: Map<String, String>, args: Array<out String>): String = runCatching {
+            val pb = ProcessBuilder(listOf(engine.serverBinary.absolutePath) + args)
+            pb.redirectErrorStream(true)
+            pb.environment().putAll(envMap)
+            val proc = pb.start()
+            val outBuf = StringBuilder()
+            val reader = Thread {
+                runCatching {
+                    BufferedReader(InputStreamReader(proc.inputStream)).useLines { lines ->
+                        lines.forEach { line ->
+                            if (outBuf.length < 256_000) outBuf.appendLine(line)
+                        }
+                    }
+                }
+            }.apply { isDaemon = true; start() }
+            val finished = proc.waitFor(10, TimeUnit.SECONDS)
+            if (!finished) {
+                proc.destroyForcibly()
+                outBuf.appendLine("[probe timeout after 10s]")
+            }
+            reader.join(500)
+            outBuf.toString()
+        }.getOrElse { "[probe error: ${it.message}]" }
+
+        probeWithRunner(
+            engine = engine,
+            baseProfile = baseProfile,
+            shimDir = shimDir,
+            runQuick = ::runQuick,
+        )
+    }
+
+    internal data class ProbeCandidate(
+        val label: String,
+        val extraDirs: List<String>,
+        val extraEnv: Map<String, String>,
+        val env: Map<String, String>,
+        val parsed: ParsedDeviceProbe,
+        val output: String,
+    ) {
+        val htpOk: Boolean get() = !parsed.linkFailed && parsed.hasHtp && !parsed.hexFailed
+        val openClOk: Boolean get() = !parsed.linkFailed && parsed.hasOpenCl
+        val vulkanOk: Boolean get() = !parsed.linkFailed && parsed.hasVulkan
+    }
+
+    internal fun probeWithRunner(
+        engine: InstalledEngine,
+        baseProfile: HardwareProfile,
+        shimDir: File? = null,
+        runQuick: (envMap: Map<String, String>, args: Array<out String>) -> String,
+        fileExists: (String) -> Boolean = { File(it).isFile },
+        dirExists: (String) -> Boolean = { File(it).isDirectory },
+        createSymlink: (target: String, linkPath: String) -> Boolean = DynamicLinkerResolver::defaultCreateSymlink,
+    ): HardwareProfile {
+        fun makeEnv(extraDirs: List<String>, extraEnv: Map<String, String> = emptyMap()): Map<String, String> = buildMap {
+            val dirs = (listOf(engine.nativeLibDir) + extraDirs).distinct()
+            put("LD_LIBRARY_PATH", dirs.joinToString(":"))
+            if (engine.availableHtpArches.isNotEmpty()) {
+                put("ADSP_LIBRARY_PATH", engine.nativeLibDir)
+                put("GGML_HEXAGON_LIBHTP_DIR", engine.nativeLibDir)
+                put("GGML_HEXAGON_DEVICES", "HTP0:0")
+            }
+            extraEnv.forEach { (k, v) -> if (k.isNotBlank() && v.isNotBlank()) put(k, v) }
+        }
+
+        fun tryShim(
+            initialMissing: List<String>,
+            searchDirs: List<String>,
+            logBuf: StringBuilder,
+        ): ProbeCandidate? {
+            if (shimDir == null || initialMissing.isEmpty()) return null
+            DynamicLinkerResolver.clearShimDir(shimDir)
+            val linked = linkedSetOf<String>()
+            var pending = initialMissing
+            var lastCandidate: ProbeCandidate? = null
+
+            for (hop in 0 until 6) {
+                val added = DynamicLinkerResolver.populateShimDir(
+                    shimDir = shimDir,
+                    missingLibs = pending,
+                    alreadyLinked = linked,
+                    searchDirs = searchDirs,
+                    fileExists = fileExists,
+                    createSymlink = createSymlink,
+                )
+                if (added.isEmpty()) break
+                linked.addAll(added)
+
+                val shimDirs = listOf(shimDir.absolutePath)
+                val shimEnv = makeEnv(shimDirs)
+                val shimOut = runQuick(shimEnv, arrayOf("--list-devices"))
+                val parsed = parseDeviceProbeOutput(shimOut, baseProfile.htpArch)
+                val label = "shim:${linked.joinToString(",")}"
+                val snipLimit = if (parsed.linkFailed) 650 else 900
+                logBuf.appendLine("\n[$label]")
+                logBuf.appendLine(shimOut.trim().take(snipLimit))
+                lastCandidate = ProbeCandidate(label, shimDirs, emptyMap(), shimEnv, parsed, shimOut)
+
+                if (!parsed.linkFailed) return lastCandidate
+                val nextMissing = DynamicLinkerResolver.parseMissingLibraries(shimOut)
+                    .filterNot { it in linked }
+                if (nextMissing.isEmpty()) return lastCandidate
+                pending = nextMissing
+            }
+            return lastCandidate
+        }
+
+        fun trySysVendor(
+            initialVendorDirs: List<String>,
+            logBuf: StringBuilder,
+        ): ProbeCandidate? {
+            val existingSystemDirs = DynamicLinkerResolver.SYSTEM_LIB_DIRS.filter(dirExists)
+            var currentVendorDirs = initialVendorDirs.filter { it.isNotBlank() && it !in existingSystemDirs }
+            var lastCandidate: ProbeCandidate? = null
+
+            for (hop in 0 until 2) {
+                val orderedDirs = DynamicLinkerResolver.withSystemDirsFirst(currentVendorDirs, dirExists)
+                if (orderedDirs.isEmpty()) return lastCandidate
+                val env = makeEnv(orderedDirs)
+                val out = runQuick(env, arrayOf("--list-devices"))
+                val parsed = parseDeviceProbeOutput(out, baseProfile.htpArch)
+                val label = "sys+vendor:${orderedDirs.joinToString(",")}"
+                val snipLimit = if (parsed.linkFailed) 650 else 900
+                logBuf.appendLine("\n[$label]")
+                logBuf.appendLine(out.trim().take(snipLimit))
+                lastCandidate = ProbeCandidate(label, orderedDirs, emptyMap(), env, parsed, out)
+
+                if (!parsed.linkFailed) return lastCandidate
+                val nextMissing = DynamicLinkerResolver.parseMissingLibraries(out)
+                val extraDirs = DynamicLinkerResolver.resolveVendorDirsFor(
+                    missingLibs = nextMissing,
+                    searchDirs = DynamicLinkerResolver.VENDOR_LIB_DIRS,
+                    fileExists = fileExists,
+                ).filterNot { it in orderedDirs }
+                if (extraDirs.isEmpty()) return lastCandidate
+                currentVendorDirs = (currentVendorDirs + extraDirs).distinct()
+            }
+            return lastCandidate
+        }
+
+        fun tryVendorWithPreload(
+            vendorDirs: List<String>,
+            logBuf: StringBuilder,
+        ): ProbeCandidate? {
+            val preloadPath = DynamicLinkerResolver.resolvePreloadLibCxx(fileExists) ?: return null
+            if (vendorDirs.isEmpty()) return null
+            val extraEnv = mapOf("LD_PRELOAD" to preloadPath)
+            val env = makeEnv(vendorDirs, extraEnv)
+            val out = runQuick(env, arrayOf("--list-devices"))
+            val parsed = parseDeviceProbeOutput(out, baseProfile.htpArch)
+            val label = "vendor+preload:${vendorDirs.joinToString(",")}"
+            val snipLimit = if (parsed.linkFailed) 650 else 900
+            logBuf.appendLine("\n[$label]")
+            logBuf.appendLine(out.trim().take(snipLimit))
+            return ProbeCandidate(label, vendorDirs, extraEnv, env, parsed, out)
+        }
+
+        return runCatching {
+            val cleanEnv = makeEnv(emptyList())
+            val probeOut = runQuick(cleanEnv, arrayOf("--list-devices"))
+            val parsedClean = parseDeviceProbeOutput(probeOut, baseProfile.htpArch)
+            val combinedLog = StringBuilder("[clean]\n").appendLine(probeOut.trim().take(if (parsedClean.linkFailed) 650 else 1200))
+
+            var chosenEnv: Map<String, String>? = null
+            var extraLibDirs = emptyList<String>()
+            var hexagonExtraLibDirs = emptyList<String>()
+            var extraEnv = emptyMap<String, String>()
+            var htpFinalOk = false
+            var openClFinalOk = false
+            var vulkanFinalOk = false
+            var detectedArch = parsedClean.htpArch
+            var summary = "clean"
+            var vulkanErrorSeen = probeOut.contains("VK_ERROR")
+
+            val htpCleanOk = !parsedClean.linkFailed && parsedClean.hasHtp && !parsedClean.hexFailed
+
+            if (!parsedClean.linkFailed) {
+                chosenEnv = cleanEnv
+                htpFinalOk = htpCleanOk
+                openClFinalOk = parsedClean.hasOpenCl
+                vulkanFinalOk = parsedClean.hasVulkan
+
+                if (!parsedClean.hasOpenCl && baseProfile.isSnapdragon) {
+                    // Some Snapdragon builds softly skip OpenCL when vendor libOpenCL.so is unreachable.
+                    val openClLibs = listOf("libOpenCL.so")
+                    val openClDirs = DynamicLinkerResolver.resolveVendorDirsFor(
+                        missingLibs = openClLibs,
+                        searchDirs = DynamicLinkerResolver.VENDOR_LIB_DIRS,
+                        fileExists = fileExists,
+                    )
+                    val shimCand = tryShim(
+                        initialMissing = openClLibs,
+                        searchDirs = DynamicLinkerResolver.VENDOR_LIB_DIRS + DynamicLinkerResolver.SYSTEM_LIB_DIRS,
+                        logBuf = combinedLog,
+                    )
+                    val workingSoftCand = if (shimCand != null && shimCand.openClOk) {
+                        shimCand
+                    } else if (openClDirs.isNotEmpty()) {
+                        trySysVendor(openClDirs, combinedLog)?.takeIf { it.openClOk }
+                    } else {
+                        null
+                    }
+                    if (workingSoftCand != null) {
+                        extraLibDirs = workingSoftCand.extraDirs
+                        extraEnv = workingSoftCand.extraEnv
+                        openClFinalOk = true
+                        htpFinalOk = htpCleanOk || workingSoftCand.htpOk
+                        vulkanFinalOk = vulkanFinalOk || workingSoftCand.vulkanOk
+                        detectedArch = detectedArch ?: workingSoftCand.parsed.htpArch
+                        vulkanErrorSeen = vulkanErrorSeen && workingSoftCand.output.contains("VK_ERROR")
+                        summary = "clean(HTP=$htpCleanOk)+${workingSoftCand.label}(OpenCL=true)"
+                    }
+                }
+            } else {
+                val missing = DynamicLinkerResolver.parseMissingLibraries(probeOut)
+                val resolvedVendorDirs = DynamicLinkerResolver.resolveVendorDirsFor(
+                    missingLibs = missing,
+                    searchDirs = DynamicLinkerResolver.VENDOR_LIB_DIRS,
+                    fileExists = fileExists,
+                )
+                val vendorDirs = if (resolvedVendorDirs.isNotEmpty()) {
+                    resolvedVendorDirs
+                } else {
+                    DynamicLinkerResolver.VENDOR_LIB_DIRS.filter(dirExists)
+                }
+
+                val working = mutableListOf<ProbeCandidate>()
+                val shimCand = tryShim(
+                    initialMissing = missing,
+                    searchDirs = DynamicLinkerResolver.VENDOR_LIB_DIRS + DynamicLinkerResolver.SYSTEM_LIB_DIRS,
+                    logBuf = combinedLog,
+                )
+                if (shimCand != null && !shimCand.parsed.linkFailed) {
+                    working += shimCand
+                }
+
+                val needMoreBackends = working.isEmpty() ||
+                    (baseProfile.isSnapdragon && !(working.any { it.openClOk } && working.any { it.htpOk }))
+                if (needMoreBackends && vendorDirs.isNotEmpty()) {
+                    val sysVendorCand = trySysVendor(vendorDirs, combinedLog)
+                    if (sysVendorCand != null && !sysVendorCand.parsed.linkFailed) {
+                        working += sysVendorCand
+                    }
+                }
+
+                if (working.isEmpty() && vendorDirs.isNotEmpty()) {
+                    val preloadCand = tryVendorWithPreload(vendorDirs, combinedLog)
+                    if (preloadCand != null && !preloadCand.parsed.linkFailed) {
+                        working += preloadCand
+                    }
+                }
+
+                if (working.isNotEmpty()) {
+                    val bestGeneral = working.firstOrNull { it.openClOk }
+                        ?: working.firstOrNull { it.vulkanOk }
+                        ?: working.firstOrNull { it.htpOk }
+                        ?: working.first()
+                    val bestHtp = working.firstOrNull { it.htpOk }
+
+                    chosenEnv = bestGeneral.env
+                    extraLibDirs = bestGeneral.extraDirs
+                    extraEnv = bestGeneral.extraEnv
+                    if (bestHtp != null && bestHtp.extraDirs != bestGeneral.extraDirs) {
+                        hexagonExtraLibDirs = bestHtp.extraDirs
+                    }
+                    htpFinalOk = bestHtp != null
+                    openClFinalOk = working.any { it.openClOk }
+                    vulkanFinalOk = working.any { it.vulkanOk }
+                    detectedArch = bestHtp?.parsed?.htpArch ?: bestGeneral.parsed.htpArch ?: detectedArch
+                    vulkanErrorSeen = bestGeneral.output.contains("VK_ERROR") &&
+                        working.none { it.vulkanOk && !it.output.contains("VK_ERROR") }
+
+                    val hexNote = if (hexagonExtraLibDirs.isNotEmpty()) " htp=${bestHtp!!.label}" else ""
+                    summary = "missing=${missing.joinToString(",")} -> ${bestGeneral.label}$hexNote"
+                } else {
+                    summary = "failed(missing=${missing.joinToString(",")})"
                 }
             }
 
-            fun runQuick(envMap: Map<String, String>, vararg args: String): String = runCatching {
-                val pb = ProcessBuilder(listOf(engine.serverBinary.absolutePath) + args)
-                pb.redirectErrorStream(true)
-                pb.environment().putAll(envMap)
-                val proc = pb.start()
-                val outBuf = StringBuilder()
-                val reader = Thread {
-                    runCatching {
-                        BufferedReader(InputStreamReader(proc.inputStream)).useLines { lines ->
-                            lines.forEach { line ->
-                                if (outBuf.length < 256_000) outBuf.appendLine(line)
-                            }
-                        }
-                    }
-                }.apply { isDaemon = true; start() }
-                val finished = proc.waitFor(10, TimeUnit.SECONDS)
-                if (!finished) {
-                    proc.destroyForcibly()
-                    outBuf.appendLine("[probe timeout after 10s]")
-                }
-                reader.join(500)
-                outBuf.toString()
-            }.getOrElse { "[probe error: ${it.message}]" }
+            _lastProbeOutput.value = combinedLog.toString().trim().take(4000)
 
-            runCatching {
-                val cleanEnv = makeEnv(emptyList())
-                var probeOut = runQuick(cleanEnv, "--list-devices")
-                var parsedClean = parseDeviceProbeOutput(probeOut, baseProfile.htpArch)
-                var chosenEnv = cleanEnv
-                var extraLibDirs = emptyList<String>()
-                var summary = "clean"
-                val combinedLog = StringBuilder("[clean]\n").appendLine(probeOut.trim().take(1800))
-
-                var parsedFinal = parsedClean
-
-                if (parsedClean.linkFailed) {
-                    val missing = DynamicLinkerResolver.parseMissingLibraries(probeOut)
-                    val resolvedDirs = DynamicLinkerResolver.resolveVendorDirsFor(missing)
-                    val fallbackDirs = if (resolvedDirs.isNotEmpty()) {
-                        resolvedDirs
-                    } else {
-                        DynamicLinkerResolver.STANDARD_VENDOR_LIB_DIRS.filter { File(it).isDirectory }
-                    }
-                    if (fallbackDirs.isNotEmpty()) {
-                        val vendorEnv = makeEnv(fallbackDirs)
-                        val retryOut = runQuick(vendorEnv, "--list-devices")
-                        val parsedRetry = parseDeviceProbeOutput(retryOut, baseProfile.htpArch)
-                        combinedLog.appendLine("\n[vendor:${fallbackDirs.joinToString(",")}]")
-                        combinedLog.appendLine(retryOut.trim().take(1800))
-                        extraLibDirs = fallbackDirs
-                        chosenEnv = vendorEnv
-                        parsedFinal = parsedRetry
-                        summary = "missing=${missing.joinToString(",")} -> added=${fallbackDirs.joinToString(",")}"
-                    }
-                } else if (!parsedClean.hasOpenCl && baseProfile.isSnapdragon) {
-                    // Some Snapdragon builds softly skip OpenCL when vendor libOpenCL.so is unreachable.
-                    val openClDirs = DynamicLinkerResolver.resolveVendorDirsFor(listOf("libOpenCL.so"))
-                    if (openClDirs.isNotEmpty()) {
-                        val vendorEnv = makeEnv(openClDirs)
-                        val retryOut = runQuick(vendorEnv, "--list-devices")
-                        val parsedRetry = parseDeviceProbeOutput(retryOut, baseProfile.htpArch)
-                        if (parsedRetry.hasOpenCl) {
-                            combinedLog.appendLine("\n[opencl-vendor:${openClDirs.joinToString(",")}]")
-                            combinedLog.appendLine(retryOut.trim().take(1200))
-                            extraLibDirs = openClDirs
-                            parsedFinal = parsedClean.copy(
-                                hasOpenCl = true,
-                                hasHtp = parsedClean.hasHtp || parsedRetry.hasHtp,
-                                hexFailed = if (parsedClean.hasHtp) parsedClean.hexFailed else parsedRetry.hexFailed,
-                            )
-                            summary = "clean(HTP=${parsedClean.hasHtp})+vendor(OpenCL=true)"
-                        }
-                    }
-                }
-
-                _lastProbeOutput.value = combinedLog.toString().trim().take(4000)
-
-                // Run --help using the working linker environment so EngineCapabilities always populates!
-                val helpOut = runQuick(chosenEnv, "--help")
+            // Run --help using a working linker environment so EngineCapabilities always populates.
+            if (chosenEnv != null) {
+                val helpOut = runQuick(chosenEnv, arrayOf("--help"))
                 if (helpOut.isNotBlank() && !helpOut.startsWith("[probe error") && !DynamicLinkerResolver.isLinkerFailure(helpOut)) {
                     val parsedHelp = EngineCapabilities.parseHelpOutput(helpOut, engine.llamaBuild)
                     val cur = _capabilities.value
@@ -397,21 +683,21 @@ class LlamaServerProcessManager(
                         probedAtBuild = engine.llamaBuild,
                     )
                 }
+            }
 
-                val htpCleanOk = parsedClean.hasHtp && !parsedClean.hexFailed
-                val htpFinalOk = htpCleanOk || (parsedFinal.hasHtp && !parsedFinal.hexFailed)
-                baseProfile.copy(
-                    htpArch = parsedFinal.htpArch ?: parsedClean.htpArch ?: baseProfile.htpArch,
-                    hexagonProbeOk = htpFinalOk,
-                    openClProbeOk = parsedFinal.hasOpenCl,
-                    vulkanProbeOk = (parsedFinal.hasVulkan || parsedClean.hasVulkan) &&
-                        (baseProfile.isMaliOrNonQualcommGpu || !probeOut.contains("VK_ERROR")),
-                    extraLibDirs = extraLibDirs,
-                    hexagonRequiresCleanEnv = htpCleanOk && extraLibDirs.isNotEmpty(),
-                    linkerProbeSummary = summary,
-                )
-            }.getOrDefault(baseProfile)
-        }
+            baseProfile.copy(
+                htpArch = detectedArch ?: baseProfile.htpArch,
+                hexagonProbeOk = htpFinalOk,
+                openClProbeOk = openClFinalOk,
+                vulkanProbeOk = vulkanFinalOk && (baseProfile.isMaliOrNonQualcommGpu || !vulkanErrorSeen),
+                extraLibDirs = extraLibDirs,
+                hexagonExtraLibDirs = hexagonExtraLibDirs,
+                extraEnv = extraEnv,
+                hexagonRequiresCleanEnv = htpCleanOk && extraLibDirs.isNotEmpty(),
+                linkerProbeSummary = summary,
+            )
+        }.getOrDefault(baseProfile)
+    }
 
     suspend fun start(
         engine: InstalledEngine,

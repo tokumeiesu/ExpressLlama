@@ -459,6 +459,10 @@ data class HardwareProfile(
     val vulkanCoopmatDisabled: Boolean = false,
     /** Vendor/system library dirs dynamically discovered when a plugin hits missing DT_NEEDED libraries. */
     val extraLibDirs: List<String> = emptyList(),
+    /** Optional cleaner library dirs specifically for Hexagon HTP (e.g. symlink shim without /vendor/lib64) when clean env failed to link. */
+    val hexagonExtraLibDirs: List<String> = emptyList(),
+    /** Optional extra linker environment variables (e.g. LD_PRELOAD=/system/lib64/libc++.so) when system-first search alone cannot link. */
+    val extraEnv: Map<String, String> = emptyMap(),
     /** True when Hexagon NPU succeeded without vendor library dirs on LD_LIBRARY_PATH (per llama.cpp#27677). */
     val hexagonRequiresCleanEnv: Boolean = false,
     val linkerProbeSummary: String = "",

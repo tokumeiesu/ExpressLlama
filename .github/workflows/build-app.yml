@@ -46,7 +46,7 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/app-v* ]]; then
             GRADLE_PROPS+=("-PappVersionName=${GITHUB_REF_NAME#app-v}")
           fi
-          ./gradlew :core-model:test :core-hf:test :app:assembleRelease "${GRADLE_PROPS[@]}" --no-daemon
+          ./gradlew :core-model:test :core-hf:test :core-runtime:testDebugUnitTest :app:assembleRelease "${GRADLE_PROPS[@]}" --no-daemon
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4

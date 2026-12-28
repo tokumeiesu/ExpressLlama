@@ -315,7 +315,7 @@ class MainViewModel @Inject constructor(
                 }
             }
             _hardware.value = if (preferred != null) {
-                processManager.silentProbe(preferred, base)
+                processManager.silentProbe(preferred, base, shimDir = linkerShimDir())
             } else {
                 base
             }
@@ -368,6 +368,9 @@ class MainViewModel @Inject constructor(
 
     private fun openClCacheDir(): String =
         File(context.cacheDir, "opencl-cache").apply { mkdirs() }.absolutePath
+
+    private fun linkerShimDir(): File =
+        File(context.noBackupFilesDir, "linker-shim").apply { mkdirs() }
 
     fun previewConfigFor(model: ModelAsset): ResolvedLaunchConfig? {
         val engine = pickEngineForDevice() ?: return null
@@ -457,8 +460,8 @@ class MainViewModel @Inject constructor(
                 if (kind == FailureKind.LINKER_ERROR) {
                     if (attempt == 0) {
                         val base = hardwareDetector.detectBaseProfile()
-                        _hardware.value = processManager.silentProbe(engine, base)
-                        if (_hardware.value.extraLibDirs.isNotEmpty()) {
+                        _hardware.value = processManager.silentProbe(engine, base, shimDir = linkerShimDir())
+                        if (_hardware.value.extraLibDirs.isNotEmpty() || _hardware.value.hexagonExtraLibDirs.isNotEmpty()) {
                             continue
                         }
                     }
@@ -1114,11 +1117,11 @@ class MainViewModel @Inject constructor(
             appendLine("GPU: ${hw.gpuVendor} / ${hw.gpuName}")
             appendLine("RAM: total=${formatBytes(hw.totalRamBytes)} avail=${formatBytes(hw.availableRamBytes)} cores=${hw.cpuCores}")
             appendLine("Probe: HTP=${hw.hexagonProbeOk}(${hw.htpArch ?: "-"}) OpenCL=${hw.openClProbeOk} Vulkan=${hw.vulkanProbeOk} coopmatDisabled=${hw.vulkanCoopmatDisabled}")
-            appendLine("Linker: summary=${hw.linkerProbeSummary.ifBlank { "-" }} extraLibDirs=${hw.extraLibDirs.joinToString(",")} hexCleanEnv=${hw.hexagonRequiresCleanEnv}")
+            appendLine("Linker: summary=${hw.linkerProbeSummary.ifBlank { "-" }} extraLibDirs=${hw.extraLibDirs.joinToString(",")} hexExtraLibDirs=${hw.hexagonExtraLibDirs.joinToString(",")} extraEnv=${hw.extraEnv.keys.joinToString(",")} hexCleanEnv=${hw.hexagonRequiresCleanEnv}")
             val probeOut = processManager.lastProbeOutput.value
             if (probeOut.isNotBlank()) {
                 appendLine("--- --list-devices probe output ---")
-                appendLine(probeOut.take(2200))
+                appendLine(probeOut.take(3000))
             }
             appendLine("Installed Engines:")
             if (engs.isEmpty()) {
@@ -1149,7 +1152,7 @@ class MainViewModel @Inject constructor(
                         val keyIdx = indexOf("--api-key")
                         if (keyIdx >= 0 && keyIdx + 1 < size) this[keyIdx + 1] = "[REDACTED]"
                     }
-                    appendLine("Failed Config: backend=${c.backend}, device=${c.deviceArg}, fitAuto=${c.fitAuto}, load=${c.loadMode}, lazy=${c.lazyMode}, envKeys=${c.env.keys.joinToString(",")}")
+                    appendLine("Failed Config: backend=${c.backend}, device=${c.deviceArg}, fitAuto=${c.fitAuto}, load=${c.loadMode}, lazy=${c.lazyMode}, envKeys=${c.env.keys.joinToString(",")}, ldPath=${c.env["LD_LIBRARY_PATH"] ?: "-"}")
                     appendLine("Failed Args: ${redactedArgs.joinToString(" ")}")
                 }
             }

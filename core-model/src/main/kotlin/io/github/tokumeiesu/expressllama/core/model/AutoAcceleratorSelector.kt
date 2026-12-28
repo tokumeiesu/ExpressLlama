@@ -405,14 +405,25 @@ object AutoAcceleratorSelector {
         forceAdrenoLargeBuffer: Boolean,
     ): Map<String, String> = buildMap {
         // Keep LD_LIBRARY_PATH clean when Hexagon works without vendor dirs (per llama.cpp#27677),
-        // but append dynamically discovered vendor/system dirs when bionic reports missing DT_NEEDED libs (e.g. libOpenCL.so).
+        // prefer shim/clean dirs for Hexagon when recorded, and use dynamically resolved dirs
+        // (system-first or symlink shim) when bionic reports missing DT_NEEDED libs (e.g. libOpenCL.so).
+        val useCleanHexEnv = backend == BackendType.HEXAGON_HTP && hardware.hexagonRequiresCleanEnv
+        val useHexSpecificDirs = backend == BackendType.HEXAGON_HTP &&
+            !useCleanHexEnv &&
+            hardware.hexagonExtraLibDirs.isNotEmpty()
+        val selectedExtraDirs = when {
+            useCleanHexEnv -> emptyList()
+            useHexSpecificDirs -> hardware.hexagonExtraLibDirs
+            else -> hardware.extraLibDirs
+        }
         val libDirs = buildList {
             add(engineNativeLibDir)
-            if (!(backend == BackendType.HEXAGON_HTP && hardware.hexagonRequiresCleanEnv)) {
-                hardware.extraLibDirs.forEach { d -> if (d.isNotBlank() && d != engineNativeLibDir) add(d) }
-            }
+            selectedExtraDirs.forEach { d -> if (d.isNotBlank() && d != engineNativeLibDir) add(d) }
         }.distinct()
         put("LD_LIBRARY_PATH", libDirs.joinToString(":"))
+        if (!useCleanHexEnv && !useHexSpecificDirs && hardware.extraEnv.isNotEmpty()) {
+            hardware.extraEnv.forEach { (k, v) -> if (k.isNotBlank() && v.isNotBlank()) put(k, v) }
+        }
         if (backend == BackendType.HEXAGON_HTP) {
             put("ADSP_LIBRARY_PATH", engineNativeLibDir)
             put("GGML_HEXAGON_LIBHTP_DIR", engineNativeLibDir)
