@@ -1,6 +1,5 @@
 package io.github.tokumeiesu.expressllama.ui.screens
 
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -20,13 +19,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoFixHigh
-import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Compress
 import androidx.compose.material.icons.rounded.DeleteOutline
-import androidx.compose.material.icons.rounded.Extension
-import androidx.compose.material.icons.rounded.Image
-import androidx.compose.material.icons.rounded.Schedule
-import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.Button
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.FilterChip
@@ -39,13 +33,16 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.PrimaryTabRow
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -54,23 +51,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import io.github.tokumeiesu.expressllama.core.agent.AgentGoal
-import io.github.tokumeiesu.expressllama.core.agent.AgentMemoryEntry
-import io.github.tokumeiesu.expressllama.core.agent.AgentPlanStep
-import io.github.tokumeiesu.expressllama.core.agent.AgentScheduledTask
 import io.github.tokumeiesu.expressllama.core.agent.AgentSkill
 import io.github.tokumeiesu.expressllama.core.agent.AgentToolRegistry
-import io.github.tokumeiesu.expressllama.core.agent.McpServerConfig
-import io.github.tokumeiesu.expressllama.core.agent.PlanStepStatus
 import io.github.tokumeiesu.expressllama.core.agent.ToolCategory
 import io.github.tokumeiesu.expressllama.core.model.ContextManager
 import io.github.tokumeiesu.expressllama.core.model.ContextSettings
-import io.github.tokumeiesu.expressllama.core.runtime.InstalledSdEngine
-import io.github.tokumeiesu.expressllama.core.runtime.LinuxRuntimeStatus
-import io.github.tokumeiesu.expressllama.core.runtime.SdModelBundle
-import io.github.tokumeiesu.expressllama.ui.formatBytes
 import java.text.NumberFormat
 import java.util.Locale
+import kotlin.math.roundToInt
 
 private fun fmtNum(n: Int): String = NumberFormat.getNumberInstance(Locale.US).format(n)
 
@@ -80,15 +68,27 @@ private fun fmtCtx(n: Int): String = when {
     else -> n.toString()
 }
 
+private fun snapOutputTokens(raw: Float, maxCap: Int): Int {
+    val step = when {
+        maxCap >= 65536 -> 256
+        maxCap >= 16384 -> 128
+        else -> 64
+    }
+    val rounded = ((raw / step).roundToInt() * step).coerceIn(64, maxCap)
+    return if (raw >= maxCap - step / 2f) maxCap else rounded
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ContextControlSheet(
     usedTokens: Int,
     currentLimit: Int,
     modelMaxContext: Int,
+    maxOutputTokens: Int,
     contextSettings: ContextSettings,
     isCompacting: Boolean,
     onSelectContextSize: (Int) -> Unit,
+    onChangeMaxOutputTokens: (Int) -> Unit,
     onToggleAutoExpand: (Boolean) -> Unit,
     onToggleAutoCompact: (Boolean) -> Unit,
     onCompactNow: () -> Unit,
@@ -96,6 +96,14 @@ fun ContextControlSheet(
 ) {
     val ratio = ContextManager.usageRatio(usedTokens, currentLimit).coerceIn(0f, 1f)
     val presets = ContextManager.availablePresets(modelMaxContext)
+    val outputMax = maxOf(currentLimit, modelMaxContext.takeIf { it > 0 } ?: 16384).coerceAtLeast(128)
+    var outputSlider by remember(maxOutputTokens, outputMax) {
+        mutableFloatStateOf(maxOutputTokens.coerceIn(64, outputMax).toFloat())
+    }
+    LaunchedEffect(outputMax) {
+        if (outputSlider > outputMax.toFloat()) outputSlider = outputMax.toFloat()
+    }
+
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
@@ -109,7 +117,7 @@ fun ContextControlSheet(
                 .padding(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text("コンテキスト上限・自動管理", style = MaterialTheme.typography.titleLarge)
+            Text("コンテキスト・出力上限", style = MaterialTheme.typography.titleLarge)
             Surface(
                 shape = RoundedCornerShape(16.dp),
                 color = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -131,7 +139,7 @@ fun ContextControlSheet(
                     LinearProgressIndicator(progress = { ratio }, modifier = Modifier.fillMaxWidth())
                     if (modelMaxContext > 0) {
                         Text(
-                            "モデル上限: ${fmtNum(modelMaxContext)} tokens",
+                            "モデル上限: ${fmtNum(modelMaxContext)} tokens（ツール定義込みで計測）",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -139,7 +147,7 @@ fun ContextControlSheet(
                 }
             }
 
-            Text("コンテキスト上限を選択（会話開始前・途中いつでも変更可）", style = MaterialTheme.typography.labelLarge)
+            Text("コンテキスト上限（開始前・途中いつでも変更可）", style = MaterialTheme.typography.labelLarge)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 FilterChip(
                     selected = contextSettings.selectedContextSize == 0,
@@ -154,6 +162,20 @@ fun ContextControlSheet(
                     )
                 }
             }
+
+            HorizontalDivider()
+
+            val snappedOutput = snapOutputTokens(outputSlider, outputMax)
+            Text(
+                "最大出力トークン数: ${fmtNum(snappedOutput)} / ${fmtNum(outputMax)}",
+                style = MaterialTheme.typography.labelLarge,
+            )
+            Slider(
+                value = outputSlider.coerceIn(64f, outputMax.toFloat()),
+                onValueChange = { outputSlider = it },
+                onValueChangeFinished = { onChangeMaxOutputTokens(snapOutputTokens(outputSlider, outputMax)) },
+                valueRange = 64f..outputMax.toFloat(),
+            )
 
             HorizontalDivider()
 
@@ -186,34 +208,25 @@ fun ContextControlSheet(
     }
 }
 
+/**
+ * Clean 2-tab sheet containing ONLY Tools and Skills (as requested).
+ * MCP servers live in Settings; planning, memory, Linux runtime & SD orchestration run fully automatically.
+ */
 @Composable
 fun ToolsAndSkillsSheet(
     disabledToolIds: Set<String>,
     skills: List<AgentSkill>,
-    mcpServers: List<McpServerConfig>,
-    linuxStatus: LinuxRuntimeStatus,
-    sdEngine: InstalledSdEngine?,
-    sdModels: List<SdModelBundle>,
-    planSteps: List<AgentPlanStep>,
-    goals: List<AgentGoal>,
-    scheduledTasks: List<AgentScheduledTask>,
-    memories: List<AgentMemoryEntry>,
     onToggleTool: (String, Boolean) -> Unit,
     onToggleSkill: (String, Boolean) -> Unit,
     onSaveSkill: (String, String, String) -> Unit,
     onDeleteSkill: (String) -> Unit,
     onImportSkillFile: () -> Unit,
-    onAddMcpServer: (String, String) -> Unit,
-    onRemoveMcpServer: (String) -> Unit,
-    onCancelScheduledTask: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
     var tab by remember { mutableIntStateOf(0) }
     var newSkillName by remember { mutableStateOf("") }
     var newSkillDesc by remember { mutableStateOf("") }
     var newSkillBody by remember { mutableStateOf("") }
-    var newMcpName by remember { mutableStateOf("") }
-    var newMcpUrl by remember { mutableStateOf("") }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -226,7 +239,7 @@ fun ToolsAndSkillsSheet(
                 .imePadding(),
         ) {
             Text(
-                "ツール・スキル・エージェント",
+                "ツール・スキル",
                 style = MaterialTheme.typography.titleLarge,
                 modifier = Modifier.padding(horizontal = 20.dp),
             )
@@ -234,8 +247,6 @@ fun ToolsAndSkillsSheet(
             PrimaryTabRow(selectedTabIndex = tab) {
                 Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text("ツール") })
                 Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("スキル") })
-                Tab(selected = tab == 2, onClick = { tab = 2 }, text = { Text("環境/MCP") })
-                Tab(selected = tab == 3, onClick = { tab = 3 }, text = { Text("計画/記憶") })
             }
             Column(
                 modifier = Modifier
@@ -267,7 +278,7 @@ fun ToolsAndSkillsSheet(
                         }
                     }
 
-                    1 -> {
+                    else -> {
                         OutlinedButton(onClick = onImportSkillFile, modifier = Modifier.fillMaxWidth()) {
                             Icon(Icons.Rounded.Add, null, Modifier.size(18.dp))
                             Spacer(Modifier.width(8.dp))
@@ -305,106 +316,6 @@ fun ToolsAndSkillsSheet(
                             },
                             modifier = Modifier.fillMaxWidth(),
                         ) { Text("スキルを保存") }
-                    }
-
-                    2 -> {
-                        ElevatedCard(modifier = Modifier.fillMaxWidth()) {
-                            Row(modifier = Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Icon(Icons.Rounded.Terminal, null, tint = MaterialTheme.colorScheme.primary)
-                                Spacer(Modifier.width(10.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text("DroidDeck Linux 環境 (GPL-3.0 別APK)", style = MaterialTheme.typography.titleSmall)
-                                    Text(
-                                        "Plugin: ${if (linuxStatus.pluginInstalled) "導入済み" else "未導入"} / PRoot: ${if (linuxStatus.prootReady) "OK" else "-"} / Ubuntu: ${if (linuxStatus.rootfsInstalled) "OK" else "-"}",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.secondary,
-                                    )
-                                    Text(linuxStatus.statusDetail, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                }
-                            }
-                        }
-                        ElevatedCard(modifier = Modifier.fillMaxWidth()) {
-                            Row(modifier = Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Icon(Icons.Rounded.Image, null, tint = MaterialTheme.colorScheme.primary)
-                                Spacer(Modifier.width(10.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text("diffusion.cpp 画像生成プラグイン (MIT 別APK)", style = MaterialTheme.typography.titleSmall)
-                                    Text(
-                                        "Engine: ${sdEngine?.versionTag ?: "未導入"} / 検出モデル: ${sdModels.size}件",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.secondary,
-                                    )
-                                    sdModels.take(3).forEach { m ->
-                                        Text("・${m.name} (${formatBytes(m.sizeBytes)})", style = MaterialTheme.typography.labelSmall)
-                                    }
-                                    Text("呼出時に LLM の KV スロット保存 → スリープ/停止 → 生成 → 自動再ロードを実行します。", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                }
-                            }
-                        }
-                        HorizontalDivider()
-                        Text("HTTP MCP サーバー", style = MaterialTheme.typography.labelLarge)
-                        mcpServers.forEach { s ->
-                            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                Icon(Icons.Rounded.Extension, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
-                                Spacer(Modifier.width(8.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(s.name, style = MaterialTheme.typography.bodyMedium)
-                                    Text(s.url, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                }
-                                IconButton(onClick = { onRemoveMcpServer(s.id) }) {
-                                    Icon(Icons.Rounded.DeleteOutline, "削除", Modifier.size(18.dp))
-                                }
-                            }
-                        }
-                        OutlinedTextField(value = newMcpName, onValueChange = { newMcpName = it }, label = { Text("サーバー名") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
-                        OutlinedTextField(value = newMcpUrl, onValueChange = { newMcpUrl = it }, label = { Text("HTTP JSON-RPC URL") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
-                        Button(
-                            onClick = {
-                                if (newMcpName.isNotBlank() && newMcpUrl.isNotBlank()) {
-                                    onAddMcpServer(newMcpName, newMcpUrl)
-                                    newMcpName = ""; newMcpUrl = ""
-                                }
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                        ) { Text("MCP サーバーを追加") }
-                    }
-
-                    else -> {
-                        Text("タスク計画", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
-                        if (planSteps.isEmpty()) Text("現在の計画はありません。", style = MaterialTheme.typography.bodySmall)
-                        planSteps.forEach { st ->
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Icon(
-                                    Icons.Rounded.CheckCircle,
-                                    null,
-                                    Modifier.size(16.dp),
-                                    tint = if (st.status == PlanStepStatus.DONE) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
-                                )
-                                Text("[${st.status.name.lowercase()}] ${st.title}", style = MaterialTheme.typography.bodySmall)
-                            }
-                        }
-                        HorizontalDivider()
-                        Text("目標 (${goals.size})", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
-                        goals.forEach { g ->
-                            Text("・[${g.status}] ${g.title}: ${g.criteria}", style = MaterialTheme.typography.bodySmall)
-                        }
-                        HorizontalDivider()
-                        Text("スケジュール (${scheduledTasks.size})", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
-                        scheduledTasks.forEach { t ->
-                            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                Icon(Icons.Rounded.Schedule, null, Modifier.size(16.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text(t.title, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
-                                IconButton(onClick = { onCancelScheduledTask(t.id) }) {
-                                    Icon(Icons.Rounded.DeleteOutline, "削除", Modifier.size(16.dp))
-                                }
-                            }
-                        }
-                        HorizontalDivider()
-                        Text("永続メモリ (${memories.size})", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
-                        memories.takeLast(15).forEach { m ->
-                            Text("・${m.key}: ${m.value}", style = MaterialTheme.typography.bodySmall)
-                        }
                     }
                 }
             }

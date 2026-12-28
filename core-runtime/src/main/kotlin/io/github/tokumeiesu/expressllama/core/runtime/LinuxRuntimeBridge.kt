@@ -67,6 +67,16 @@ class LinuxRuntimeBridge(private val context: Context) {
         }
     }
 
+    fun triggerRootfsInstall(): String = runCatching {
+        val reply = context.contentResolver.call(bridgeUri, "install_rootfs", null, null)
+        reply?.getString("detail") ?: "Ubuntu rootfs の導入を開始しました"
+    }.getOrElse { "Linux プラグイン未導入: ${it.message}" }
+
+    fun launchDesktop(): String = runCatching {
+        val reply = context.contentResolver.call(bridgeUri, "launch_desktop", null, null)
+        reply?.getString("output") ?: "デスクトップ起動に失敗しました"
+    }.getOrElse { "Linux プラグイン未導入: ${it.message}" }
+
     suspend fun runLinuxCommand(
         command: String,
         cwd: String = "/root",

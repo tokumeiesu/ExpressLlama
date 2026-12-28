@@ -54,6 +54,8 @@ import io.github.tokumeiesu.expressllama.core.model.HardwareProfile
 import io.github.tokumeiesu.expressllama.core.model.ModelAsset
 import io.github.tokumeiesu.expressllama.core.model.ModelLaunchOverrides
 import io.github.tokumeiesu.expressllama.core.runtime.InstalledEngine
+import io.github.tokumeiesu.expressllama.core.runtime.InstalledSdEngine
+import io.github.tokumeiesu.expressllama.core.runtime.LinuxRuntimeStatus
 import io.github.tokumeiesu.expressllama.core.updater.AvailableUpdate
 import io.github.tokumeiesu.expressllama.data.AppSettings
 import io.github.tokumeiesu.expressllama.ui.MainViewModel
@@ -67,6 +69,8 @@ fun SettingsScreen(
     models: List<ModelAsset>,
     hardware: HardwareProfile,
     installedEngines: List<InstalledEngine>,
+    linuxStatus: LinuxRuntimeStatus,
+    sdEngine: InstalledSdEngine?,
     engineCapabilities: EngineCapabilities,
     updates: List<AvailableUpdate>,
     viewModel: MainViewModel,
@@ -334,7 +338,82 @@ fun SettingsScreen(
             }
         }
 
-        // System prompt & per-model generation parameters (with slider bounded by model max context length!)
+        // DroidDeck Linux Desktop & diffusion.cpp automatic plugins
+        item {
+            ElevatedCard(shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Linux デスクトップ・画像生成プラグイン（全自動）", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        "DroidDeck Linux (GPL-3.0 別APK): ${if (linuxStatus.pluginInstalled) "導入済み" else "未導入"} / Ubuntu rootfs: ${if (linuxStatus.rootfsInstalled) "準備完了" else "未展開"}",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.secondary,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (!linuxStatus.pluginInstalled) {
+                            Button(onClick = { viewModel.installOrUpdatePlugin("linux") }, modifier = Modifier.weight(1f)) {
+                                Text("Linux プラグイン自動導入")
+                            }
+                        } else if (!linuxStatus.rootfsInstalled) {
+                            Button(onClick = { viewModel.installLinuxRootfs() }, modifier = Modifier.weight(1f)) {
+                                Text("Ubuntu rootfs 自動展開")
+                            }
+                        } else {
+                            Button(onClick = { viewModel.launchLinuxDesktop() }, modifier = Modifier.weight(1f)) {
+                                Text("Linux デスクトップを起動")
+                            }
+                        }
+                    }
+                    Text(
+                        "diffusion.cpp (MIT 別APK): ${sdEngine?.versionTag ?: "未導入"}",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.secondary,
+                    )
+                    Button(onClick = { viewModel.installOrUpdatePlugin("sd") }, modifier = Modifier.fillMaxWidth()) {
+                        Text(if (sdEngine == null) "最新版 diffusion.cpp を自動導入" else "diffusion.cpp を更新確認")
+                    }
+                }
+            }
+        }
+
+        // MCP Servers (moved from chat sheet to Settings)
+        item {
+            var mcpName by remember { mutableStateOf("") }
+            var mcpUrl by remember { mutableStateOf("") }
+            ElevatedCard(shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("MCP サーバー設定", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        "HTTP JSON-RPC 2.0 MCP サーバーを追加すると、エージェントの call_mcp_tool から自動連携できます。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    settings.mcpServers.forEach { s ->
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(s.name, style = MaterialTheme.typography.labelLarge)
+                                Text(s.url, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            IconButton(onClick = { viewModel.removeMcpServer(s.id) }) {
+                                Icon(Icons.Rounded.DeleteOutline, contentDescription = "削除")
+                            }
+                        }
+                    }
+                    OutlinedTextField(value = mcpName, onValueChange = { mcpName = it }, label = { Text("サーバー名") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = mcpUrl, onValueChange = { mcpUrl = it }, label = { Text("URL (http/https)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    Button(
+                        onClick = {
+                            if (mcpName.isNotBlank() && mcpUrl.isNotBlank()) {
+                                viewModel.addMcpServer(mcpName, mcpUrl)
+                                mcpName = ""; mcpUrl = ""
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("MCP サーバーを追加") }
+                }
+            }
+        }
+
+        // System prompt & per-model temperature (max output tokens is unified in the chat composer context sheet!)
         item {
             var sysPromptInput by remember(settings.systemPrompt) { mutableStateOf(settings.systemPrompt) }
             var selectedModelId by remember(models, settings.activeModelId) {
@@ -428,31 +507,11 @@ fun SettingsScreen(
                         }
                     }
 
-                    val snappedMaxTokens = snapTokens(maxTokensSlider, sliderMax)
                     Text(
-                        text = buildString {
-                            append("最大出力トークン数: ${"%,d".format(Locale.US, snappedMaxTokens)} / ${"%,d".format(Locale.US, sliderMax)}")
-                            if (selectedModel != null && selectedModel.maxContextLength <= 0) {
-                                append(" (GGUF上限未記載のため既定上限)")
-                            }
-                        },
-                        style = MaterialTheme.typography.labelLarge,
+                        "最大出力トークン数とコンテキスト上限は、チャット入力欄の「使用量 / 上限」ピルからいつでも一括変更できます。",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    Slider(
-                        value = maxTokensSlider.coerceIn(64f, sliderMax.toFloat()),
-                        onValueChange = { maxTokensSlider = it },
-                        valueRange = 64f..sliderMax.toFloat(),
-                    )
-                    if (selectedModel != null) {
-                        val runtimeCtx = viewModel.previewConfigFor(selectedModel)?.contextSize
-                        if (runtimeCtx != null && snappedMaxTokens > runtimeCtx) {
-                            Text(
-                                "注意: 現在の実行コンテキスト長 (-c ${"%,d".format(Locale.US, runtimeCtx)}) を超える分は推論時に上限で収まります。",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.tertiary,
-                            )
-                        }
-                    }
 
                     Text("Temperature: ${"%.2f".format(Locale.US, tempSlider)}", style = MaterialTheme.typography.labelLarge)
                     Slider(
@@ -476,10 +535,7 @@ fun SettingsScreen(
                                 if (selectedModel != null) {
                                     viewModel.saveModelOverride(
                                         selectedModel.id,
-                                        perModelOverride.copy(
-                                            maxTokens = snappedMaxTokens,
-                                            temperature = tempSlider,
-                                        ),
+                                        perModelOverride.copy(temperature = tempSlider),
                                     )
                                     viewModel.updateSettings { it.copy(systemPrompt = sysPromptInput) }
                                     viewModel.notify("${selectedModel.displayName} の生成設定を保存しました")
@@ -488,7 +544,6 @@ fun SettingsScreen(
                                         it.copy(
                                             systemPrompt = sysPromptInput,
                                             temperature = tempSlider,
-                                            maxTokens = snappedMaxTokens,
                                         )
                                     }
                                     viewModel.notify("全体既定の生成設定を保存しました")

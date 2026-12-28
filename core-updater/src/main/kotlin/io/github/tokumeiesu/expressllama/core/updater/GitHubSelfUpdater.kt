@@ -92,10 +92,12 @@ sealed interface AvailableUpdate {
         val entry: EngineReleaseEntry,
         override val expectedSignerSha256: String,
     ) : AvailableUpdate {
-        override val label = if (entry.variant == "snapdragon") {
-            "llama.cpp Snapdragon エンジン"
-        } else {
-            "llama.cpp Vulkan エンジン"
+        override val label = when (entry.variant) {
+            "snapdragon" -> "llama.cpp Snapdragon エンジン"
+            "vulkan" -> "llama.cpp Vulkan エンジン"
+            "linux" -> "DroidDeck Linux ランタイム (GPL-3.0)"
+            "sd" -> "diffusion.cpp 画像生成エンジン"
+            else -> "${entry.variant} エンジン"
         }
         override val versionName = entry.llamaTag
         override val versionCode = entry.llamaBuild
@@ -133,6 +135,8 @@ class GitHubSelfUpdater(
         currentAppVersionCode: Int,
         preferredVariant: EngineVariant,
         installedEngineBuild: Int,
+        installedLinuxBuild: Int = -1,
+        installedSdBuild: Int = -1,
     ): List<AvailableUpdate> = withContext(Dispatchers.IO) {
         val updates = mutableListOf<AvailableUpdate>()
         val installedAppCert = currentAppSignerSha256()
@@ -156,6 +160,20 @@ class GitHubSelfUpdater(
                     manifest.engines[preferredVariant.id]?.let { eng ->
                         if (eng.llamaBuild > installedEngineBuild &&
                             updates.none { it is AvailableUpdate.EngineUpdate && it.entry.variant == eng.variant }
+                        ) {
+                            updates += AvailableUpdate.EngineUpdate(eng, expectedCert)
+                        }
+                    }
+                    manifest.engines["linux"]?.let { eng ->
+                        if (installedLinuxBuild >= 0 && eng.versionCode > installedLinuxBuild &&
+                            updates.none { it is AvailableUpdate.EngineUpdate && it.entry.variant == "linux" }
+                        ) {
+                            updates += AvailableUpdate.EngineUpdate(eng, expectedCert)
+                        }
+                    }
+                    manifest.engines["sd"]?.let { eng ->
+                        if (installedSdBuild >= 0 && eng.versionCode > installedSdBuild &&
+                            updates.none { it is AvailableUpdate.EngineUpdate && it.entry.variant == "sd" }
                         ) {
                             updates += AvailableUpdate.EngineUpdate(eng, expectedCert)
                         }

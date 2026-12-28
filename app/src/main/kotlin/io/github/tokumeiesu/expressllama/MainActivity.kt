@@ -84,6 +84,7 @@ import dagger.hilt.android.AndroidEntryPoint
 import io.github.tokumeiesu.expressllama.core.model.HardwareProfile
 import io.github.tokumeiesu.expressllama.core.runtime.InstalledEngine
 import io.github.tokumeiesu.expressllama.data.db.ConversationEntity
+import io.github.tokumeiesu.expressllama.ui.ExploreMode
 import io.github.tokumeiesu.expressllama.ui.MainViewModel
 import io.github.tokumeiesu.expressllama.ui.screens.ChatScreen
 import io.github.tokumeiesu.expressllama.ui.screens.ExploreScreen
@@ -159,6 +160,8 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
     val linuxStatus by viewModel.linuxStatus.collectAsState()
     val sdEngine by viewModel.sdEngine.collectAsState()
     val sdModels by viewModel.sdModels.collectAsState()
+    val selectedSdModelPath by viewModel.selectedSdModelPath.collectAsState()
+    val exploreMode by viewModel.exploreMode.collectAsState()
     val pendingApproval by viewModel.pendingApproval.collectAsState()
     val pendingQuestion by viewModel.pendingQuestion.collectAsState()
     val agentSwapBanner by viewModel.agentSwapBanner.collectAsState()
@@ -344,6 +347,7 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
                                 linuxStatus = linuxStatus,
                                 sdEngine = sdEngine,
                                 sdModels = sdModels,
+                                selectedSdModelPath = selectedSdModelPath,
                                 pendingApproval = pendingApproval,
                                 pendingQuestion = pendingQuestion,
                                 agentSwapBanner = agentSwapBanner,
@@ -352,10 +356,18 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
                                 showMenuButton = showMenuButton,
                                 onOpenSidebar = openOrToggleSidebar,
                                 viewModel = viewModel,
-                                onNavigateExplore = { selectedTab = 1 },
+                                onNavigateExplore = {
+                                    viewModel.setExploreMode(ExploreMode.LLM)
+                                    selectedTab = 1
+                                },
+                                onNavigateExploreDiffusion = {
+                                    viewModel.setExploreMode(ExploreMode.DIFFUSION)
+                                    selectedTab = 1
+                                },
                             )
                             1 -> ExploreScreen(
                                 query = hfQuery,
+                                exploreMode = exploreMode,
                                 activeFeatures = activeFeatures,
                                 selectedFeatureFilterId = selectedFeatureFilterId,
                                 results = hfResults,
@@ -368,6 +380,7 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
                             )
                             2 -> LibraryScreen(
                                 models = models,
+                                sdModels = sdModels,
                                 downloads = downloads,
                                 settings = settings,
                                 engineCapabilities = capabilities,
@@ -379,6 +392,8 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
                                 models = models,
                                 hardware = hardware,
                                 installedEngines = engines,
+                                linuxStatus = linuxStatus,
+                                sdEngine = sdEngine,
                                 engineCapabilities = capabilities,
                                 updates = updates,
                                 viewModel = viewModel,

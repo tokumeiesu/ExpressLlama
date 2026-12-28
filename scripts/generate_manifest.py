@@ -34,7 +34,11 @@ def load_existing(path: Path) -> dict[str, Any]:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", type=Path, required=True)
-    parser.add_argument("--kind", choices=["app", "engine-snapdragon", "engine-vulkan"], required=True)
+    parser.add_argument(
+        "--kind",
+        choices=["app", "engine-snapdragon", "engine-vulkan", "engine-linux", "engine-sd"],
+        required=True,
+    )
     parser.add_argument("--apk", type=Path, required=True)
     parser.add_argument("--version-name", required=True)
     parser.add_argument("--version-code", type=int, required=True)

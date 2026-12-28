@@ -210,6 +210,54 @@ class ModelDownloadManager @Inject constructor(
         return null
     }
 
+    fun enqueueDiffusionFiles(
+        repoId: String,
+        files: List<HfFileEntry>,
+        sdModelsRootDir: String = StoragePaths.DEFAULT_SD_MODELS_DIR,
+        hfToken: String,
+        wifiOnly: Boolean = false,
+        onBatchCompleted: () -> Unit,
+    ): String? {
+        if (files.isEmpty()) return "ダウンロードするファイルを選択してください"
+        if (wifiOnly && !isOnUnmeteredWifi()) {
+            return "Wi-Fi 限定ダウンロードが有効です。Wi-Fi に接続するか設定を変更してください。"
+        }
+        val totalNeeded = files.sumOf { it.sizeBytes }
+        val freeBytes = availableStorageBytes(sdModelsRootDir)
+        if (freeBytes < totalNeeded + 256L * 1024 * 1024) {
+            return "空き容量が不足しています（必要: 約 ${(totalNeeded / (1024 * 1024))} MB）"
+        }
+        val destDir = File(StoragePaths.repoSubdir(sdModelsRootDir, repoId)).apply { mkdirs() }
+        val taskIds = files.map { f ->
+            val base = f.path.substringAfterLast('/')
+            val dest = File(destDir, base)
+            val id = UUID.randomUUID().toString()
+            specs[id] = DownloadJobSpec(f, dest, hfToken, onBatchCompleted)
+            _tasks.update {
+                it + DownloadTaskState(
+                    id = id,
+                    title = repoId.substringAfterLast('/'),
+                    label = "Diffusion · $base",
+                    destinationPath = dest.absolutePath,
+                    totalBytes = f.sizeBytes,
+                )
+            }
+            id
+        }
+        syncForegroundService(force = true)
+        val batchJob = scope.launch {
+            var allOk = true
+            for (id in taskIds) {
+                val spec = specs[id] ?: continue
+                if (!downloadFileResumable(id, spec.file, spec.dest, spec.hfToken)) allOk = false
+            }
+            if (allOk) onBatchCompleted()
+            syncForegroundService(force = true, finishedSummary = if (allOk) "${repoId.substringAfterLast('/')} (Diffusion) の取得が完了しました" else null)
+        }
+        taskIds.forEach { activeJobs[it] = batchJob }
+        return null
+    }
+
     fun pauseTask(taskId: String) {
         activeJobs.remove(taskId)?.cancel()
         updateTask(taskId) {

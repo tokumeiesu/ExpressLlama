@@ -86,10 +86,14 @@ import io.github.tokumeiesu.expressllama.core.agent.ToolCallParser
 import io.github.tokumeiesu.expressllama.core.agent.ToolCallStatus
 import io.github.tokumeiesu.expressllama.core.model.ContextManager
 import io.github.tokumeiesu.expressllama.core.model.SpeedBenchmarkRecord
+import io.github.tokumeiesu.expressllama.core.model.StoragePaths
+import io.github.tokumeiesu.expressllama.core.runtime.ContextOverflowException
 import io.github.tokumeiesu.expressllama.core.runtime.DiffusionRunner
 import io.github.tokumeiesu.expressllama.core.runtime.InstalledSdEngine
+import io.github.tokumeiesu.expressllama.core.runtime.LINUX_PLUGIN_PACKAGE
 import io.github.tokumeiesu.expressllama.core.runtime.LinuxRuntimeBridge
 import io.github.tokumeiesu.expressllama.core.runtime.LinuxRuntimeStatus
+import io.github.tokumeiesu.expressllama.core.runtime.SD_PLUGIN_PACKAGE
 import io.github.tokumeiesu.expressllama.core.runtime.SdEngineLocator
 import io.github.tokumeiesu.expressllama.core.runtime.SdGenerationParams
 import io.github.tokumeiesu.expressllama.core.runtime.SdGenerationResult
@@ -126,14 +130,19 @@ data class UiChatMessage(
     val isThinkingInProgress: Boolean = false,
 )
 
+enum class ExploreMode { LLM, DIFFUSION }
+
 data class ExploreSheetState(
     val repoId: String,
+    val isDiffusion: Boolean = false,
     val isLoading: Boolean = true,
     val error: String? = null,
     val bundles: List<QuantBundle> = emptyList(),
     val selectedBundle: QuantBundle? = null,
     val downloadPlan: ModelDownloadPlan? = null,
     val companionOnlyItems: List<ResolvedSidecar> = emptyList(),
+    val diffusionFiles: List<HfFileEntry> = emptyList(),
+    val selectedDiffusionUrls: Set<String> = emptySet(),
     val selectedSidecarPaths: Set<String> = emptySet(),
     val isResolvingSidecars: Boolean = false,
 )
@@ -241,6 +250,12 @@ class MainViewModel @Inject constructor(
 
     private val _sdModels = MutableStateFlow<List<SdModelBundle>>(emptyList())
     val sdModels: StateFlow<List<SdModelBundle>> = _sdModels.asStateFlow()
+
+    private val _selectedSdModelPath = MutableStateFlow<String?>(null)
+    val selectedSdModelPath: StateFlow<String?> = _selectedSdModelPath.asStateFlow()
+
+    private val _exploreMode = MutableStateFlow(ExploreMode.LLM)
+    val exploreMode: StateFlow<ExploreMode> = _exploreMode.asStateFlow()
 
     private val _agentSwapBanner = MutableStateFlow<String?>(null)
     val agentSwapBanner: StateFlow<String?> = _agentSwapBanner.asStateFlow()
@@ -372,17 +387,24 @@ class MainViewModel @Inject constructor(
     }
 
     private fun recomputeContextEstimate() {
+        val curSettings = settings.value
+        val activeTools = AgentToolRegistry.enabledTools(
+            disabledIds = curSettings.disabledToolIds,
+            webEnabled = curSettings.webSearchEnabled,
+            permissionMode = curSettings.agentPermissionMode,
+        )
         val totalText = buildString {
-            append(settings.value.systemPrompt)
+            append(curSettings.systemPrompt)
             _messages.value.forEach { m ->
                 append(m.text)
                 m.toolCalls.forEach { tc -> append(tc.outputPreview.orEmpty()) }
             }
         }
-        _usedContextTokens.value = ContextManager.estimateTokens(totalText)
+        val toolTokens = sseClient.estimateToolsTokenCount(activeTools)
+        _usedContextTokens.value = ContextManager.estimateTokens(totalText) + toolTokens
         val propsCtx = serverProps.value?.slotContextSize ?: 0
-        val activeModel = _models.value.firstOrNull { it.id == settings.value.activeModelId }
-        val configured = settings.value.contextSettings.selectedContextSize
+        val activeModel = _models.value.firstOrNull { it.id == curSettings.activeModelId }
+        val configured = curSettings.contextSettings.selectedContextSize
         _effectiveContextLimit.value = when {
             propsCtx > 0 -> propsCtx
             configured > 0 -> configured
@@ -395,10 +417,58 @@ class MainViewModel @Inject constructor(
         viewModelScope.launch(Dispatchers.IO) {
             _linuxStatus.value = linuxBridge.queryStatus()
             _sdEngine.value = SdEngineLocator.find(context)
-            val dirs = listOf(settings.value.modelsDir, "${settings.value.modelsDir}/sd") + settings.value.extraScanDirs
-            _sdModels.value = SdModelScanner.scan(dirs)
+            val dirs = listOf(
+                StoragePaths.DEFAULT_SD_MODELS_DIR,
+                settings.value.modelsDir,
+                "${settings.value.modelsDir}/sd",
+            ) + settings.value.extraScanDirs
+            val scanned = SdModelScanner.scan(dirs.distinct())
+            _sdModels.value = scanned
+            if (_selectedSdModelPath.value == null || scanned.none { it.primaryPath == _selectedSdModelPath.value }) {
+                _selectedSdModelPath.value = scanned.firstOrNull()?.primaryPath
+            }
             _skills.value = SkillLoader.loadAll(skillsDir, settings.value.disabledSkillNames)
         }
+    }
+
+    fun selectSdModel(path: String?) {
+        _selectedSdModelPath.value = path
+    }
+
+    fun refreshSdModels() {
+        refreshAgentEnvironment()
+    }
+
+    fun installLinuxRootfs() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val msg = linuxBridge.triggerRootfsInstall()
+            _statusMessage.value = msg
+            _linuxStatus.value = linuxBridge.queryStatus()
+        }
+    }
+
+    fun launchLinuxDesktop() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val msg = linuxBridge.launchDesktop()
+            _statusMessage.value = msg
+        }
+    }
+
+    fun setMaxOutputTokens(value: Int) {
+        val activeModel = _models.value.firstOrNull { it.id == settings.value.activeModelId }
+        if (activeModel != null) {
+            val ov = settings.value.modelOverrides[activeModel.id] ?: ModelLaunchOverrides()
+            saveModelOverride(activeModel.id, ov.copy(maxTokens = value.coerceAtLeast(64)))
+        } else {
+            updateSettings { it.copy(maxTokens = value.coerceAtLeast(64)) }
+        }
+    }
+
+    fun currentMaxOutputTokens(): Int {
+        val s = settings.value
+        val activeModel = _models.value.firstOrNull { it.id == s.activeModelId }
+        val perModel = activeModel?.id?.let { s.modelOverrides[it]?.maxTokens } ?: 0
+        return (if (perModel > 0) perModel else s.maxTokens).coerceAtLeast(64)
     }
 
     fun deleteConversation(conversationId: String) {
@@ -859,8 +929,11 @@ class MainViewModel @Inject constructor(
             var promptTps: Double? = null
             var accept: Double? = null
             val maxAgentSteps = 12
+            var overflowRetried = false
+            var skipToolsDueToCtx = false
 
-            for (step in 0 until maxAgentSteps) {
+            var step = 0
+            while (step < maxAgentSteps) {
                 val activeRunning = serverState.value as? ServerState.Running ?: break
                 val curSettings = settings.value
                 val perModel = activeModel?.id?.let { curSettings.modelOverrides[it] }
@@ -873,7 +946,7 @@ class MainViewModel @Inject constructor(
                     val allowed = props?.selectableEffortLevels.orEmpty()
                     allowed.isEmpty() || effort.equals("auto", ignoreCase = true) || effort in allowed
                 }
-                val activeTools = AgentToolRegistry.enabledTools(
+                val activeTools = if (skipToolsDueToCtx) emptyList() else AgentToolRegistry.enabledTools(
                     disabledIds = curSettings.disabledToolIds,
                     webEnabled = curSettings.webSearchEnabled,
                     permissionMode = curSettings.agentPermissionMode,
@@ -883,6 +956,7 @@ class MainViewModel @Inject constructor(
                 var stepExternalReasoning = ""
                 var stepToolCalls: List<AgentToolCall> = emptyList()
                 var stepFailed: String? = null
+                var contextOverflow: ContextOverflowException? = null
 
                 sseClient.streamChat(
                     port = activeRunning.port,
@@ -895,7 +969,11 @@ class MainViewModel @Inject constructor(
                     tools = activeTools,
                 )
                     .catch { e ->
-                        stepFailed = e.message ?: "streaming error"
+                        if (e is ContextOverflowException) {
+                            contextOverflow = e
+                        } else {
+                            stepFailed = e.message ?: "streaming error"
+                        }
                     }
                     .collect { delta ->
                         when (delta) {
@@ -943,6 +1021,32 @@ class MainViewModel @Inject constructor(
                             }
                         }
                     }
+
+                // Auto-recover from exceed_context_size_error (HTTP 400) by expanding -c and retrying seamlessly.
+                val overflow = contextOverflow
+                if (overflow != null) {
+                    if (!overflowRetried && activeModel != null) {
+                        overflowRetried = true
+                        val needed = overflow.promptTokens + 1024
+                        val maxCap = activeModel.maxContextLength.takeIf { it > 0 } ?: 131072
+                        val targetPreset = ContextManager.availablePresets(maxCap)
+                            .firstOrNull { it >= needed }
+                            ?: minOf(maxCap, maxOf(needed, overflow.contextSize * 2))
+                        if (targetPreset > overflow.contextSize && targetPreset <= maxCap) {
+                            _statusMessage.value = "コンテキスト不足(${overflow.promptTokens}/${overflow.contextSize})を検出 → ${targetPreset} へ自動拡張して再試行中…"
+                            settingsStore.update { it.copy(contextSettings = it.contextSettings.copy(selectedContextSize = targetPreset)) }
+                            _effectiveContextLimit.value = targetPreset
+                            _usedContextTokens.value = overflow.promptTokens
+                            reloadActiveModelWithPreservedSlot(activeModel)
+                            continue
+                        } else if (!skipToolsDueToCtx) {
+                            skipToolsDueToCtx = true
+                            _statusMessage.value = "コンテキスト上限に収めるためツール定義を省略して再試行します"
+                            continue
+                        }
+                    }
+                    stepFailed = overflow.message
+                }
 
                 if (stepFailed != null) {
                     val errText = accumulatedVisible.ifBlank { "応答エラー: $stepFailed" }
@@ -1041,6 +1145,7 @@ class MainViewModel @Inject constructor(
                 }
 
                 maybeExpandOrCompactContext(activeModel)
+                step++
             }
 
             _messages.update { list ->
@@ -1290,10 +1395,15 @@ class MainViewModel @Inject constructor(
     ): SdGenerationResult {
         val sdEng = SdEngineLocator.find(context).also { _sdEngine.value = it }
             ?: return SdGenerationResult(ok = false, error = "diffusion.cpp プラグイン (io.github.tokumeiesu.expressllama.engine.sd) が未インストールです。")
-        val dirs = listOf(settings.value.modelsDir, "${settings.value.modelsDir}/sd") + settings.value.extraScanDirs
-        val sdModelList = SdModelScanner.scan(dirs).also { _sdModels.value = it }
-        val sdModel = sdModelList.firstOrNull()
-            ?: return SdGenerationResult(ok = false, error = "${settings.value.modelsDir}/sd に diffusion モデル (.safetensors / .gguf) が見つかりません。")
+        val dirs = listOf(
+            StoragePaths.DEFAULT_SD_MODELS_DIR,
+            settings.value.modelsDir,
+            "${settings.value.modelsDir}/sd",
+        ) + settings.value.extraScanDirs
+        val sdModelList = SdModelScanner.scan(dirs.distinct()).also { _sdModels.value = it }
+        val preferredPath = _selectedSdModelPath.value
+        val sdModel = sdModelList.firstOrNull { it.primaryPath == preferredPath } ?: sdModelList.firstOrNull()
+            ?: return SdGenerationResult(ok = false, error = "${StoragePaths.DEFAULT_SD_MODELS_DIR} に diffusion モデル (.safetensors / .gguf) が見つかりません。")
 
         val savedModel = lastLoadedModel
         val savedEngine = lastLoadedEngine
@@ -1557,13 +1667,55 @@ class MainViewModel @Inject constructor(
         }
     }
 
+    fun editAndResendMessage(messageId: String, newText: String) {
+        val convId = _activeConversationId.value ?: return
+        val idx = _messages.value.indexOfFirst { it.id == messageId && it.isUser }
+        if (idx < 0 || newText.isBlank()) return
+        viewModelScope.launch {
+            stopGeneration()
+            val prefix = _messages.value.take(idx)
+            _messages.value = prefix
+            chatDao.deleteMessagesForConversation(convId)
+            val baseTime = System.currentTimeMillis() - prefix.size * 10L
+            prefix.forEachIndexed { i, m ->
+                chatDao.upsertMessage(
+                    ChatMessageEntity(
+                        id = m.id,
+                        conversationId = convId,
+                        isUser = m.isUser,
+                        text = m.text,
+                        reasoning = m.reasoning,
+                        imageDataUrl = m.imageDataUrl,
+                        tokensPerSecond = m.tokensPerSecond,
+                        draftAcceptancePercent = m.draftAcceptancePercent,
+                        createdAt = baseTime + i,
+                        generatedImagePath = m.generatedImagePath,
+                    ),
+                )
+            }
+            sendMessage(newText)
+        }
+    }
+
+    fun rerunMessage(messageId: String) {
+        val msg = _messages.value.firstOrNull { it.id == messageId && it.isUser } ?: return
+        editAndResendMessage(messageId, msg.text)
+    }
+
     fun newChat() {
         stopGeneration()
         _activeConversationId.value = null
         _messages.value = emptyList()
+        recomputeContextEstimate()
     }
 
     // ---- Hugging Face search & auto-sidecar resolution ----
+
+    fun setExploreMode(mode: ExploreMode) {
+        _exploreMode.value = mode
+        _selectedFeatureFilterId.value = null
+        searchHuggingFace()
+    }
 
     fun updateHfQuery(q: String) {
         _hfQuery.value = q
@@ -1577,11 +1729,16 @@ class MainViewModel @Inject constructor(
     fun searchHuggingFace() {
         viewModelScope.launch {
             _isSearchingHf.value = true
-            val token = _selectedFeatureFilterId.value?.let { fid ->
-                _activeFeatures.value.firstOrNull { it.id == fid }?.searchQueryToken
-            }
             runCatching {
-                createHfClient().searchGgufModels(query = _hfQuery.value, searchToken = token)
+                val client = createHfClient()
+                if (_exploreMode.value == ExploreMode.DIFFUSION) {
+                    client.searchDiffusionModels(query = _hfQuery.value)
+                } else {
+                    val token = _selectedFeatureFilterId.value?.let { fid ->
+                        _activeFeatures.value.firstOrNull { it.id == fid }?.searchQueryToken
+                    }
+                    client.searchGgufModels(query = _hfQuery.value, searchToken = token)
+                }
             }.onSuccess { list ->
                 _hfResults.value = list
             }.onFailure { e ->
@@ -1593,31 +1750,54 @@ class MainViewModel @Inject constructor(
 
     fun openExploreRepo(repoId: String) {
         viewModelScope.launch {
-            _exploreSheet.value = ExploreSheetState(repoId = repoId, isLoading = true)
+            val isDiff = _exploreMode.value == ExploreMode.DIFFUSION
+            _exploreSheet.value = ExploreSheetState(repoId = repoId, isDiffusion = isDiff, isLoading = true)
             runCatching {
                 val client = createHfClient()
-                val details = client.fetchRepoDetails(repoId)
-                cachedRepoFiles = details
-                val bundles = client.groupQuantBundles(details.first)
-                val recommended = pickRecommendedBundle(bundles)
-                val companionOnly = if (bundles.isEmpty()) {
-                    client.extractRepoCompanions(repoId, details.first)
+                if (isDiff) {
+                    val files = client.fetchDiffusionRepoFiles(repoId)
+                    val defaultUrl = files.firstOrNull()?.downloadUrl?.let { setOf(it) }.orEmpty()
+                    _exploreSheet.value = ExploreSheetState(
+                        repoId = repoId,
+                        isDiffusion = true,
+                        isLoading = false,
+                        diffusionFiles = files,
+                        selectedDiffusionUrls = defaultUrl,
+                    )
                 } else {
-                    emptyList()
+                    val details = client.fetchRepoDetails(repoId)
+                    cachedRepoFiles = details
+                    val bundles = client.groupQuantBundles(details.first)
+                    val recommended = pickRecommendedBundle(bundles)
+                    val companionOnly = if (bundles.isEmpty()) {
+                        client.extractRepoCompanions(repoId, details.first)
+                    } else {
+                        emptyList()
+                    }
+                    val defaultCompanionUrls = companionOnly.filter { it.selectedByDefault }.map { it.file.downloadUrl }.toSet()
+                    _exploreSheet.value = ExploreSheetState(
+                        repoId = repoId,
+                        isDiffusion = false,
+                        isLoading = false,
+                        bundles = bundles,
+                        selectedBundle = recommended,
+                        companionOnlyItems = companionOnly,
+                        selectedSidecarPaths = defaultCompanionUrls,
+                    )
+                    if (recommended != null) resolveSidecarsFor(repoId, recommended)
                 }
-                val defaultCompanionUrls = companionOnly.filter { it.selectedByDefault }.map { it.file.downloadUrl }.toSet()
-                _exploreSheet.value = ExploreSheetState(
-                    repoId = repoId,
-                    isLoading = false,
-                    bundles = bundles,
-                    selectedBundle = recommended,
-                    companionOnlyItems = companionOnly,
-                    selectedSidecarPaths = defaultCompanionUrls,
-                )
-                if (recommended != null) resolveSidecarsFor(repoId, recommended)
             }.onFailure { e ->
-                _exploreSheet.value = ExploreSheetState(repoId = repoId, isLoading = false, error = e.message)
+                _exploreSheet.value = ExploreSheetState(repoId = repoId, isDiffusion = isDiff, isLoading = false, error = e.message)
             }
+        }
+    }
+
+    fun toggleExploreDiffusionFile(url: String) {
+        _exploreSheet.update { st ->
+            if (st == null) return@update null
+            val next = st.selectedDiffusionUrls.toMutableSet()
+            if (url in next) next.remove(url) else next.add(url)
+            st.copy(selectedDiffusionUrls = next)
         }
     }
 
@@ -1660,6 +1840,24 @@ class MainViewModel @Inject constructor(
     fun startSelectedDownload() {
         val st = _exploreSheet.value ?: return
         val s = settings.value
+        if (st.isDiffusion) {
+            val selected = st.diffusionFiles.filter { it.downloadUrl in st.selectedDiffusionUrls }
+            val err = downloadManager.enqueueDiffusionFiles(
+                repoId = st.repoId,
+                files = selected,
+                sdModelsRootDir = StoragePaths.DEFAULT_SD_MODELS_DIR,
+                hfToken = s.hfToken,
+                wifiOnly = s.wifiOnlyDownloads,
+                onBatchCompleted = { refreshSdModels() },
+            )
+            if (err != null) {
+                _statusMessage.value = err
+            } else {
+                _exploreSheet.value = null
+                _statusMessage.value = "Diffusion モデル (${selected.size}件) を Download/ExpressLlama/sd へダウンロード開始しました"
+            }
+            return
+        }
         val plan = st.downloadPlan
         if (plan != null) {
             val selected = plan.sidecars.filter { it.file.downloadUrl in st.selectedSidecarPaths }
@@ -1743,24 +1941,55 @@ class MainViewModel @Inject constructor(
         }
     }
 
+    private fun installedPackageVersionCode(pkg: String): Int = runCatching {
+        context.packageManager.getPackageInfo(pkg, 0).longVersionCode.toInt()
+    }.getOrDefault(0)
+
     fun checkForUpdates(silent: Boolean = false) {
         viewModelScope.launch {
             val repo = settings.value.githubRepo.trim().ifBlank { BuildConfig.DEFAULT_GITHUB_REPO }
             val preferredVariant = _hardware.value.preferredEngineVariant
             val installedBuild = pluginLocator.find(preferredVariant)?.llamaBuild ?: 0
+            val installedLinux = installedPackageVersionCode(LINUX_PLUGIN_PACKAGE)
+            val installedSd = installedPackageVersionCode(SD_PLUGIN_PACKAGE)
             val urls = listOf(
                 "https://github.com/$repo/releases/download/app-latest/manifest.json",
                 "https://github.com/$repo/releases/download/engine-${preferredVariant.id}-latest/manifest.json",
+                "https://github.com/$repo/releases/download/engine-linux-latest/manifest.json",
+                "https://github.com/$repo/releases/download/engine-sd-latest/manifest.json",
             )
             val updates = updater.fetchUpdates(
                 manifestUrls = urls,
                 currentAppVersionCode = BuildConfig.VERSION_CODE,
                 preferredVariant = preferredVariant,
                 installedEngineBuild = installedBuild,
+                installedLinuxBuild = installedLinux,
+                installedSdBuild = installedSd,
             )
             _availableUpdates.value = updates
             if (!silent) {
-                _statusMessage.value = if (updates.isEmpty()) "すべて最新バージョンです" else "${updates.size}件の更新があります"
+                _statusMessage.value = if (updates.isEmpty()) "すべて最新バージョンです" else "${updates.size}件の更新・導入可能プラグインがあります"
+            }
+        }
+    }
+
+    fun installOrUpdatePlugin(variant: String) {
+        viewModelScope.launch {
+            val repo = settings.value.githubRepo.trim().ifBlank { BuildConfig.DEFAULT_GITHUB_REPO }
+            val url = "https://github.com/$repo/releases/download/engine-$variant-latest/manifest.json"
+            val updates = updater.fetchUpdates(
+                manifestUrls = listOf(url),
+                currentAppVersionCode = Int.MAX_VALUE,
+                preferredVariant = _hardware.value.preferredEngineVariant,
+                installedEngineBuild = Int.MAX_VALUE,
+                installedLinuxBuild = if (variant == "linux") 0 else -1,
+                installedSdBuild = if (variant == "sd") 0 else -1,
+            )
+            val target = updates.firstOrNull { it is AvailableUpdate.EngineUpdate && it.entry.variant == variant }
+            if (target != null) {
+                startUpdate(target)
+            } else {
+                _statusMessage.value = "$variant プラグインの最新リリースがまだ公開されていません。GitHub Actions でビルド後に自動導入できます。"
             }
         }
     }

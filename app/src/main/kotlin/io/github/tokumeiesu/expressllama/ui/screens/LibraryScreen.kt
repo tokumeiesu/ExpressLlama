@@ -65,6 +65,7 @@ import io.github.tokumeiesu.expressllama.core.model.SidecarAsset
 import io.github.tokumeiesu.expressllama.core.model.SidecarKind
 import io.github.tokumeiesu.expressllama.core.model.SpeculativeMode
 import io.github.tokumeiesu.expressllama.core.model.StoragePaths
+import io.github.tokumeiesu.expressllama.core.runtime.SdModelBundle
 import io.github.tokumeiesu.expressllama.data.AppSettings
 import io.github.tokumeiesu.expressllama.data.DownloadStatus
 import io.github.tokumeiesu.expressllama.data.DownloadTaskState
@@ -75,6 +76,7 @@ import java.util.Locale
 @Composable
 fun LibraryScreen(
     models: List<ModelAsset>,
+    sdModels: List<SdModelBundle>,
     downloads: List<DownloadTaskState>,
     settings: AppSettings,
     engineCapabilities: EngineCapabilities,
@@ -171,7 +173,7 @@ fun LibraryScreen(
         }
 
         item {
-            Text("保存済みモデル (${models.size})", style = MaterialTheme.typography.titleMedium)
+            Text("保存済み LLM モデル (${models.size})", style = MaterialTheme.typography.titleMedium)
         }
 
         if (models.isEmpty()) {
@@ -187,6 +189,43 @@ fun LibraryScreen(
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                }
+            }
+        }
+
+        item {
+            Spacer(Modifier.height(8.dp))
+            Text("Diffusion モデル (${sdModels.size}) — ${StoragePaths.DEFAULT_SD_MODELS_DIR}", style = MaterialTheme.typography.titleMedium)
+        }
+        if (sdModels.isEmpty()) {
+            item {
+                Surface(
+                    shape = RoundedCornerShape(22.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        "Download/ExpressLlama/sd に .safetensors / .gguf を配置するか、「モデル検索」→「Diffusion」タブから追加できます。",
+                        modifier = Modifier.padding(16.dp),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        } else {
+            items(sdModels, key = { it.primaryPath }) { sd ->
+                ElevatedCard(shape = RoundedCornerShape(20.dp), modifier = Modifier.fillMaxWidth()) {
+                    Row(modifier = Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(sd.name, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(formatBytes(sd.sizeBytes), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        Button(onClick = {
+                            viewModel.selectSdModel(sd.primaryPath)
+                            viewModel.notify("画像生成モデルを選択しました: ${sd.name}")
+                            onLoaded()
+                        }) { Text("選択") }
+                    }
                 }
             }
         }

@@ -150,6 +150,7 @@ object AutoAcceleratorSelector {
             explicitContextOverride = overrides.contextSize > 0,
             fitAuto = fitAuto,
             fitTargetMiB = fitTargetMiB,
+            fitCtxSize = if (hardware.totalRamBytes >= 10L * GIB) 8192 else 4096,
             forceNoHost = forceNoHost,
             threads = threads,
             threadsBatch = threadsBatch,
@@ -588,6 +589,7 @@ object AutoAcceleratorSelector {
         explicitContextOverride: Boolean,
         fitAuto: Boolean,
         fitTargetMiB: Int?,
+        fitCtxSize: Int = 8192,
         forceNoHost: Boolean,
         threads: Int,
         threadsBatch: Int,
@@ -648,7 +650,7 @@ object AutoAcceleratorSelector {
                 add("--fit-target"); add(fitTargetMiB.toString())
             }
             if (!explicitContextOverride && engineCapabilities.supportsFitCtx) {
-                add("--fit-ctx"); add("2048")
+                add("--fit-ctx"); add(fitCtxSize.toString())
             }
         } else {
             add("-ngl"); add(if (backend == BackendType.CPU) "0" else "99")

@@ -15,7 +15,9 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -35,6 +37,12 @@ data class ChatPayloadMessage(
     val toolCallId: String? = null,
     val toolName: String? = null,
 )
+
+class ContextOverflowException(
+    val promptTokens: Int,
+    val contextSize: Int,
+    override val message: String,
+) : IOException(message)
 
 sealed interface StreamDelta {
     data class Content(val text: String) : StreamDelta
@@ -103,6 +111,12 @@ class OpenAiSseClient(
 ) {
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
     private val mediaType = "application/json; charset=utf-8".toMediaType()
+
+    fun estimateToolsTokenCount(tools: List<AgentToolDefinition>): Int {
+        if (tools.isEmpty()) return 0
+        val chars = tools.sumOf { it.id.length + it.description.length + it.parametersSchemaJson.length + 48 }
+        return (chars / 3.4).toInt().coerceAtLeast(1)
+    }
 
     internal fun buildChatRequestJson(
         messages: List<ChatPayloadMessage>,
@@ -262,7 +276,14 @@ class OpenAiSseClient(
 
         httpClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) {
-                throw IOException("llama-server HTTP ${resp.code}: ${resp.body?.string().orEmpty().take(300)}")
+                val errBody = resp.body?.string().orEmpty()
+                if (resp.code == 400 && errBody.contains("exceed_context_size_error")) {
+                    val errObj = runCatching { json.parseToJsonElement(errBody).jsonObject["error"]?.jsonObject }.getOrNull()
+                    val nPrompt = errObj?.get("n_prompt_tokens")?.jsonPrimitive?.intOrNull ?: 0
+                    val nCtx = errObj?.get("n_ctx")?.jsonPrimitive?.intOrNull ?: 0
+                    throw ContextOverflowException(nPrompt, nCtx, errBody.take(360))
+                }
+                throw IOException("llama-server HTTP ${resp.code}: ${errBody.take(300)}")
             }
             val body = resp.body ?: throw IOException("Empty SSE response")
             BufferedReader(InputStreamReader(body.byteStream(), Charsets.UTF_8)).useLines { lines ->

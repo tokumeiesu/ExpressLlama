@@ -8,9 +8,11 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -37,6 +39,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
@@ -50,6 +53,8 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
@@ -59,9 +64,13 @@ import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Lightbulb
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Menu
+import androidx.compose.material.icons.rounded.Palette
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Security
+import androidx.compose.material.icons.rounded.SelectAll
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.TravelExplore
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
@@ -116,6 +125,7 @@ import io.github.tokumeiesu.expressllama.core.agent.ToolCallStatus
 import io.github.tokumeiesu.expressllama.core.model.ContextManager
 import io.github.tokumeiesu.expressllama.core.model.EngineCapabilities
 import io.github.tokumeiesu.expressllama.core.model.ModelAsset
+import io.github.tokumeiesu.expressllama.core.model.StoragePaths
 import io.github.tokumeiesu.expressllama.core.runtime.InstalledSdEngine
 import io.github.tokumeiesu.expressllama.core.runtime.LinuxRuntimeStatus
 import io.github.tokumeiesu.expressllama.core.runtime.RuntimeTelemetry
@@ -157,6 +167,7 @@ fun ChatScreen(
     linuxStatus: LinuxRuntimeStatus,
     sdEngine: InstalledSdEngine?,
     sdModels: List<SdModelBundle>,
+    selectedSdModelPath: String?,
     pendingApproval: AgentPendingApproval?,
     pendingQuestion: AgentUserQuestion?,
     agentSwapBanner: String?,
@@ -166,16 +177,22 @@ fun ChatScreen(
     onOpenSidebar: () -> Unit,
     viewModel: MainViewModel,
     onNavigateExplore: () -> Unit,
+    onNavigateExploreDiffusion: () -> Unit,
 ) {
     var input by remember { mutableStateOf("") }
     var questionText by remember { mutableStateOf("") }
     var showModelPicker by remember { mutableStateOf(false) }
+    var showSdModelPicker by remember { mutableStateOf(false) }
     var showAttachSheet by remember { mutableStateOf(false) }
     var showErrorSheet by remember { mutableStateOf(false) }
     var showEffortMenu by remember { mutableStateOf(false) }
     var showPermissionMenu by remember { mutableStateOf(false) }
     var showContextSheet by remember { mutableStateOf(false) }
     var showToolsSheet by remember { mutableStateOf(false) }
+    var actionTargetMsg by remember { mutableStateOf<UiChatMessage?>(null) }
+    var selectingTextMsg by remember { mutableStateOf<UiChatMessage?>(null) }
+    var editingMsg by remember { mutableStateOf<UiChatMessage?>(null) }
+    var editDraft by remember { mutableStateOf("") }
     @Suppress("DEPRECATION")
     val clipboard = LocalClipboardManager.current
     val listState = rememberLazyListState()
@@ -427,6 +444,7 @@ fun ChatScreen(
                         msg = msg,
                         reasoningExpanded = expanded,
                         onToggleReasoning = { viewModel.toggleReasoning(msg.id, expanded) },
+                        onLongPress = { actionTargetMsg = msg },
                     )
                 }
             }
@@ -602,6 +620,25 @@ fun ChatScreen(
                             Icon(Icons.Rounded.KeyboardArrowDown, null, Modifier.size(15.dp))
                         }
 
+                        // 2b. [🎨 Diffusion ⌄] selector pill (same UX as LLM model selector)
+                        val activeSd = sdModels.firstOrNull { it.primaryPath == selectedSdModelPath } ?: sdModels.firstOrNull()
+                        ComposerPill(onClick = { showSdModelPicker = true }) {
+                            Icon(
+                                Icons.Rounded.Palette,
+                                null,
+                                Modifier.size(14.dp),
+                                tint = if (sdEngine != null && activeSd != null) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Text(
+                                text = (activeSd?.name ?: "Diffusion").take(14).let {
+                                    if ((activeSd?.name?.length ?: 0) > 14) "$it…" else it
+                                },
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1,
+                            )
+                            Icon(Icons.Rounded.KeyboardArrowDown, null, Modifier.size(15.dp))
+                        }
+
                         // 3. [💡 xhigh ⌄] reasoning effort dropdown pill
                         Box {
                             ComposerPill(onClick = { showEffortMenu = true }) {
@@ -747,9 +784,11 @@ fun ChatScreen(
             usedTokens = usedContextTokens,
             currentLimit = effectiveContextLimit,
             modelMaxContext = activeModel?.maxContextLength ?: 0,
+            maxOutputTokens = viewModel.currentMaxOutputTokens(),
             contextSettings = settings.contextSettings,
             isCompacting = isCompacting,
             onSelectContextSize = { viewModel.setContextSize(it) },
+            onChangeMaxOutputTokens = { viewModel.setMaxOutputTokens(it) },
             onToggleAutoExpand = { viewModel.setAutoExpandContext(it) },
             onToggleAutoCompact = { viewModel.setAutoCompactContext(it) },
             onCompactNow = { viewModel.compactConversationNow() },
@@ -761,23 +800,209 @@ fun ChatScreen(
         ToolsAndSkillsSheet(
             disabledToolIds = settings.disabledToolIds,
             skills = skills,
-            mcpServers = settings.mcpServers,
-            linuxStatus = linuxStatus,
-            sdEngine = sdEngine,
-            sdModels = sdModels,
-            planSteps = planSteps,
-            goals = settings.agentGoals,
-            scheduledTasks = settings.scheduledTasks,
-            memories = settings.agentMemories,
             onToggleTool = { id, on -> viewModel.toggleToolEnabled(id, on) },
             onToggleSkill = { name, on -> viewModel.toggleSkillEnabled(name, on) },
             onSaveSkill = { name, desc, body -> viewModel.saveCustomSkill(name, desc, body) },
             onDeleteSkill = { name -> viewModel.deleteCustomSkill(name) },
             onImportSkillFile = { skillPicker.launch(arrayOf("text/*", "application/octet-stream")) },
-            onAddMcpServer = { name, url -> viewModel.addMcpServer(name, url) },
-            onRemoveMcpServer = { id -> viewModel.removeMcpServer(id) },
-            onCancelScheduledTask = { id -> viewModel.cancelScheduledTask(id) },
             onDismiss = { showToolsSheet = false },
+        )
+    }
+
+    if (showSdModelPicker) {
+        ModalBottomSheet(
+            onDismissRequest = { showSdModelPicker = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        ) {
+            Column(
+                modifier = Modifier
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp)
+                    .navigationBarsPadding()
+                    .imePadding()
+                    .padding(bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text("Diffusion モデルを選択", style = MaterialTheme.typography.titleLarge)
+                Text(
+                    "保存先: ${StoragePaths.DEFAULT_SD_MODELS_DIR}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (sdEngine == null) {
+                    ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("diffusion.cpp エンジンが未導入です", style = MaterialTheme.typography.titleSmall)
+                            Text("llama.cpp と同じ仕組みで最新版の stable-diffusion.cpp プラグインを自動導入できます。", style = MaterialTheme.typography.bodySmall)
+                            Button(
+                                onClick = {
+                                    viewModel.installOrUpdatePlugin("sd")
+                                    showSdModelPicker = false
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Icon(Icons.Rounded.Download, null, Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text("最新版 diffusion.cpp を自動導入")
+                            }
+                        }
+                    }
+                }
+                if (sdModels.isEmpty()) {
+                    Text(
+                        "Diffusion 重みがまだありません。Hugging Face から取得して Download/ExpressLlama/sd に配置できます。",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    sdModels.forEach { m ->
+                        val selected = m.primaryPath == selectedSdModelPath
+                        ElevatedCard(
+                            modifier = Modifier.fillMaxWidth().clickable {
+                                viewModel.selectSdModel(m.primaryPath)
+                                viewModel.notify("画像生成モデルを選択しました: ${m.name}")
+                                showSdModelPicker = false
+                            },
+                        ) {
+                            Row(modifier = Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Icon(Icons.Rounded.Palette, null, tint = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
+                                Spacer(Modifier.width(12.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(m.name, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(formatBytes(m.sizeBytes), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                                if (selected) Icon(Icons.Rounded.Check, null, tint = MaterialTheme.colorScheme.primary)
+                            }
+                        }
+                    }
+                }
+                Button(
+                    onClick = {
+                        showSdModelPicker = false
+                        onNavigateExploreDiffusion()
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(Icons.Rounded.Download, null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Hugging Face で Diffusion モデルを探す")
+                }
+            }
+        }
+    }
+
+    actionTargetMsg?.let { target ->
+        ModalBottomSheet(
+            onDismissRequest = { actionTargetMsg = null },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+                    .navigationBarsPadding()
+                    .padding(bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text("メッセージ操作", style = MaterialTheme.typography.titleMedium)
+                OutlinedButton(
+                    onClick = {
+                        clipboard.setText(AnnotatedString(target.text))
+                        viewModel.notify("コピーしました")
+                        actionTargetMsg = null
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(Icons.Rounded.ContentCopy, null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("コピー")
+                }
+                OutlinedButton(
+                    onClick = {
+                        selectingTextMsg = target
+                        actionTargetMsg = null
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(Icons.Rounded.SelectAll, null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("テキストを選択")
+                }
+                if (target.isUser) {
+                    OutlinedButton(
+                        onClick = {
+                            editDraft = target.text
+                            editingMsg = target
+                            actionTargetMsg = null
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Icon(Icons.Rounded.Edit, null, Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("編集して再実行")
+                    }
+                    Button(
+                        onClick = {
+                            viewModel.rerunMessage(target.id)
+                            actionTargetMsg = null
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Icon(Icons.Rounded.Refresh, null, Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("再実行")
+                    }
+                }
+            }
+        }
+    }
+
+    selectingTextMsg?.let { target ->
+        AlertDialog(
+            onDismissRequest = { selectingTextMsg = null },
+            title = { Text("テキストを選択") },
+            text = {
+                Box(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    SelectionContainer {
+                        Text(target.text, style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    clipboard.setText(AnnotatedString(target.text))
+                    viewModel.notify("全文をコピーしました")
+                    selectingTextMsg = null
+                }) { Text("全文コピー") }
+            },
+            dismissButton = {
+                TextButton(onClick = { selectingTextMsg = null }) { Text("閉じる") }
+            },
+        )
+    }
+
+    editingMsg?.let { target ->
+        AlertDialog(
+            onDismissRequest = { editingMsg = null },
+            title = { Text("メッセージを編集して再実行") },
+            text = {
+                OutlinedTextField(
+                    value = editDraft,
+                    onValueChange = { editDraft = it },
+                    minLines = 3,
+                    maxLines = 8,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    viewModel.editAndResendMessage(target.id, editDraft)
+                    editingMsg = null
+                }) { Text("再実行") }
+            },
+            dismissButton = {
+                TextButton(onClick = { editingMsg = null }) { Text("キャンセル") }
+            },
         )
     }
 
@@ -979,11 +1204,13 @@ private fun ComposerPill(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ChatBubble(
     msg: UiChatMessage,
     reasoningExpanded: Boolean,
     onToggleReasoning: () -> Unit,
+    onLongPress: () -> Unit,
 ) {
     val contentColor = if (msg.isUser) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
     Row(
@@ -997,7 +1224,13 @@ private fun ChatBubble(
                 RoundedCornerShape(24.dp, 24.dp, 24.dp, 6.dp)
             },
             color = if (msg.isUser) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
-            modifier = Modifier.widthIn(max = 350.dp),
+            modifier = Modifier
+                .widthIn(max = 350.dp)
+                .clip(
+                    if (msg.isUser) RoundedCornerShape(24.dp, 24.dp, 6.dp, 24.dp)
+                    else RoundedCornerShape(24.dp, 24.dp, 24.dp, 6.dp),
+                )
+                .combinedClickable(onClick = {}, onLongClick = onLongPress),
         ) {
             Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
                 if (!msg.isUser && (msg.reasoning.isNotBlank() || msg.isThinkingInProgress)) {

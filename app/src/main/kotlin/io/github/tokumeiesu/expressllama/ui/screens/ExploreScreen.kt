@@ -61,6 +61,7 @@ import io.github.tokumeiesu.expressllama.core.model.HardwareProfile
 import io.github.tokumeiesu.expressllama.core.model.RamFitLevel
 import io.github.tokumeiesu.expressllama.core.model.SidecarKind
 import io.github.tokumeiesu.expressllama.core.model.StoragePaths
+import io.github.tokumeiesu.expressllama.ui.ExploreMode
 import io.github.tokumeiesu.expressllama.ui.ExploreSheetState
 import io.github.tokumeiesu.expressllama.ui.MainViewModel
 import io.github.tokumeiesu.expressllama.ui.formatBytes
@@ -68,6 +69,7 @@ import io.github.tokumeiesu.expressllama.ui.formatBytes
 @Composable
 fun ExploreScreen(
     query: String,
+    exploreMode: ExploreMode,
     activeFeatures: List<FeatureDefinition>,
     selectedFeatureFilterId: String?,
     results: List<HfModelSummary>,
@@ -87,11 +89,29 @@ fun ExploreScreen(
     Column(modifier = Modifier.fillMaxSize()) {
         Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
             Text("Hugging Face モデル検索", style = MaterialTheme.typography.headlineSmall)
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(
+                    selected = exploreMode == ExploreMode.LLM,
+                    onClick = { viewModel.setExploreMode(ExploreMode.LLM) },
+                    label = { Text("LLM (GGUF)") },
+                )
+                FilterChip(
+                    selected = exploreMode == ExploreMode.DIFFUSION,
+                    onClick = { viewModel.setExploreMode(ExploreMode.DIFFUSION) },
+                    label = { Text("Diffusion (画像生成)") },
+                )
+            }
+            Spacer(Modifier.height(8.dp))
             OutlinedTextField(
                 value = query,
                 onValueChange = { viewModel.updateHfQuery(it) },
-                placeholder = { Text("Qwen4 / Gemma 4 / モデル名など") },
+                placeholder = {
+                    Text(
+                        if (exploreMode == ExploreMode.DIFFUSION) "FLUX / SDXL / Qwen-Image など"
+                        else "Qwen4 / Gemma 4 / モデル名など",
+                    )
+                },
                 singleLine = true,
                 shape = RoundedCornerShape(24.dp),
                 trailingIcon = {
@@ -104,21 +124,23 @@ fun ExploreScreen(
                 modifier = Modifier.fillMaxWidth(),
             )
             Spacer(Modifier.height(8.dp))
-            Row(
-                modifier = Modifier.horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                FilterChip(
-                    selected = selectedFeatureFilterId == null,
-                    onClick = { viewModel.selectHfFeatureFilter(null) },
-                    label = { Text("すべて") },
-                )
-                filterChips.forEach { feat ->
+            if (exploreMode == ExploreMode.LLM) {
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                     FilterChip(
-                        selected = selectedFeatureFilterId == feat.id,
-                        onClick = { viewModel.selectHfFeatureFilter(feat.id) },
-                        label = { Text(feat.displayName) },
+                        selected = selectedFeatureFilterId == null,
+                        onClick = { viewModel.selectHfFeatureFilter(null) },
+                        label = { Text("すべて") },
                     )
+                    filterChips.forEach { feat ->
+                        FilterChip(
+                            selected = selectedFeatureFilterId == feat.id,
+                            onClick = { viewModel.selectHfFeatureFilter(feat.id) },
+                            label = { Text(feat.displayName) },
+                        )
+                    }
                 }
             }
         }
@@ -183,7 +205,7 @@ fun ExploreScreen(
                 Text(exploreSheet.repoId, style = MaterialTheme.typography.titleLarge)
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    "保存先: $modelsDir",
+                    "保存先: ${if (exploreSheet.isDiffusion) StoragePaths.DEFAULT_SD_MODELS_DIR else modelsDir}",
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
@@ -200,6 +222,46 @@ fun ExploreScreen(
                         "取得エラー: ${exploreSheet.error}",
                         color = MaterialTheme.colorScheme.error,
                     )
+
+                    exploreSheet.isDiffusion -> {
+                        Text(
+                            "重み・VAE・テキストエンコーダーを選択 (.safetensors / .gguf)",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        if (exploreSheet.diffusionFiles.isEmpty()) {
+                            Text("対応ファイルが見つかりませんでした。", style = MaterialTheme.typography.bodyMedium)
+                        } else {
+                            exploreSheet.diffusionFiles.forEach { f ->
+                                val checked = f.downloadUrl in exploreSheet.selectedDiffusionUrls
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().clickable { viewModel.toggleExploreDiffusionFile(f.downloadUrl) }.padding(vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Checkbox(checked = checked, onCheckedChange = { viewModel.toggleExploreDiffusionFile(f.downloadUrl) })
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(f.path.substringAfterLast('/'), style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text(formatBytes(f.sizeBytes), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                }
+                            }
+                        }
+                        Spacer(Modifier.height(16.dp))
+                        val totalBytes = exploreSheet.diffusionFiles
+                            .filter { it.downloadUrl in exploreSheet.selectedDiffusionUrls }
+                            .sumOf { it.sizeBytes }
+                        Button(
+                            onClick = { viewModel.startSelectedDownload() },
+                            enabled = exploreSheet.selectedDiffusionUrls.isNotEmpty(),
+                            shape = RoundedCornerShape(24.dp),
+                            modifier = Modifier.fillMaxWidth().height(52.dp),
+                        ) {
+                            Icon(Icons.Rounded.Download, null, Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("Diffusion モデルをダウンロード (${formatBytes(totalBytes)})")
+                        }
+                    }
 
                     exploreSheet.bundles.isEmpty() && exploreSheet.companionOnlyItems.isNotEmpty() -> {
                         Text(

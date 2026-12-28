@@ -248,6 +248,59 @@ class HuggingFaceClient(
         files to baseModels
     }
 
+    suspend fun searchDiffusionModels(
+        query: String,
+        limit: Int = 30,
+    ): List<HfModelSummary> = withContext(Dispatchers.IO) {
+        val q = query.trim()
+        val url = "$baseUrl/api/models".toHttpUrl().newBuilder()
+            .addQueryParameter("filter", "text-to-image")
+            .addQueryParameter("sort", if (q.isBlank()) "trendingScore" else "downloads")
+            .addQueryParameter("direction", "-1")
+            .addQueryParameter("limit", limit.toString())
+            .apply { if (q.isNotEmpty()) addQueryParameter("search", q) }
+            .build()
+        val raw = json.decodeFromString<List<RawHfModel>>(getText(url.toString()))
+        raw.map {
+            val isGated = when (val g = it.gated) {
+                is JsonPrimitive -> g.content != "false" && g.content.isNotBlank()
+                else -> false
+            }
+            HfModelSummary(
+                id = it.id,
+                author = it.author ?: it.id.substringBefore('/', ""),
+                downloads = it.downloads,
+                likes = it.likes,
+                tags = it.tags,
+                lastModified = it.lastModified,
+                gated = isGated,
+            )
+        }
+    }
+
+    suspend fun fetchDiffusionRepoFiles(repoId: String): List<HfFileEntry> = withContext(Dispatchers.IO) {
+        val url = "$baseUrl/api/models/$repoId?blobs=true"
+        val raw = json.decodeFromString<RawHfModel>(getText(url))
+        raw.siblings
+            .filter { s ->
+                val l = s.rfilename.lowercase()
+                l.endsWith(".safetensors") || l.endsWith(".gguf") || l.endsWith(".ckpt") || l.endsWith(".sft")
+            }
+            .map { s ->
+                val size = s.lfs?.size ?: s.size ?: 0L
+                val encodedPath = s.rfilename.split('/').joinToString("/") { seg ->
+                    java.net.URLEncoder.encode(seg, "UTF-8").replace("+", "%20")
+                }
+                HfFileEntry(
+                    path = s.rfilename,
+                    sizeBytes = size,
+                    lfsSha256 = s.lfs?.sha256,
+                    downloadUrl = "$baseUrl/$repoId/resolve/main/$encodedPath?download=true",
+                )
+            }
+            .sortedBy { it.sizeBytes }
+    }
+
     /**
      * Groups main model GGUFs (combining sharded GGUF sets) separately from companions
      * (mmproj, DFlash/MTP, LoRA, Repair-LoRA, Control Vectors, Vocoder, and rule-defined types).

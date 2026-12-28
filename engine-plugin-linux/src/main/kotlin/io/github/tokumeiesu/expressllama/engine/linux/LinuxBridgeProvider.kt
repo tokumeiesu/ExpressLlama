@@ -1,7 +1,8 @@
 /*
  * ExpressLlama Linux Engine Plugin
  * Copyright (C) 2026 DroidDeck contributors
- * Modified 2026-12-28 for ExpressLlama headless Linux agent IPC.
+ * Modified 2026-12-28 for ExpressLlama headless Linux agent IPC, automatic Ubuntu rootfs setup,
+ * DroidDeck desktop handoff, and MCP bridge support.
  *
  * Adapted from DroidDeck's AgentBridgeProvider.kt (GPL-3.0-or-later).
  * Licensed under GPL-3.0-or-later. See LICENSE and PROVENANCE.md.
@@ -10,6 +11,7 @@ package io.github.tokumeiesu.expressllama.engine.linux
 
 import android.content.ContentProvider
 import android.content.ContentValues
+import android.content.Intent
 import android.database.Cursor
 import android.net.Uri
 import android.os.Binder
@@ -38,17 +40,44 @@ class LinuxBridgeProvider : ContentProvider() {
             "status" -> {
                 val proot = DroidDeckGuestRunner.isProotReady(ctx)
                 val rootfs = DroidDeckGuestRunner.isRootfsInstalled(ctx)
+                val droidDeckApp = runCatching {
+                    ctx.packageManager.getPackageInfo("com.droiddeck.launcher", 0)
+                    true
+                }.getOrDefault(false)
+                val detail = when {
+                    RootfsInstaller.isInstalling -> RootfsInstaller.statusMessage
+                    proot && rootfs -> "Ubuntu rootfs + DroidDeck proot 準備完了"
+                    !proot -> "PRoot バイナリ未同梱"
+                    else -> RootfsInstaller.statusMessage.ifBlank {
+                        "Ubuntu rootfs 未展開 (${DroidDeckGuestRunner.rootDir(ctx).absolutePath})"
+                    }
+                }
                 Bundle().apply {
                     putBoolean("prootReady", proot)
                     putBoolean("rootfsInstalled", rootfs)
-                    putString(
-                        "detail",
-                        when {
-                            proot && rootfs -> "Ubuntu rootfs + DroidDeck proot 準備完了"
-                            !proot -> "PRoot バイナリ未同梱"
-                            else -> "Ubuntu rootfs 未展開 (${DroidDeckGuestRunner.rootDir(ctx).absolutePath})"
-                        },
-                    )
+                    putBoolean("installing", RootfsInstaller.isInstalling)
+                    putBoolean("droidDeckDesktopApp", droidDeckApp)
+                    putString("detail", detail)
+                }
+            }
+            "install_rootfs" -> {
+                val started = RootfsInstaller.startInstallAsync(ctx)
+                Bundle().apply {
+                    putBoolean("started", started)
+                    putString("detail", RootfsInstaller.statusMessage)
+                }
+            }
+            "launch_desktop" -> {
+                val launch = ctx.packageManager.getLaunchIntentForPackage("com.droiddeck.launcher")
+                if (launch != null) {
+                    launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    ctx.startActivity(launch)
+                    Bundle().apply { putBoolean("ok", true); putString("output", "DroidDeck デスクトップを起動しました") }
+                } else {
+                    Bundle().apply {
+                        putBoolean("ok", false)
+                        putString("output", "DroidDeck デスクトップアプリ本体 (com.droiddeck.launcher) が未インストールです。https://github.com/Droid-Deck/DroidDeck/releases から導入すると完全な Linux デスクトップと連携できます。")
+                    }
                 }
             }
             "exec" -> {
