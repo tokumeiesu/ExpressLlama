@@ -16,6 +16,7 @@ object DatabaseModule {
     @Singleton
     fun provideChatDatabase(@ApplicationContext context: Context): ChatDatabase =
         Room.databaseBuilder(context, ChatDatabase::class.java, "expressllama_chat.db")
+            .addMigrations(MIGRATION_1_2)
             .fallbackToDestructiveMigration(dropAllTables = true)
             .build()
 

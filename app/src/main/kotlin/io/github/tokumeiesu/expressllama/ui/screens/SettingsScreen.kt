@@ -116,6 +116,21 @@ fun SettingsScreen(
                             color = MaterialTheme.colorScheme.tertiary,
                         )
                     }
+                    OutlinedButton(
+                        onClick = { viewModel.reoptimizeSpeed() },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("最速バックエンド・最新 llama.cpp 最適化を再検出")
+                    }
+                    if (settings.speedHistory.isNotEmpty()) {
+                        Text(
+                            "実測速度履歴: " + settings.speedHistory.takeLast(4).joinToString(" / ") {
+                                "${it.backend.name}: ${"%.1f".format(it.tokensPerSecond)} tok/s"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                     if (engineCapabilities.isProbed) {
                         val memCaps = buildList {
                             if (engineCapabilities.supportsFit) add("--fit")

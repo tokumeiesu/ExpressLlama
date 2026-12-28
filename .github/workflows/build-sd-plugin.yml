@@ -1,0 +1,81 @@
+name: Build Diffusion Engine Plugin (stable-diffusion.cpp)
+
+on:
+  workflow_dispatch:
+    inputs:
+      sd_ref:
+        description: "leejet/stable-diffusion.cpp branch or tag"
+        required: false
+        default: "master"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-sd-plugin:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          java-version: "21"
+          distribution: temurin
+
+      - uses: android-actions/setup-android@v4
+        with:
+          log-accepted-android-sdk-licenses: false
+
+      - name: Install NDK r29 and LunarG Vulkan SDK
+        run: |
+          sdkmanager "ndk;29.0.14206865"
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends ninja-build cmake libvulkan-dev wget
+          wget -qO - https://packages.lunarg.com/lunarg-signing-key-pub.asc | sudo tee /etc/apt/trusted.gpg.d/lunarg.asc >/dev/null
+          sudo wget -qO /etc/apt/sources.list.d/lunarg-vulkan-noble.list https://packages.lunarg.com/vulkan/lunarg-vulkan-noble.list
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends vulkan-sdk
+          echo "ANDROID_NDK=${ANDROID_HOME}/ndk/29.0.14206865" >> "$GITHUB_ENV"
+          echo "VULKAN_GLSLC_EXECUTABLE=$(command -v glslc)" >> "$GITHUB_ENV"
+
+      - name: Checkout leejet/stable-diffusion.cpp
+        uses: actions/checkout@v4
+        with:
+          repository: leejet/stable-diffusion.cpp
+          ref: ${{ inputs.sd_ref }}
+          path: sd-cpp-src
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Cross-compile stable-diffusion.cpp for Android arm64-v8a
+        run: |
+          chmod +x scripts/build_sd_plugin.sh
+          ./scripts/build_sd_plugin.sh sd-cpp-src
+
+      - name: Restore signing keystore (optional)
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [[ -n "$KEYSTORE_BASE64" ]]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            echo "KEYSTORE_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+          fi
+
+      - name: Assemble Diffusion Plugin APK
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          TAG: ${{ inputs.sd_ref }}
+        run: |
+          chmod +x gradlew
+          ./gradlew :engine-plugin-sd:assembleRelease \
+            -PsdTag="$TAG" -PsdBuild="${GITHUB_RUN_NUMBER}" --no-daemon
+          mkdir -p dist
+          cp engine-plugin-sd/build/outputs/apk/release/engine-plugin-sd-release.apk \
+            "dist/expressllama-engine-sd-${TAG}.apk"
+
+      - name: Upload SD plugin artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: expressllama-sd-plugin-apk
+          path: dist/expressllama-engine-sd-*.apk

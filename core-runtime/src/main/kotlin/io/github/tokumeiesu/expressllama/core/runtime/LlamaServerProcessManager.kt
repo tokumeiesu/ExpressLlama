@@ -16,8 +16,10 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
@@ -803,6 +805,61 @@ class LlamaServerProcessManager(
             }
         }.getOrNull()
     }
+
+    /** Saves slot KV cache via llama-server POST /slots/{slotId}?action=save (requires --slot-save-path). */
+    suspend fun saveSlot(port: Int, apiKey: String? = null, slotId: Int = 0, fileName: String = "slot-0.bin"): Boolean =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val body = """{"filename":"$fileName"}""".toRequestBody("application/json; charset=utf-8".toMediaType())
+                val req = Request.Builder()
+                    .url("http://127.0.0.1:$port/slots/$slotId?action=save")
+                    .post(body)
+                    .apply { if (!apiKey.isNullOrBlank()) header("Authorization", "Bearer $apiKey") }
+                    .build()
+                httpClient.newCall(req).execute().use { it.isSuccessful }
+            }.getOrDefault(false)
+        }
+
+    /** Restores slot KV cache via llama-server POST /slots/{slotId}?action=restore. */
+    suspend fun restoreSlot(port: Int, apiKey: String? = null, slotId: Int = 0, fileName: String = "slot-0.bin"): Boolean =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val body = """{"filename":"$fileName"}""".toRequestBody("application/json; charset=utf-8".toMediaType())
+                val req = Request.Builder()
+                    .url("http://127.0.0.1:$port/slots/$slotId?action=restore")
+                    .post(body)
+                    .apply { if (!apiKey.isNullOrBlank()) header("Authorization", "Bearer $apiKey") }
+                    .build()
+                httpClient.newCall(req).execute().use { it.isSuccessful }
+            }.getOrDefault(false)
+        }
+
+    /** Checks llama-server /props `is_sleeping` status without waking a sleeping server. */
+    suspend fun isSleeping(port: Int, apiKey: String? = null): Boolean =
+        fetchServerProps(port, apiKey)?.isSleeping == true
+
+    /**
+     * Attempts router-mode unload first (`POST /models/unload?wait=1`) when supported;
+     * otherwise cleanly stops the server process to release 100% of RAM/VRAM for diffusion.cpp.
+     */
+    suspend fun sleepOrUnloadForMemory(port: Int, apiKey: String? = null, modelId: String? = null): Boolean =
+        withContext(Dispatchers.IO) {
+            if (isSleeping(port, apiKey)) return@withContext true
+            if (!modelId.isNullOrBlank()) {
+                val unloaded = runCatching {
+                    val body = """{"model":"$modelId"}""".toRequestBody("application/json; charset=utf-8".toMediaType())
+                    val req = Request.Builder()
+                        .url("http://127.0.0.1:$port/models/unload?wait=1")
+                        .post(body)
+                        .apply { if (!apiKey.isNullOrBlank()) header("Authorization", "Bearer $apiKey") }
+                        .build()
+                    httpClient.newCall(req).execute().use { it.isSuccessful }
+                }.getOrDefault(false)
+                if (unloaded) return@withContext true
+            }
+            stop()
+            true
+        }
 
     fun stop() {
         process?.let { proc ->

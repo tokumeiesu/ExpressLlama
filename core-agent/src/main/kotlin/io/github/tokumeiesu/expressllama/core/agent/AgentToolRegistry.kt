@@ -1,0 +1,279 @@
+package io.github.tokumeiesu.expressllama.core.agent
+
+/**
+ * Built-in catalog of 40 real, working AI agent tools covering web access, filesystem,
+ * Linux/Android commands, system info, task planning, goals, memory, subagents,
+ * scheduling, user interaction, skills/MCP, and diffusion.cpp image generation.
+ */
+object AgentToolRegistry {
+    val ALL_TOOLS: List<AgentToolDefinition> = listOf(
+        // --- Internet / Web (4) ---
+        tool(
+            "web_search", "Web検索", ToolCategory.WEB, ToolRisk.READ_ONLY,
+            "インターネット上で最新情報を検索し、タイトル・URL・要約を返します。",
+            """{"type":"object","properties":{"query":{"type":"string","description":"検索クエリ"},"max_results":{"type":"integer","description":"最大件数(1-10)","default":5}},"required":["query"]}""",
+        ),
+        tool(
+            "read_webpage", "Webページを読む", ToolCategory.WEB, ToolRisk.READ_ONLY,
+            "指定URLのWebページを取得し、HTMLを整形して本文テキストを返します。",
+            """{"type":"object","properties":{"url":{"type":"string","description":"http/https URL"},"max_chars":{"type":"integer","description":"最大文字数","default":16000}},"required":["url"]}""",
+        ),
+        tool(
+            "http_request", "HTTPリクエスト", ToolCategory.WEB, ToolRisk.SAFE_WRITE,
+            "REST API等へGET/POST/HEADリクエストを送信し、ステータスと本文を返します。",
+            """{"type":"object","properties":{"url":{"type":"string"},"method":{"type":"string","default":"GET"},"headers":{"type":"object"},"body":{"type":"string"},"max_chars":{"type":"integer","default":12000}},"required":["url"]}""",
+        ),
+        tool(
+            "download_file", "ファイルダウンロード", ToolCategory.WEB, ToolRisk.SAFE_WRITE,
+            "URLからファイルをダウンロードしてローカルパスへ保存します。",
+            """{"type":"object","properties":{"url":{"type":"string"},"path":{"type":"string","description":"保存先パス"}},"required":["url","path"]}""",
+        ),
+
+        // --- Computer Files (10) ---
+        tool(
+            "list_dir", "ディレクトリ一覧", ToolCategory.FILES, ToolRisk.READ_ONLY,
+            "指定フォルダ内のファイル・サブフォルダ一覧とサイズを返します。",
+            """{"type":"object","properties":{"path":{"type":"string","description":"対象パス（省略時はワークスペース）"}}}""",
+        ),
+        tool(
+            "read_file", "ファイル読み込み", ToolCategory.FILES, ToolRisk.READ_ONLY,
+            "テキストファイルを指定行範囲で読み込みます。",
+            """{"type":"object","properties":{"path":{"type":"string"},"start_line":{"type":"integer","default":1},"end_line":{"type":"integer","default":300}},"required":["path"]}""",
+        ),
+        tool(
+            "write_file", "ファイル書き込み", ToolCategory.FILES, ToolRisk.SAFE_WRITE,
+            "ファイルを作成・上書き、または末尾へ追記します。",
+            """{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"append":{"type":"boolean","default":false}},"required":["path","content"]}""",
+        ),
+        tool(
+            "edit_file", "ファイル部分編集", ToolCategory.FILES, ToolRisk.SAFE_WRITE,
+            "ファイル内の完全一致する文字列を置換して編集します。",
+            """{"type":"object","properties":{"path":{"type":"string"},"target":{"type":"string"},"replacement":{"type":"string"}},"required":["path","target","replacement"]}""",
+        ),
+        tool(
+            "delete_file", "ファイル削除", ToolCategory.FILES, ToolRisk.HIGH,
+            "ファイルまたは空でないディレクトリを削除します。",
+            """{"type":"object","properties":{"path":{"type":"string"},"recursive":{"type":"boolean","default":false}},"required":["path"]}""",
+        ),
+        tool(
+            "search_files", "ファイル名検索", ToolCategory.FILES, ToolRisk.READ_ONLY,
+            "フォルダ配下からパターンに一致するファイルパスを検索します。",
+            """{"type":"object","properties":{"path":{"type":"string"},"pattern":{"type":"string"},"max_results":{"type":"integer","default":50}},"required":["pattern"]}""",
+        ),
+        tool(
+            "grep_text", "テキスト検索(grep)", ToolCategory.FILES, ToolRisk.READ_ONLY,
+            "ファイル群から正規表現・キーワードに一致する行を検索します。",
+            """{"type":"object","properties":{"path":{"type":"string"},"query":{"type":"string"},"ignore_case":{"type":"boolean","default":true},"max_results":{"type":"integer","default":50}},"required":["query"]}""",
+        ),
+        tool(
+            "file_info", "ファイル情報取得", ToolCategory.FILES, ToolRisk.READ_ONLY,
+            "ファイルのサイズ・更新日時・権限・種別・SHA-256を返します。",
+            """{"type":"object","properties":{"path":{"type":"string"},"hash":{"type":"boolean","default":false}},"required":["path"]}""",
+        ),
+        tool(
+            "move_file", "ファイル移動・名前変更", ToolCategory.FILES, ToolRisk.SAFE_WRITE,
+            "ファイルやフォルダを移動またはリネームします。",
+            """{"type":"object","properties":{"source":{"type":"string"},"destination":{"type":"string"}},"required":["source","destination"]}""",
+        ),
+        tool(
+            "copy_file", "ファイルコピー", ToolCategory.FILES, ToolRisk.SAFE_WRITE,
+            "ファイルやフォルダをコピーします。",
+            """{"type":"object","properties":{"source":{"type":"string"},"destination":{"type":"string"}},"required":["source","destination"]}""",
+        ),
+
+        // --- Commands & Linux (6) ---
+        tool(
+            "run_command", "コマンド実行", ToolCategory.COMMAND, ToolRisk.HIGH,
+            "シェルコマンドを実行します。DroidDeck Linuxプラグイン導入時はUbuntu proot内で、未導入時はAndroidシェルで実行します。",
+            """{"type":"object","properties":{"command":{"type":"string"},"cwd":{"type":"string"},"timeout_seconds":{"type":"integer","default":60}},"required":["command"]}""",
+        ),
+        tool(
+            "run_linux_command", "Linuxコマンド実行", ToolCategory.COMMAND, ToolRisk.HIGH,
+            "DroidDeck Ubuntu proot環境内でLinuxコマンドを明示的に実行します。",
+            """{"type":"object","properties":{"command":{"type":"string"},"cwd":{"type":"string","default":"/root"},"timeout_seconds":{"type":"integer","default":90}},"required":["command"]}""",
+        ),
+        tool(
+            "background_command", "バックグラウンド実行", ToolCategory.COMMAND, ToolRisk.HIGH,
+            "長時間コマンドをバックグラウンドジョブとして開始し、job_idを返します。",
+            """{"type":"object","properties":{"command":{"type":"string"},"cwd":{"type":"string"}},"required":["command"]}""",
+        ),
+        tool(
+            "check_process", "プロセス状況確認", ToolCategory.COMMAND, ToolRisk.READ_ONLY,
+            "バックグラウンドジョブの状態と最新出力ログを取得します。",
+            """{"type":"object","properties":{"job_id":{"type":"string"}}}""",
+        ),
+        tool(
+            "kill_process", "プロセス停止", ToolCategory.COMMAND, ToolRisk.HIGH,
+            "実行中のバックグラウンドジョブを強制停止します。",
+            """{"type":"object","properties":{"job_id":{"type":"string"}},"required":["job_id"]}""",
+        ),
+        tool(
+            "install_package", "Linuxパッケージ導入", ToolCategory.COMMAND, ToolRisk.HIGH,
+            "Linux環境でaptまたはpipを使ってパッケージをインストールします。",
+            """{"type":"object","properties":{"manager":{"type":"string","enum":["apt","pip"],"default":"apt"},"package":{"type":"string"}},"required":["package"]}""",
+        ),
+
+        // --- System Info & Date/Time (4) ---
+        tool(
+            "get_system_info", "端末・PC情報取得", ToolCategory.SYSTEM, ToolRisk.READ_ONLY,
+            "SoC・GPU・RAM・ストレージ空き容量・OS・バッテリー・温度・IP・導入済みプラグイン状態を返します。",
+            """{"type":"object","properties":{}}""",
+        ),
+        tool(
+            "get_datetime", "日付と時刻", ToolCategory.SYSTEM, ToolRisk.READ_ONLY,
+            "現在の日付・時刻・曜日・タイムゾーン・Unixエポック秒を返します。",
+            """{"type":"object","properties":{"timezone":{"type":"string","description":"例: Asia/Tokyo（省略時は端末設定）"}}}""",
+        ),
+        tool(
+            "list_installed_engines", "エンジン一覧", ToolCategory.SYSTEM, ToolRisk.READ_ONLY,
+            "導入済み推論エンジン（Snapdragon/Vulkan/Linux/SD）と対応機能・最適化フラグを返します。",
+            """{"type":"object","properties":{}}""",
+        ),
+        tool(
+            "get_model_info", "モデル情報取得", ToolCategory.SYSTEM, ToolRisk.READ_ONLY,
+            "現在ロード中のモデル・量子化・コンテキスト上限・実測速度(tok/s)・使用率を返します。",
+            """{"type":"object","properties":{}}""",
+        ),
+
+        // --- Task Planning & Goals (5) ---
+        tool(
+            "update_plan", "タスク計画更新", ToolCategory.PLANNING, ToolRisk.READ_ONLY,
+            "ユーザーへ表示する段階的タスク計画リストを更新します。",
+            """{"type":"object","properties":{"steps":{"type":"array","items":{"type":"object","properties":{"title":{"type":"string"},"status":{"type":"string","enum":["pending","in_progress","done","failed","skipped"]}},"required":["title","status"]}}},"required":["steps"]}""",
+        ),
+        tool(
+            "get_plan", "タスク計画取得", ToolCategory.PLANNING, ToolRisk.READ_ONLY,
+            "現在のタスク計画と進捗状態を取得します。",
+            """{"type":"object","properties":{}}""",
+        ),
+        tool(
+            "create_goal", "タスク目標作成", ToolCategory.PLANNING, ToolRisk.SAFE_WRITE,
+            "達成条件付きの永続的なタスク目標を作成します。",
+            """{"type":"object","properties":{"title":{"type":"string"},"criteria":{"type":"string"}},"required":["title","criteria"]}""",
+        ),
+        tool(
+            "update_goal", "タスク目標更新", ToolCategory.PLANNING, ToolRisk.SAFE_WRITE,
+            "既存目標の進捗メモや状態(active/completed/paused/failed)を更新します。",
+            """{"type":"object","properties":{"id":{"type":"string"},"status":{"type":"string"},"progress_note":{"type":"string"}},"required":["id"]}""",
+        ),
+        tool(
+            "list_goals", "タスク目標一覧", ToolCategory.PLANNING, ToolRisk.READ_ONLY,
+            "保存済みのタスク目標一覧を返します。",
+            """{"type":"object","properties":{}}""",
+        ),
+
+        // --- Persistent Memory (3) ---
+        tool(
+            "memory_save", "メモリ保存", ToolCategory.MEMORY, ToolRisk.SAFE_WRITE,
+            "将来の会話でも参照できるよう重要な事実・好みを永続メモリに保存します。",
+            """{"type":"object","properties":{"key":{"type":"string"},"value":{"type":"string"},"tags":{"type":"array","items":{"type":"string"}}},"required":["key","value"]}""",
+        ),
+        tool(
+            "memory_read", "メモリ読み込み", ToolCategory.MEMORY, ToolRisk.READ_ONLY,
+            "キーを指定してメモリ値を読み込みます。",
+            """{"type":"object","properties":{"key":{"type":"string"}},"required":["key"]}""",
+        ),
+        tool(
+            "memory_search", "メモリ検索", ToolCategory.MEMORY, ToolRisk.READ_ONLY,
+            "キーワードまたはタグで永続メモリを検索します。",
+            """{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}""",
+        ),
+
+        // --- Subagents (2) ---
+        tool(
+            "invoke_subagent", "サブエージェント起動", ToolCategory.SUBAGENT, ToolRisk.SAFE_WRITE,
+            "独立したコンテキストでサブエージェントを起動し、調査・要約・コード分析の結果を返します。",
+            """{"type":"object","properties":{"role":{"type":"string","description":"役割名"},"task":{"type":"string","description":"依頼内容"},"allow_web":{"type":"boolean","default":false}},"required":["role","task"]}""",
+        ),
+        tool(
+            "list_subagents", "サブエージェント履歴", ToolCategory.SUBAGENT, ToolRisk.READ_ONLY,
+            "起動済み・完了済みのサブエージェント実行履歴を返します。",
+            """{"type":"object","properties":{}}""",
+        ),
+
+        // --- Task Schedule (3) ---
+        tool(
+            "schedule_task", "タスクスケジュール", ToolCategory.SCHEDULE, ToolRisk.SAFE_WRITE,
+            "指定秒数後または定期的な間隔で実行するタスクをスケジュールします。",
+            """{"type":"object","properties":{"title":{"type":"string"},"prompt":{"type":"string"},"delay_seconds":{"type":"integer"},"interval_minutes":{"type":"integer"}},"required":["title","prompt"]}""",
+        ),
+        tool(
+            "list_scheduled_tasks", "スケジュール一覧", ToolCategory.SCHEDULE, ToolRisk.READ_ONLY,
+            "登録済みのスケジュールタスク一覧を返します。",
+            """{"type":"object","properties":{}}""",
+        ),
+        tool(
+            "cancel_scheduled_task", "スケジュール削除", ToolCategory.SCHEDULE, ToolRisk.SAFE_WRITE,
+            "スケジュールタスクをキャンセル・削除します。",
+            """{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}""",
+        ),
+
+        // --- User Interaction (1) ---
+        tool(
+            "ask_user", "ユーザーに質問", ToolCategory.INTERACTION, ToolRisk.READ_ONLY,
+            "仕様の選択や確認が必要なときに、選択肢ボタン付きでユーザーへ質問します。",
+            """{"type":"object","properties":{"question":{"type":"string"},"options":{"type":"array","items":{"type":"string"}},"allow_free_text":{"type":"boolean","default":true}},"required":["question"]}""",
+        ),
+
+        // --- Skills & MCP (4) ---
+        tool(
+            "list_skills", "スキル一覧", ToolCategory.SKILLS, ToolRisk.READ_ONLY,
+            "導入済みSKILL.mdスキルの一覧と説明を返します。",
+            """{"type":"object","properties":{}}""",
+        ),
+        tool(
+            "read_skill", "スキル読み込み", ToolCategory.SKILLS, ToolRisk.READ_ONLY,
+            "指定したスキルの手順書(SKILL.md本文)を読み込みます。",
+            """{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}""",
+        ),
+        tool(
+            "save_skill", "スキル作成・更新", ToolCategory.SKILLS, ToolRisk.SAFE_WRITE,
+            "再利用可能なSKILL.mdスキルを保存します。",
+            """{"type":"object","properties":{"name":{"type":"string"},"description":{"type":"string"},"body":{"type":"string"}},"required":["name","description","body"]}""",
+        ),
+        tool(
+            "call_mcp_tool", "MCPツール実行", ToolCategory.SKILLS, ToolRisk.HIGH,
+            "登録済みHTTP MCPサーバーのツールを呼び出します。",
+            """{"type":"object","properties":{"server":{"type":"string"},"tool":{"type":"string"},"arguments":{"type":"object"}},"required":["server","tool"]}""",
+        ),
+
+        // --- Media / diffusion.cpp (1) ---
+        tool(
+            "generate_image", "画像生成(diffusion.cpp)", ToolCategory.MEDIA, ToolRisk.SAFE_WRITE,
+            "LLMを一時スリープ/停止してRAMを解放し、stable-diffusion.cppで画像を生成・会話へ埋め込んだ後にLLMを再ロードして会話を再開します。",
+            """{"type":"object","properties":{"prompt":{"type":"string","description":"英語推奨の詳細な画像生成プロンプト"},"negative_prompt":{"type":"string","default":""},"width":{"type":"integer","default":512},"height":{"type":"integer","default":512},"steps":{"type":"integer","default":0,"description":"0でモデル最適値を自動選択"},"cfg_scale":{"type":"number","default":0,"description":"0でモデル最適値を自動選択"},"seed":{"type":"integer","default":-1}},"required":["prompt"]}""",
+        ),
+    )
+
+    // Note: 4 + 10 + 6 + 4 + 5 + 3 + 2 + 3 + 1 + 4 + 1 = 43 real tools (badge shows live enabled count!).
+    fun byId(id: String): AgentToolDefinition? = ALL_TOOLS.firstOrNull { it.id == id }
+
+    fun enabledTools(
+        disabledIds: Set<String>,
+        webEnabled: Boolean,
+        permissionMode: AgentPermissionMode,
+        includeMedia: Boolean = true,
+    ): List<AgentToolDefinition> = ALL_TOOLS.filter { t ->
+        if (t.id in disabledIds) return@filter false
+        if (!webEnabled && t.category == ToolCategory.WEB) return@filter false
+        if (!includeMedia && t.category == ToolCategory.MEDIA) return@filter false
+        if (permissionMode == AgentPermissionMode.PLAN && permissionMode.isBlockedInPlanMode(t)) return@filter false
+        true
+    }
+
+    private fun tool(
+        id: String,
+        displayName: String,
+        category: ToolCategory,
+        risk: ToolRisk,
+        description: String,
+        schema: String,
+    ) = AgentToolDefinition(
+        id = id,
+        displayName = displayName,
+        description = description,
+        category = category,
+        risk = risk,
+        parametersSchemaJson = schema,
+    )
+}

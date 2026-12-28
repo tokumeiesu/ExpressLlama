@@ -1,16 +1,26 @@
 package io.github.tokumeiesu.expressllama.data
 
 import android.content.Context
+import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.floatPreferencesKey
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import dagger.hilt.android.qualifiers.ApplicationContext
 import io.github.tokumeiesu.expressllama.BuildConfig
+import io.github.tokumeiesu.expressllama.core.agent.AgentGoal
+import io.github.tokumeiesu.expressllama.core.agent.AgentMemoryEntry
+import io.github.tokumeiesu.expressllama.core.agent.AgentPermissionMode
+import io.github.tokumeiesu.expressllama.core.agent.AgentScheduledTask
+import io.github.tokumeiesu.expressllama.core.agent.McpServerConfig
 import io.github.tokumeiesu.expressllama.core.model.AccelerationFailureRecord
 import io.github.tokumeiesu.expressllama.core.model.BackendType
+import io.github.tokumeiesu.expressllama.core.model.ContextSettings
 import io.github.tokumeiesu.expressllama.core.model.ModelLaunchOverrides
 import io.github.tokumeiesu.expressllama.core.model.SpeculativeMode
+import io.github.tokumeiesu.expressllama.core.model.SpeedBenchmarkRecord
 import io.github.tokumeiesu.expressllama.core.model.StoragePaths
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -40,12 +50,23 @@ data class AppSettings(
     val defaultSpeculativeTypeId: String = "auto",
     val modelOverrides: Map<String, ModelLaunchOverrides> = emptyMap(),
     val failureHistory: List<AccelerationFailureRecord> = emptyList(),
+    val speedHistory: List<SpeedBenchmarkRecord> = emptyList(),
     val activeModelId: String? = null,
     val systemPrompt: String = "あなたは親切で正確なAIアシスタントです。日本語で分かりやすく回答してください。",
     val temperature: Float = 0.7f,
     val maxTokens: Int = 2048,
     val lastSeenEngineBuild: Int = 0,
     val lastSeenAppVersionCode: Int = 0,
+    val contextSettings: ContextSettings = ContextSettings(),
+    val sleepIdleSeconds: Int = 0,
+    val webSearchEnabled: Boolean = true,
+    val agentPermissionMode: AgentPermissionMode = AgentPermissionMode.AUTO,
+    val disabledToolIds: Set<String> = emptySet(),
+    val disabledSkillNames: Set<String> = emptySet(),
+    val mcpServers: List<McpServerConfig> = emptyList(),
+    val agentMemories: List<AgentMemoryEntry> = emptyList(),
+    val agentGoals: List<AgentGoal> = emptyList(),
+    val scheduledTasks: List<AgentScheduledTask> = emptyList(),
 )
 
 @Singleton
@@ -70,12 +91,23 @@ class AppSettingsStore @Inject constructor(
         val DEFAULT_SPEC_ID = stringPreferencesKey("default_spec_type_id")
         val MODEL_OVERRIDES = stringPreferencesKey("model_overrides")
         val FAILURE_HISTORY = stringPreferencesKey("failure_history")
+        val SPEED_HISTORY = stringPreferencesKey("speed_history")
         val ACTIVE_MODEL_ID = stringPreferencesKey("active_model_id")
         val SYSTEM_PROMPT = stringPreferencesKey("system_prompt")
-        val TEMPERATURE = androidx.datastore.preferences.core.floatPreferencesKey("temperature")
-        val MAX_TOKENS = androidx.datastore.preferences.core.intPreferencesKey("max_tokens")
-        val LAST_SEEN_ENGINE_BUILD = androidx.datastore.preferences.core.intPreferencesKey("last_seen_engine_build")
-        val LAST_SEEN_APP_VERSION = androidx.datastore.preferences.core.intPreferencesKey("last_seen_app_version_code")
+        val TEMPERATURE = floatPreferencesKey("temperature")
+        val MAX_TOKENS = intPreferencesKey("max_tokens")
+        val LAST_SEEN_ENGINE_BUILD = intPreferencesKey("last_seen_engine_build")
+        val LAST_SEEN_APP_VERSION = intPreferencesKey("last_seen_app_version_code")
+        val CONTEXT_SETTINGS = stringPreferencesKey("context_settings")
+        val SLEEP_IDLE_SECONDS = intPreferencesKey("sleep_idle_seconds")
+        val WEB_SEARCH_ENABLED = booleanPreferencesKey("web_search_enabled")
+        val AGENT_PERMISSION_MODE = stringPreferencesKey("agent_permission_mode")
+        val DISABLED_TOOL_IDS = stringPreferencesKey("disabled_tool_ids")
+        val DISABLED_SKILL_NAMES = stringPreferencesKey("disabled_skill_names")
+        val MCP_SERVERS = stringPreferencesKey("mcp_servers")
+        val AGENT_MEMORIES = stringPreferencesKey("agent_memories")
+        val AGENT_GOALS = stringPreferencesKey("agent_goals")
+        val SCHEDULED_TASKS = stringPreferencesKey("scheduled_tasks")
     }
 
     val settingsFlow: Flow<AppSettings> = context.expressPrefs.data.map { p -> readFrom(p) }
@@ -104,20 +136,32 @@ class AppSettingsStore @Inject constructor(
             prefs[Keys.DEFAULT_SPEC_ID] = next.defaultSpeculativeTypeId
             prefs[Keys.MODEL_OVERRIDES] = json.encodeToString(next.modelOverrides)
             prefs[Keys.FAILURE_HISTORY] = json.encodeToString(next.failureHistory.takeLast(64))
+            prefs[Keys.SPEED_HISTORY] = json.encodeToString(next.speedHistory.takeLast(64))
             if (next.activeModelId != null) prefs[Keys.ACTIVE_MODEL_ID] = next.activeModelId
             prefs[Keys.SYSTEM_PROMPT] = next.systemPrompt
             prefs[Keys.TEMPERATURE] = next.temperature.coerceIn(0f, 2f)
             prefs[Keys.MAX_TOKENS] = next.maxTokens.coerceIn(64, 2_000_000)
             prefs[Keys.LAST_SEEN_ENGINE_BUILD] = next.lastSeenEngineBuild
             prefs[Keys.LAST_SEEN_APP_VERSION] = next.lastSeenAppVersionCode
+            prefs[Keys.CONTEXT_SETTINGS] = json.encodeToString(next.contextSettings)
+            prefs[Keys.SLEEP_IDLE_SECONDS] = next.sleepIdleSeconds.coerceIn(0, 3600)
+            prefs[Keys.WEB_SEARCH_ENABLED] = next.webSearchEnabled
+            prefs[Keys.AGENT_PERMISSION_MODE] = next.agentPermissionMode.name
+            prefs[Keys.DISABLED_TOOL_IDS] = json.encodeToString(next.disabledToolIds)
+            prefs[Keys.DISABLED_SKILL_NAMES] = json.encodeToString(next.disabledSkillNames)
+            prefs[Keys.MCP_SERVERS] = json.encodeToString(next.mcpServers)
+            prefs[Keys.AGENT_MEMORIES] = json.encodeToString(next.agentMemories.takeLast(200))
+            prefs[Keys.AGENT_GOALS] = json.encodeToString(next.agentGoals.takeLast(100))
+            prefs[Keys.SCHEDULED_TASKS] = json.encodeToString(next.scheduledTasks.takeLast(100))
         }
     }
 
-    private fun readFrom(p: androidx.datastore.preferences.core.Preferences): AppSettings = AppSettings(
+    private inline fun <reified T> decode(raw: String?, default: T): T =
+        raw?.let { runCatching { json.decodeFromString<T>(it) }.getOrNull() } ?: default
+
+    private fun readFrom(p: Preferences): AppSettings = AppSettings(
         modelsDir = p[Keys.MODELS_DIR] ?: StoragePaths.DEFAULT_SHARED_MODELS_DIR,
-        extraScanDirs = p[Keys.EXTRA_SCAN_DIRS]
-            ?.let { runCatching { json.decodeFromString<List<String>>(it) }.getOrNull() }
-            ?: emptyList(),
+        extraScanDirs = decode(p[Keys.EXTRA_SCAN_DIRS], emptyList()),
         githubRepo = p[Keys.GITHUB_REPO] ?: BuildConfig.DEFAULT_GITHUB_REPO,
         hfToken = p[Keys.HF_TOKEN].orEmpty(),
         dynamicColor = p[Keys.DYNAMIC_COLOR] ?: true,
@@ -133,12 +177,9 @@ class AppSettingsStore @Inject constructor(
             ?.let { runCatching { SpeculativeMode.valueOf(it) }.getOrNull() }
             ?: SpeculativeMode.AUTO,
         defaultSpeculativeTypeId = p[Keys.DEFAULT_SPEC_ID] ?: "auto",
-        modelOverrides = p[Keys.MODEL_OVERRIDES]
-            ?.let { runCatching { json.decodeFromString<Map<String, ModelLaunchOverrides>>(it) }.getOrNull() }
-            ?: emptyMap(),
-        failureHistory = p[Keys.FAILURE_HISTORY]
-            ?.let { runCatching { json.decodeFromString<List<AccelerationFailureRecord>>(it) }.getOrNull() }
-            ?: emptyList(),
+        modelOverrides = decode(p[Keys.MODEL_OVERRIDES], emptyMap()),
+        failureHistory = decode(p[Keys.FAILURE_HISTORY], emptyList()),
+        speedHistory = decode(p[Keys.SPEED_HISTORY], emptyList()),
         activeModelId = p[Keys.ACTIVE_MODEL_ID],
         systemPrompt = p[Keys.SYSTEM_PROMPT]
             ?: "あなたは親切で正確なAIアシスタントです。日本語で分かりやすく回答してください。",
@@ -146,5 +187,17 @@ class AppSettingsStore @Inject constructor(
         maxTokens = p[Keys.MAX_TOKENS] ?: 2048,
         lastSeenEngineBuild = p[Keys.LAST_SEEN_ENGINE_BUILD] ?: 0,
         lastSeenAppVersionCode = p[Keys.LAST_SEEN_APP_VERSION] ?: 0,
+        contextSettings = decode(p[Keys.CONTEXT_SETTINGS], ContextSettings()),
+        sleepIdleSeconds = p[Keys.SLEEP_IDLE_SECONDS] ?: 0,
+        webSearchEnabled = p[Keys.WEB_SEARCH_ENABLED] ?: true,
+        agentPermissionMode = p[Keys.AGENT_PERMISSION_MODE]
+            ?.let { runCatching { AgentPermissionMode.valueOf(it) }.getOrNull() }
+            ?: AgentPermissionMode.AUTO,
+        disabledToolIds = decode(p[Keys.DISABLED_TOOL_IDS], emptySet()),
+        disabledSkillNames = decode(p[Keys.DISABLED_SKILL_NAMES], emptySet()),
+        mcpServers = decode(p[Keys.MCP_SERVERS], emptyList()),
+        agentMemories = decode(p[Keys.AGENT_MEMORIES], emptyList()),
+        agentGoals = decode(p[Keys.AGENT_GOALS], emptyList()),
+        scheduledTasks = decode(p[Keys.SCHEDULED_TASKS], emptyList()),
     )
 }

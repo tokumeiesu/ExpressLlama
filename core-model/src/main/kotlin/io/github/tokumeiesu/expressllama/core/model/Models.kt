@@ -146,6 +146,24 @@ data class EngineCapabilities(
     val supportsMoeCacheMib: Boolean get() = supportsFlag("--moe-cache-mib")
     val supportsNCpuMoe: Boolean get() = supportsFlag("--n-cpu-moe") || supportsFlag("-ncmoe")
     val supportsNoHost: Boolean get() = supportsFlag("--no-host")
+    val supportsThreadsBatch: Boolean get() = supportsFlag("--threads-batch") || supportsFlag("-tb")
+    val supportsBatchSize: Boolean get() = supportsFlag("--batch-size") || supportsFlag("-b")
+    val supportsUbatchSize: Boolean get() = supportsFlag("--ubatch-size") || supportsFlag("-ub")
+    val supportsCtxCheckpoints: Boolean get() = supportsFlag("--ctx-checkpoints") || supportsFlag("-ctxcp")
+    val supportsKvUnified: Boolean get() = supportsFlag("--kv-unified")
+    val supportsSleepIdleSeconds: Boolean get() = supportsFlag("--sleep-idle-seconds")
+    val supportsSlotSavePath: Boolean get() = supportsFlag("--slot-save-path")
+    val supportsNgramMod: Boolean get() = supportsSpecTypeValue("ngram-mod")
+    val supportsNgramSimple: Boolean get() = supportsSpecTypeValue("ngram-simple")
+    val supportsJinja: Boolean get() = supportsFlag("--jinja")
+
+    /** Returns the highest-priority self-speculative ngram mode supported by this engine (zero extra RAM). */
+    fun bestSelfSpeculativeType(): String? = when {
+        speculativeTypes.isEmpty() -> null
+        "ngram-mod" in speculativeTypes.map { it.lowercase() } -> "ngram-mod"
+        "ngram-simple" in speculativeTypes.map { it.lowercase() } -> "ngram-simple"
+        else -> speculativeTypes.firstOrNull { it.startsWith("ngram-", ignoreCase = true) }
+    }
 
     fun supportsSidecar(kind: SidecarKind, customCliFlag: String? = null): Boolean = when {
         !customCliFlag.isNullOrBlank() -> supportsFlag(customCliFlag)
@@ -579,6 +597,17 @@ data class ModelLaunchOverrides(
     val enabledSidecarPaths: List<String>? = null,
     /** Optional per-file scaling factors for LoRA / control vector / scalable companion files. */
     val sidecarScales: Map<String, Float> = emptyMap(),
+)
+
+@Serializable
+data class SpeedBenchmarkRecord(
+    val modelId: String,
+    val backend: BackendType,
+    val speculativeTypeId: String,
+    val tokensPerSecond: Double,
+    val promptTokensPerSecond: Double = 0.0,
+    val draftAcceptancePercent: Double = 0.0,
+    val measuredAt: Long = System.currentTimeMillis(),
 )
 
 @Serializable

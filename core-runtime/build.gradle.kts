@@ -26,6 +26,7 @@ kotlin {
 
 dependencies {
     api(project(":core-model"))
+    api(project(":core-agent"))
     api(libs.okhttp)
     api(libs.kotlinx.serialization.json)
     api(libs.kotlinx.coroutines.android)

@@ -1,21 +1,32 @@
 package io.github.tokumeiesu.expressllama.ui.screens
 
+import android.graphics.BitmapFactory
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -23,23 +34,38 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.ArrowUpward
+import androidx.compose.material.icons.rounded.AttachFile
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.Build
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
-import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.Lightbulb
 import androidx.compose.material.icons.rounded.Memory
+import androidx.compose.material.icons.rounded.Menu
+import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.TravelExplore
 import androidx.compose.material3.AssistChip
+import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.Icon
@@ -48,8 +74,11 @@ import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -58,60 +87,79 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
-import io.github.tokumeiesu.expressllama.core.model.ModelAsset
-import io.github.tokumeiesu.expressllama.core.runtime.RuntimeTelemetry
-import io.github.tokumeiesu.expressllama.core.runtime.ServerState
-import io.github.tokumeiesu.expressllama.data.db.ConversationEntity
-import io.github.tokumeiesu.expressllama.ui.MainViewModel
-import io.github.tokumeiesu.expressllama.ui.UiChatMessage
-import io.github.tokumeiesu.expressllama.ui.components.MarkdownText
-import io.github.tokumeiesu.expressllama.ui.formatBytes
-
-import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.ime
-import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.rounded.AttachFile
-import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.ContentCopy
-import androidx.compose.material.icons.rounded.Description
-import androidx.compose.material.icons.rounded.EditNote
-import androidx.compose.material.icons.rounded.Lightbulb
-import androidx.compose.material.icons.rounded.Menu
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import io.github.tokumeiesu.expressllama.core.agent.AgentPendingApproval
+import io.github.tokumeiesu.expressllama.core.agent.AgentPermissionMode
+import io.github.tokumeiesu.expressllama.core.agent.AgentPlanStep
+import io.github.tokumeiesu.expressllama.core.agent.AgentSkill
+import io.github.tokumeiesu.expressllama.core.agent.AgentToolCallRecord
+import io.github.tokumeiesu.expressllama.core.agent.AgentToolRegistry
+import io.github.tokumeiesu.expressllama.core.agent.AgentUserQuestion
+import io.github.tokumeiesu.expressllama.core.agent.PlanStepStatus
+import io.github.tokumeiesu.expressllama.core.agent.ToolCallStatus
+import io.github.tokumeiesu.expressllama.core.model.ContextManager
 import io.github.tokumeiesu.expressllama.core.model.EngineCapabilities
+import io.github.tokumeiesu.expressllama.core.model.ModelAsset
+import io.github.tokumeiesu.expressllama.core.runtime.InstalledSdEngine
+import io.github.tokumeiesu.expressllama.core.runtime.LinuxRuntimeStatus
+import io.github.tokumeiesu.expressllama.core.runtime.RuntimeTelemetry
+import io.github.tokumeiesu.expressllama.core.runtime.SdModelBundle
 import io.github.tokumeiesu.expressllama.core.runtime.ServerProps
+import io.github.tokumeiesu.expressllama.core.runtime.ServerState
+import io.github.tokumeiesu.expressllama.data.AppSettings
+import io.github.tokumeiesu.expressllama.ui.MainViewModel
 import io.github.tokumeiesu.expressllama.ui.PendingFileAttachment
+import io.github.tokumeiesu.expressllama.ui.UiChatMessage
+import io.github.tokumeiesu.expressllama.ui.components.MarkdownText
+import io.github.tokumeiesu.expressllama.ui.formatBytes
 import kotlinx.coroutines.launch
+import java.io.File
+import java.text.NumberFormat
+import java.util.Locale
 
+private fun formatTokenCount(n: Int): String = NumberFormat.getNumberInstance(Locale.US).format(n)
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ChatScreen(
     models: List<ModelAsset>,
     activeModelId: String?,
+    settings: AppSettings,
     serverState: ServerState,
     serverProps: ServerProps?,
     activeReasoningEffort: String?,
     telemetry: RuntimeTelemetry,
     engineCapabilities: EngineCapabilities,
     messages: List<UiChatMessage>,
+    expandedReasoningIds: Set<String>,
+    collapsedReasoningIds: Set<String>,
+    usedContextTokens: Int,
+    effectiveContextLimit: Int,
+    isCompacting: Boolean,
+    planSteps: List<AgentPlanStep>,
+    skills: List<AgentSkill>,
+    linuxStatus: LinuxRuntimeStatus,
+    sdEngine: InstalledSdEngine?,
+    sdModels: List<SdModelBundle>,
+    pendingApproval: AgentPendingApproval?,
+    pendingQuestion: AgentUserQuestion?,
+    agentSwapBanner: String?,
     pendingAttachment: String?,
     pendingFileAttachments: List<PendingFileAttachment>,
     showMenuButton: Boolean,
@@ -120,10 +168,14 @@ fun ChatScreen(
     onNavigateExplore: () -> Unit,
 ) {
     var input by remember { mutableStateOf("") }
+    var questionText by remember { mutableStateOf("") }
     var showModelPicker by remember { mutableStateOf(false) }
     var showAttachSheet by remember { mutableStateOf(false) }
     var showErrorSheet by remember { mutableStateOf(false) }
     var showEffortMenu by remember { mutableStateOf(false) }
+    var showPermissionMenu by remember { mutableStateOf(false) }
+    var showContextSheet by remember { mutableStateOf(false) }
+    var showToolsSheet by remember { mutableStateOf(false) }
     @Suppress("DEPRECATION")
     val clipboard = LocalClipboardManager.current
     val listState = rememberLazyListState()
@@ -139,17 +191,29 @@ fun ChatScreen(
     val documentPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) viewModel.attachDocument(uri)
     }
+    val skillPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) viewModel.importSkillFile(uri)
+    }
 
-    LaunchedEffect(messages.size, messages.lastOrNull()?.text?.length, imeBottomPx > 0) {
+    LaunchedEffect(messages.size, messages.lastOrNull()?.text?.length, messages.lastOrNull()?.reasoning?.length, imeBottomPx > 0) {
         if (messages.isNotEmpty()) listState.animateScrollToItem(messages.lastIndex)
     }
 
+    val enabledToolCount = remember(settings.disabledToolIds, settings.webSearchEnabled, settings.agentPermissionMode) {
+        AgentToolRegistry.enabledTools(
+            disabledIds = settings.disabledToolIds,
+            webEnabled = settings.webSearchEnabled,
+            permissionMode = settings.agentPermissionMode,
+        ).size
+    }
+
     Column(modifier = Modifier.fillMaxSize()) {
-        // Minimal Gemini-inspired top bar: sidebar button + model selector + new chat.
+        // Minimal top bar: menu button (when sidebar closed) + live accelerator/speed pill.
+        // Model selector lives inside the composer pill; New Chat lives in the sidebar (no duplicate).
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
+                .padding(horizontal = 12.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -164,63 +228,73 @@ fun ChatScreen(
                     Icon(Icons.Rounded.Menu, contentDescription = "サイドバーを開く")
                 }
             }
+            when (serverState) {
+                is ServerState.Running -> {
+                    Surface(
+                        onClick = { showModelPicker = true },
+                        shape = RoundedCornerShape(18.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Icon(Icons.Rounded.Bolt, null, Modifier.size(15.dp), tint = MaterialTheme.colorScheme.primary)
+                            Text(
+                                text = serverState.config.badgeLabel,
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            telemetry.tokensPerSecond?.let { tps ->
+                                val accept = telemetry.draftAcceptancePercent?.let { " · ${it.toInt()}%" }.orEmpty()
+                                Text(
+                                    text = "${"%.1f".format(tps)} tok/s$accept",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.secondary,
+                                )
+                            }
+                        }
+                    }
+                }
+                else -> Spacer(Modifier.height(4.dp))
+            }
+            Spacer(Modifier.weight(1f))
+            if (planSteps.isNotEmpty()) {
+                val doneCount = planSteps.count { it.status == PlanStepStatus.DONE }
+                AssistChip(
+                    onClick = { showToolsSheet = true },
+                    leadingIcon = { Icon(Icons.Rounded.CheckCircle, null, Modifier.size(15.dp)) },
+                    label = { Text("計画 $doneCount/${planSteps.size}") },
+                )
+            }
+        }
+
+        // RAM swap banner during diffusion.cpp image generation.
+        AnimatedVisibility(visible = agentSwapBanner != null) {
             Surface(
-                onClick = { showModelPicker = true },
-                shape = RoundedCornerShape(24.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.tertiaryContainer,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp).fillMaxWidth(),
             ) {
                 Row(
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
-                    Spacer(Modifier.width(8.dp))
+                    LoadingIndicator(modifier = Modifier.size(22.dp))
                     Text(
-                        text = activeModel?.displayName ?: "モデルを選択",
-                        style = MaterialTheme.typography.titleMedium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
+                        text = agentSwapBanner.orEmpty(),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onTertiaryContainer,
                     )
-                    Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = null, modifier = Modifier.size(20.dp))
                 }
-            }
-            FilledIconButton(
-                onClick = { viewModel.newChat() },
-                colors = IconButtonDefaults.filledIconButtonColors(
-                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    contentColor = MaterialTheme.colorScheme.onSurface,
-                ),
-            ) {
-                Icon(Icons.Rounded.EditNote, contentDescription = "新しいチャット")
             }
         }
 
-        // Live auto-selected accelerator badge.
+        // Loading / Error banners.
         when (serverState) {
-            is ServerState.Running -> {
-                Row(
-                    modifier = Modifier.padding(horizontal = 16.dp).padding(bottom = 6.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    AssistChip(
-                        onClick = { showModelPicker = true },
-                        leadingIcon = { Icon(Icons.Rounded.Bolt, null, Modifier.size(16.dp)) },
-                        label = { Text(serverState.config.badgeLabel) },
-                    )
-                    telemetry.tokensPerSecond?.let { tps ->
-                        val accept = telemetry.draftAcceptancePercent?.let { " · 採用 ${it.toInt()}%" }.orEmpty()
-                        Text(
-                            text = "${"%.1f".format(tps)} tok/s$accept",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.secondary,
-                        )
-                    }
-                }
-            }
-
             is ServerState.Starting -> {
                 Surface(
                     shape = RoundedCornerShape(18.dp),
@@ -232,7 +306,7 @@ fun ChatScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        LoadingIndicator(modifier = Modifier.size(28.dp))
+                        LoadingIndicator(modifier = Modifier.size(26.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = "読み込み中 · ${serverState.badgeLabel}",
@@ -250,9 +324,7 @@ fun ChatScreen(
                     }
                 }
             }
-
             is ServerState.Failed -> {
-                val fail = serverState
                 Surface(
                     onClick = { showErrorSheet = true },
                     shape = RoundedCornerShape(18.dp),
@@ -264,11 +336,11 @@ fun ChatScreen(
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         Text(
-                            text = fail.message,
+                            text = serverState.message,
                             color = MaterialTheme.colorScheme.onErrorContainer,
                             style = MaterialTheme.typography.titleSmall,
                         )
-                        fail.conciseError?.takeIf { it.isNotBlank() }?.let { errLine ->
+                        serverState.conciseError?.takeIf { it.isNotBlank() }?.let { errLine ->
                             Text(
                                 text = errLine,
                                 color = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.88f),
@@ -285,10 +357,10 @@ fun ChatScreen(
                     }
                 }
             }
-
-            ServerState.Stopped -> Unit
+            else -> Unit
         }
 
+        // Chat transcript or empty welcome screen.
         if (messages.isEmpty()) {
             Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                 Column(
@@ -345,12 +417,85 @@ fun ChatScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 items(messages, key = { it.id }) { msg ->
-                    ChatBubble(msg)
+                    val expanded = when {
+                        msg.id in expandedReasoningIds -> true
+                        msg.id in collapsedReasoningIds -> false
+                        msg.isThinkingInProgress -> true
+                        else -> false
+                    }
+                    ChatBubble(
+                        msg = msg,
+                        reasoningExpanded = expanded,
+                        onToggleReasoning = { viewModel.toggleReasoning(msg.id, expanded) },
+                    )
                 }
             }
         }
 
-        // Attachment preview chips above the input pill.
+        // Inline approval request card when permission mode requires user confirmation.
+        AnimatedVisibility(visible = pendingApproval != null) {
+            val req = pendingApproval ?: return@AnimatedVisibility
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = MaterialTheme.colorScheme.secondaryContainer,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("ツール実行の確認: ${req.displayName}", style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        req.argumentsPreview,
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                        maxLines = 4,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = { viewModel.denyPendingTool() }, modifier = Modifier.weight(1f)) { Text("拒否") }
+                        Button(onClick = { viewModel.approvePendingTool() }, modifier = Modifier.weight(1f)) { Text("許可して実行") }
+                    }
+                }
+            }
+        }
+
+        // Inline ask_user interactive card.
+        AnimatedVisibility(visible = pendingQuestion != null) {
+            val q = pendingQuestion ?: return@AnimatedVisibility
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = MaterialTheme.colorScheme.primaryContainer,
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(q.question, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onPrimaryContainer)
+                    if (q.options.isNotEmpty()) {
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            q.options.forEach { opt ->
+                                Button(onClick = { viewModel.answerPendingQuestion(opt) }) { Text(opt) }
+                            }
+                        }
+                    }
+                    if (q.allowFreeText) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(
+                                value = questionText,
+                                onValueChange = { questionText = it },
+                                placeholder = { Text("自由に回答…") },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Button(onClick = {
+                                if (questionText.isNotBlank()) {
+                                    viewModel.answerPendingQuestion(questionText.trim())
+                                    questionText = ""
+                                }
+                            }) { Text("送信") }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Attachment preview chips.
         AnimatedVisibility(visible = pendingAttachment != null || pendingFileAttachments.isNotEmpty()) {
             Row(
                 modifier = Modifier
@@ -370,13 +515,7 @@ fun ChatScreen(
                 pendingFileAttachments.forEach { file ->
                     AssistChip(
                         onClick = { viewModel.removeFileAttachment(file.id) },
-                        label = {
-                            Text(
-                                "${file.fileName} (${formatBytes(file.sizeBytes)})",
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        },
+                        label = { Text("${file.fileName} (${formatBytes(file.sizeBytes)})", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                         leadingIcon = { Icon(Icons.Rounded.Description, null, Modifier.size(16.dp)) },
                         trailingIcon = { Icon(Icons.Rounded.Close, null, Modifier.size(16.dp)) },
                     )
@@ -384,80 +523,100 @@ fun ChatScreen(
             }
         }
 
-        val effortLevels = serverProps?.selectableEffortLevels.orEmpty()
-        val showEffortControl = activeModel != null && effortLevels.isNotEmpty()
-        val currentEffortLabel = activeReasoningEffort?.takeIf { it in effortLevels } ?: "auto"
+        // Redesigned floating composer matching screenshot layout:
+        // [+] [● Model ⌄] [💡 effort ⌄] [◎ used / limit · %] [🌐] [🔌 ツール N] [🛡 権限モード]  [↑]
+        val effortLevels = serverProps?.selectableEffortLevels.orEmpty().ifEmpty { listOf("off", "low", "high", "xhigh") }
+        val currentEffortLabel = activeReasoningEffort?.takeIf { it.isNotBlank() } ?: "auto"
+        val ctxRatio = ContextManager.usageRatio(usedContextTokens, effectiveContextLimit).coerceIn(0f, 1f)
+        val dotColor = when (serverState) {
+            is ServerState.Running -> MaterialTheme.colorScheme.secondary
+            is ServerState.Starting -> MaterialTheme.colorScheme.tertiary
+            is ServerState.Failed -> MaterialTheme.colorScheme.error
+            ServerState.Stopped -> MaterialTheme.colorScheme.outline
+        }
 
-        // Floating pill input bar (keeps single-row look when no effort selector applies;
-        // switches to a crisp composer layout with + and reasoning-effort pill like screenshot 2).
         Surface(
-            shape = RoundedCornerShape(30.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-            tonalElevation = 2.dp,
+            shape = RoundedCornerShape(28.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)),
+            tonalElevation = 1.dp,
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 12.dp, vertical = 10.dp),
         ) {
-            if (showEffortControl) {
-                Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
-                    TextField(
-                        value = input,
-                        onValueChange = { input = it },
-                        placeholder = { Text("ExpressLlama に相談…") },
-                        maxLines = 5,
-                        modifier = Modifier.fillMaxWidth(),
-                        colors = TextFieldDefaults.colors(
-                            focusedContainerColor = Color.Transparent,
-                            unfocusedContainerColor = Color.Transparent,
-                            focusedIndicatorColor = Color.Transparent,
-                            unfocusedIndicatorColor = Color.Transparent,
-                        ),
-                    )
+            Column(modifier = Modifier.padding(start = 10.dp, end = 10.dp, top = 6.dp, bottom = 8.dp)) {
+                TextField(
+                    value = input,
+                    onValueChange = { input = it },
+                    placeholder = {
+                        Text(
+                            if (serverState is ServerState.Running) "ExpressLlama に相談…" else "モデルをロードして開始...",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f),
+                        )
+                    },
+                    maxLines = 5,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = TextFieldDefaults.colors(
+                        focusedContainerColor = Color.Transparent,
+                        unfocusedContainerColor = Color.Transparent,
+                        focusedIndicatorColor = Color.Transparent,
+                        unfocusedIndicatorColor = Color.Transparent,
+                    ),
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
                     Row(
-                        modifier = Modifier.fillMaxWidth().padding(bottom = 2.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .horizontalScroll(rememberScrollState()),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        IconButton(onClick = { showAttachSheet = true }) {
-                            Icon(Icons.Rounded.Add, contentDescription = "ファイルを追加")
+                        // 1. [+] Attach circle button
+                        Surface(
+                            onClick = { showAttachSheet = true },
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.surfaceContainer,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+                            modifier = Modifier.size(34.dp),
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(Icons.Rounded.Add, contentDescription = "添付", modifier = Modifier.size(18.dp))
+                            }
                         }
+
+                        // 2. [● Model ⌄] selector pill (moved from top bar)
+                        ComposerPill(onClick = { showModelPicker = true }) {
+                            Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(dotColor))
+                            Text(
+                                text = (activeModel?.displayName ?: "モデルを選択").take(16).let {
+                                    if ((activeModel?.displayName?.length ?: 0) > 16) "$it…" else it
+                                },
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1,
+                            )
+                            Icon(Icons.Rounded.KeyboardArrowDown, null, Modifier.size(15.dp))
+                        }
+
+                        // 3. [💡 xhigh ⌄] reasoning effort dropdown pill
                         Box {
-                            Surface(
-                                onClick = { showEffortMenu = true },
-                                shape = RoundedCornerShape(18.dp),
-                                color = MaterialTheme.colorScheme.surfaceContainerHighest,
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                ) {
-                                    Icon(
-                                        Icons.Rounded.Lightbulb,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(16.dp),
-                                        tint = MaterialTheme.colorScheme.primary,
-                                    )
-                                    Text(
-                                        text = if (currentEffortLabel == "auto") "思考: 自動" else currentEffortLabel,
-                                        style = MaterialTheme.typography.labelLarge,
-                                        color = MaterialTheme.colorScheme.onSurface,
-                                    )
-                                    Icon(
-                                        Icons.Rounded.KeyboardArrowDown,
-                                        contentDescription = "思考強度を選択",
-                                        modifier = Modifier.size(16.dp),
-                                    )
-                                }
+                            ComposerPill(onClick = { showEffortMenu = true }) {
+                                Icon(Icons.Rounded.Lightbulb, null, Modifier.size(14.dp), tint = MaterialTheme.colorScheme.primary)
+                                Text(currentEffortLabel, style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                                Icon(Icons.Rounded.KeyboardArrowDown, null, Modifier.size(15.dp))
                             }
                             DropdownMenu(
                                 expanded = showEffortMenu,
                                 onDismissRequest = { showEffortMenu = false },
                             ) {
                                 DropdownMenuItem(
-                                    text = { Text("auto（モデル既定）") },
+                                    text = { Text("auto") },
                                     trailingIcon = if (activeReasoningEffort == null) {
-                                        { Icon(Icons.Rounded.Check, null, Modifier.size(18.dp)) }
+                                        { Icon(Icons.Rounded.Check, null, Modifier.size(16.dp)) }
                                     } else null,
                                     onClick = {
                                         activeModel?.let { viewModel.setModelReasoningEffort(it.id, null) }
@@ -469,13 +628,13 @@ fun ChatScreen(
                                     DropdownMenuItem(
                                         text = {
                                             Text(
-                                                text = level,
+                                                level,
                                                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                                                 color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
                                             )
                                         },
                                         trailingIcon = if (selected) {
-                                            { Icon(Icons.Rounded.Check, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary) }
+                                            { Icon(Icons.Rounded.Check, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.primary) }
                                         } else null,
                                         onClick = {
                                             activeModel?.let { viewModel.setModelReasoningEffort(it.id, level) }
@@ -485,53 +644,75 @@ fun ChatScreen(
                                 }
                             }
                         }
-                        Spacer(Modifier.weight(1f))
-                        FilledIconButton(
-                            onClick = {
-                                if (isGenerating) {
-                                    viewModel.stopGeneration()
-                                } else {
-                                    val text = input
-                                    input = ""
-                                    viewModel.sendMessage(text)
-                                    scope.launch {
-                                        if (messages.isNotEmpty()) listState.animateScrollToItem(messages.lastIndex)
-                                    }
-                                }
-                            },
-                            shape = if (isGenerating) RoundedCornerShape(16.dp) else CircleShape,
-                            modifier = Modifier.size(44.dp),
+
+                        // 4. [◎ used / limit · %] context window & auto-expand/compact pill
+                        ComposerPill(onClick = { showContextSheet = true }) {
+                            val ringColor = if (ctxRatio >= 0.85f) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
+                            val trackColor = MaterialTheme.colorScheme.outlineVariant
+                            Canvas(modifier = Modifier.size(13.dp)) {
+                                drawArc(trackColor, 0f, 360f, false, style = Stroke(2.dp.toPx()))
+                                drawArc(ringColor, -90f, 360f * ctxRatio, false, style = Stroke(2.dp.toPx(), cap = StrokeCap.Round))
+                            }
+                            Text(
+                                text = "${formatTokenCount(usedContextTokens)} / ${formatTokenCount(effectiveContextLimit)} · ${"%.1f".format(ctxRatio * 100f)} %",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (ctxRatio >= 0.90f) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                            )
+                        }
+
+                        // 5. [🌐] Web access toggle button (filled when active like screenshot)
+                        Surface(
+                            onClick = { viewModel.toggleWebSearch() },
+                            shape = CircleShape,
+                            color = if (settings.webSearchEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainer,
+                            border = BorderStroke(1.dp, if (settings.webSearchEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+                            modifier = Modifier.size(34.dp),
                         ) {
-                            AnimatedContent(targetState = isGenerating, label = "sendStopEffort") { generating ->
+                            Box(contentAlignment = Alignment.Center) {
                                 Icon(
-                                    imageVector = if (generating) Icons.Rounded.Stop else Icons.AutoMirrored.Rounded.Send,
-                                    contentDescription = if (generating) "停止" else "送信",
+                                    Icons.Rounded.TravelExplore,
+                                    contentDescription = "Web検索切替",
+                                    modifier = Modifier.size(17.dp),
+                                    tint = if (settings.webSearchEnabled) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
                         }
+
+                        // 6. [🔌 ツール N] Tools & Skills pill
+                        ComposerPill(onClick = { showToolsSheet = true }) {
+                            Icon(Icons.Rounded.Extension, null, Modifier.size(14.dp))
+                            Text("ツール $enabledToolCount", style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                        }
+
+                        // 7. [🛡 コンピューター全体・自動] Permission mode pill
+                        Box {
+                            ComposerPill(onClick = { showPermissionMenu = true }) {
+                                Icon(Icons.Rounded.Security, null, Modifier.size(14.dp), tint = MaterialTheme.colorScheme.primary)
+                                Text(settings.agentPermissionMode.shortLabel, style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                            }
+                            DropdownMenu(
+                                expanded = showPermissionMenu,
+                                onDismissRequest = { showPermissionMenu = false },
+                            ) {
+                                AgentPermissionMode.entries.forEach { mode ->
+                                    val selected = settings.agentPermissionMode == mode
+                                    DropdownMenuItem(
+                                        text = { Text(mode.displayLabel, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal) },
+                                        trailingIcon = if (selected) {
+                                            { Icon(Icons.Rounded.Check, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.primary) }
+                                        } else null,
+                                        onClick = {
+                                            viewModel.setAgentPermissionMode(mode)
+                                            showPermissionMenu = false
+                                        },
+                                    )
+                                }
+                            }
+                        }
                     }
-                }
-            } else {
-                Row(
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.Bottom,
-                ) {
-                    IconButton(onClick = { showAttachSheet = true }) {
-                        Icon(Icons.Rounded.Add, contentDescription = "ファイルを追加")
-                    }
-                    TextField(
-                        value = input,
-                        onValueChange = { input = it },
-                        placeholder = { Text("ExpressLlama に相談…") },
-                        maxLines = 5,
-                        modifier = Modifier.weight(1f),
-                        colors = TextFieldDefaults.colors(
-                            focusedContainerColor = Color.Transparent,
-                            unfocusedContainerColor = Color.Transparent,
-                            focusedIndicatorColor = Color.Transparent,
-                            unfocusedIndicatorColor = Color.Transparent,
-                        ),
-                    )
+
+                    // 8. [↑] / [■] Send / Stop circular button pinned on right
                     FilledIconButton(
                         onClick = {
                             if (isGenerating) {
@@ -545,19 +726,59 @@ fun ChatScreen(
                                 }
                             }
                         },
-                        shape = if (isGenerating) RoundedCornerShape(16.dp) else CircleShape,
-                        modifier = Modifier.size(46.dp),
+                        shape = if (isGenerating) RoundedCornerShape(12.dp) else CircleShape,
+                        modifier = Modifier.size(36.dp),
                     ) {
                         AnimatedContent(targetState = isGenerating, label = "sendStop") { generating ->
                             Icon(
-                                imageVector = if (generating) Icons.Rounded.Stop else Icons.AutoMirrored.Rounded.Send,
+                                imageVector = if (generating) Icons.Rounded.Stop else Icons.Rounded.ArrowUpward,
                                 contentDescription = if (generating) "停止" else "送信",
+                                modifier = Modifier.size(18.dp),
                             )
                         }
                     }
                 }
             }
         }
+    }
+
+    if (showContextSheet) {
+        ContextControlSheet(
+            usedTokens = usedContextTokens,
+            currentLimit = effectiveContextLimit,
+            modelMaxContext = activeModel?.maxContextLength ?: 0,
+            contextSettings = settings.contextSettings,
+            isCompacting = isCompacting,
+            onSelectContextSize = { viewModel.setContextSize(it) },
+            onToggleAutoExpand = { viewModel.setAutoExpandContext(it) },
+            onToggleAutoCompact = { viewModel.setAutoCompactContext(it) },
+            onCompactNow = { viewModel.compactConversationNow() },
+            onDismiss = { showContextSheet = false },
+        )
+    }
+
+    if (showToolsSheet) {
+        ToolsAndSkillsSheet(
+            disabledToolIds = settings.disabledToolIds,
+            skills = skills,
+            mcpServers = settings.mcpServers,
+            linuxStatus = linuxStatus,
+            sdEngine = sdEngine,
+            sdModels = sdModels,
+            planSteps = planSteps,
+            goals = settings.agentGoals,
+            scheduledTasks = settings.scheduledTasks,
+            memories = settings.agentMemories,
+            onToggleTool = { id, on -> viewModel.toggleToolEnabled(id, on) },
+            onToggleSkill = { name, on -> viewModel.toggleSkillEnabled(name, on) },
+            onSaveSkill = { name, desc, body -> viewModel.saveCustomSkill(name, desc, body) },
+            onDeleteSkill = { name -> viewModel.deleteCustomSkill(name) },
+            onImportSkillFile = { skillPicker.launch(arrayOf("text/*", "application/octet-stream")) },
+            onAddMcpServer = { name, url -> viewModel.addMcpServer(name, url) },
+            onRemoveMcpServer = { id -> viewModel.removeMcpServer(id) },
+            onCancelScheduledTask = { id -> viewModel.cancelScheduledTask(id) },
+            onDismiss = { showToolsSheet = false },
+        )
     }
 
     if (showAttachSheet) {
@@ -573,15 +794,13 @@ fun ChatScreen(
                     .padding(bottom = 24.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text("ファイルを追加", style = MaterialTheme.typography.titleLarge)
+                Text("ファイル・スキルを追加", style = MaterialTheme.typography.titleLarge)
                 Spacer(Modifier.height(4.dp))
                 ElevatedCard(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable {
-                            showAttachSheet = false
-                            imagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-                        },
+                    modifier = Modifier.fillMaxWidth().clickable {
+                        showAttachSheet = false
+                        imagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                    },
                 ) {
                     Row(modifier = Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
                         Icon(Icons.Rounded.Image, null, tint = MaterialTheme.colorScheme.primary)
@@ -589,11 +808,8 @@ fun ChatScreen(
                         Column(modifier = Modifier.weight(1f)) {
                             Text("画像を追加", style = MaterialTheme.typography.titleMedium)
                             Text(
-                                if (activeModel?.hasMmproj == true) {
-                                    "mmproj 連携済み — 画像を読み取って回答します"
-                                } else {
-                                    "Vision 応答には mmproj 同梱モデルが必要です"
-                                },
+                                if (activeModel?.hasMmproj == true) "mmproj 連携済み — 画像を読み取って回答します"
+                                else "Vision 応答には mmproj 同梱モデルが必要です",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -601,12 +817,10 @@ fun ChatScreen(
                     }
                 }
                 ElevatedCard(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable {
-                            showAttachSheet = false
-                            documentPicker.launch(arrayOf("*/*"))
-                        },
+                    modifier = Modifier.fillMaxWidth().clickable {
+                        showAttachSheet = false
+                        documentPicker.launch(arrayOf("*/*"))
+                    },
                 ) {
                     Row(modifier = Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
                         Icon(Icons.Rounded.AttachFile, null, tint = MaterialTheme.colorScheme.primary)
@@ -615,6 +829,25 @@ fun ChatScreen(
                             Text("テキスト・コード・GGUF を追加", style = MaterialTheme.typography.titleMedium)
                             Text(
                                 "テキスト/コードは会話へ添付（最大 256 KB）、.gguf はモデル/LoRA フォルダへ取り込みます",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+                ElevatedCard(
+                    modifier = Modifier.fillMaxWidth().clickable {
+                        showAttachSheet = false
+                        skillPicker.launch(arrayOf("text/*", "application/octet-stream"))
+                    },
+                ) {
+                    Row(modifier = Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Rounded.Extension, null, tint = MaterialTheme.colorScheme.primary)
+                        Spacer(Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("SKILL.md をインポート", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                "エージェント手順書スキルを追加して即座に利用可能にします",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -658,10 +891,7 @@ fun ChatScreen(
                                     showModelPicker = false
                                 },
                         ) {
-                            Row(
-                                modifier = Modifier.padding(14.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
+                            Row(modifier = Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
                                 Icon(Icons.Rounded.Memory, null, tint = MaterialTheme.colorScheme.primary)
                                 Spacer(Modifier.width(12.dp))
                                 Column(modifier = Modifier.weight(1f)) {
@@ -699,11 +929,7 @@ fun ChatScreen(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Text("起動エラーの詳細", style = MaterialTheme.typography.titleLarge)
-                Text(
-                    text = "${serverState.message} (${serverState.failureKind.name})",
-                    style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.error,
-                )
+                Text("${serverState.message} (${serverState.failureKind.name})", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.error)
                 serverState.conciseError?.takeIf { it.isNotBlank() }?.let { errLine ->
                     Text(errLine, style = MaterialTheme.typography.bodyMedium)
                 }
@@ -718,29 +944,8 @@ fun ChatScreen(
                     Spacer(Modifier.width(8.dp))
                     Text("診断レポートとログをコピー")
                 }
-                serverState.config?.let { cfg ->
-                    val redacted = cfg.cliArgs.toMutableList().apply {
-                        val k = indexOf("--api-key")
-                        if (k >= 0 && k + 1 < size) this[k + 1] = "[REDACTED]"
-                    }
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text(
-                            text = "backend=${cfg.backend} device=${cfg.deviceArg ?: "CPU"} fit=${cfg.fitAuto} load=${cfg.loadMode} lazy=${cfg.lazyMode}\n${redacted.joinToString(" ")}",
-                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                            modifier = Modifier.padding(12.dp),
-                        )
-                    }
-                }
                 if (serverState.lastLogs.isNotEmpty()) {
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainerLow,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
+                    Surface(shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.surfaceContainerLow, modifier = Modifier.fillMaxWidth()) {
                         Text(
                             text = serverState.lastLogs.joinToString("\n"),
                             style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
@@ -754,8 +959,32 @@ fun ChatScreen(
 }
 
 @Composable
-private fun ChatBubble(msg: UiChatMessage) {
-    var showReasoning by remember { mutableStateOf(false) }
+private fun ComposerPill(
+    onClick: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            content()
+        }
+    }
+}
+
+@Composable
+private fun ChatBubble(
+    msg: UiChatMessage,
+    reasoningExpanded: Boolean,
+    onToggleReasoning: () -> Unit,
+) {
     val contentColor = if (msg.isUser) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -768,14 +997,14 @@ private fun ChatBubble(msg: UiChatMessage) {
                 RoundedCornerShape(24.dp, 24.dp, 24.dp, 6.dp)
             },
             color = if (msg.isUser) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
-            modifier = Modifier.widthIn(max = 330.dp),
+            modifier = Modifier.widthIn(max = 350.dp),
         ) {
             Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
                 if (!msg.isUser && (msg.reasoning.isNotBlank() || msg.isThinkingInProgress)) {
                     Row(
                         modifier = Modifier
                             .clip(RoundedCornerShape(10.dp))
-                            .clickable { showReasoning = !showReasoning }
+                            .clickable(onClick = onToggleReasoning)
                             .padding(bottom = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -786,7 +1015,7 @@ private fun ChatBubble(msg: UiChatMessage) {
                         Text(
                             text = when {
                                 msg.isThinkingInProgress -> "思考中…"
-                                showReasoning -> "思考を隠す"
+                                reasoningExpanded -> "思考を隠す"
                                 else -> "思考を表示"
                             },
                             style = MaterialTheme.typography.labelMedium,
@@ -794,34 +1023,67 @@ private fun ChatBubble(msg: UiChatMessage) {
                             fontWeight = FontWeight.SemiBold,
                         )
                         Icon(
-                            if (showReasoning) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                            if (reasoningExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
                             null,
                             Modifier.size(16.dp),
                             tint = MaterialTheme.colorScheme.primary,
                         )
                     }
-                    AnimatedVisibility(visible = showReasoning && msg.reasoning.isNotBlank()) {
-                        Text(
-                            text = msg.reasoning,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(bottom = 8.dp),
+                    AnimatedVisibility(visible = reasoningExpanded && msg.reasoning.isNotBlank()) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainer,
+                            modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                        ) {
+                            Text(
+                                text = msg.reasoning,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(10.dp),
+                            )
+                        }
+                    }
+                }
+
+                // Inline tool call execution cards.
+                if (!msg.isUser && msg.toolCalls.isNotEmpty()) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        msg.toolCalls.forEach { tc ->
+                            ToolCallCard(tc)
+                        }
+                    }
+                }
+
+                // Embedded image generated by diffusion.cpp plugin.
+                if (!msg.generatedImagePath.isNullOrBlank()) {
+                    val bitmap = remember(msg.generatedImagePath) {
+                        runCatching {
+                            val f = File(msg.generatedImagePath)
+                            if (f.isFile) BitmapFactory.decodeFile(f.absolutePath)?.asImageBitmap() else null
+                        }.getOrNull()
+                    }
+                    if (bitmap != null) {
+                        Image(
+                            bitmap = bitmap,
+                            contentDescription = "生成画像",
+                            contentScale = ContentScale.FillWidth,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 8.dp)
+                                .clip(RoundedCornerShape(14.dp)),
                         )
                     }
                 }
-                if (msg.isStreaming && msg.text.isEmpty() && !msg.isThinkingInProgress) {
+
+                if (msg.isStreaming && msg.text.isEmpty() && !msg.isThinkingInProgress && msg.toolCalls.isEmpty()) {
                     LoadingIndicator(modifier = Modifier.size(28.dp))
                 } else if (msg.isUser) {
-                    Text(
-                        text = msg.text,
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = contentColor,
-                    )
+                    Text(text = msg.text, style = MaterialTheme.typography.bodyLarge, color = contentColor)
                 } else if (msg.text.isNotEmpty()) {
-                    MarkdownText(
-                        markdown = msg.text,
-                        textColor = contentColor,
-                    )
+                    MarkdownText(markdown = msg.text, textColor = contentColor)
                 }
                 if (!msg.isUser && msg.tokensPerSecond != null && !msg.isStreaming) {
                     Spacer(Modifier.height(4.dp))
@@ -830,6 +1092,54 @@ private fun ChatBubble(msg: UiChatMessage) {
                         text = "${"%.1f".format(msg.tokensPerSecond)} tok/s$accept",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ToolCallCard(tc: AgentToolCallRecord) {
+    var expanded by remember(tc.id) { mutableStateOf(false) }
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        modifier = Modifier.fillMaxWidth().clickable { expanded = !expanded },
+    ) {
+        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                when (tc.status) {
+                    ToolCallStatus.RUNNING, ToolCallStatus.AWAITING_APPROVAL -> LoadingIndicator(Modifier.size(14.dp))
+                    ToolCallStatus.DONE -> Icon(Icons.Rounded.CheckCircle, null, Modifier.size(14.dp), tint = MaterialTheme.colorScheme.secondary)
+                    ToolCallStatus.FAILED, ToolCallStatus.DENIED -> Icon(Icons.Rounded.ErrorOutline, null, Modifier.size(14.dp), tint = MaterialTheme.colorScheme.error)
+                }
+                Icon(Icons.Rounded.Build, null, Modifier.size(13.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(
+                    text = tc.displayName,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (tc.durationMs > 0L) {
+                    Text("${tc.durationMs}ms", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+            if (expanded) {
+                Text(
+                    text = tc.argumentsPreview,
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                tc.outputPreview?.takeIf { it.isNotBlank() }?.let { out ->
+                    Text(
+                        text = out,
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 14,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }

@@ -69,6 +69,35 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import io.github.tokumeiesu.expressllama.core.agent.AgentGoal
+import io.github.tokumeiesu.expressllama.core.agent.AgentMemoryEntry
+import io.github.tokumeiesu.expressllama.core.agent.AgentPendingApproval
+import io.github.tokumeiesu.expressllama.core.agent.AgentPermissionMode
+import io.github.tokumeiesu.expressllama.core.agent.AgentPlanStep
+import io.github.tokumeiesu.expressllama.core.agent.AgentScheduledTask
+import io.github.tokumeiesu.expressllama.core.agent.AgentSkill
+import io.github.tokumeiesu.expressllama.core.agent.AgentToolCall
+import io.github.tokumeiesu.expressllama.core.agent.AgentToolCallRecord
+import io.github.tokumeiesu.expressllama.core.agent.AgentToolRegistry
+import io.github.tokumeiesu.expressllama.core.agent.AgentUserQuestion
+import io.github.tokumeiesu.expressllama.core.agent.McpServerConfig
+import io.github.tokumeiesu.expressllama.core.agent.SkillLoader
+import io.github.tokumeiesu.expressllama.core.agent.ToolCallParser
+import io.github.tokumeiesu.expressllama.core.agent.ToolCallStatus
+import io.github.tokumeiesu.expressllama.core.model.ContextManager
+import io.github.tokumeiesu.expressllama.core.model.SpeedBenchmarkRecord
+import io.github.tokumeiesu.expressllama.core.runtime.DiffusionRunner
+import io.github.tokumeiesu.expressllama.core.runtime.InstalledSdEngine
+import io.github.tokumeiesu.expressllama.core.runtime.LinuxRuntimeBridge
+import io.github.tokumeiesu.expressllama.core.runtime.LinuxRuntimeStatus
+import io.github.tokumeiesu.expressllama.core.runtime.SdEngineLocator
+import io.github.tokumeiesu.expressllama.core.runtime.SdGenerationParams
+import io.github.tokumeiesu.expressllama.core.runtime.SdGenerationResult
+import io.github.tokumeiesu.expressllama.core.runtime.SdModelBundle
+import io.github.tokumeiesu.expressllama.core.runtime.SdModelScanner
+import io.github.tokumeiesu.expressllama.data.AgentScheduleWorker
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.serialization.encodeToString
 import java.io.File
 import java.net.Inet4Address
 import java.net.NetworkInterface
@@ -89,6 +118,8 @@ data class UiChatMessage(
     val text: String,
     val reasoning: String = "",
     val imageDataUrl: String? = null,
+    val generatedImagePath: String? = null,
+    val toolCalls: List<AgentToolCallRecord> = emptyList(),
     val tokensPerSecond: Double? = null,
     val draftAcceptancePercent: Double? = null,
     val isStreaming: Boolean = false,
@@ -123,6 +154,13 @@ class MainViewModel @Inject constructor(
     private val sseClient = OpenAiSseClient()
     private val scanner = SharedModelScanner()
     private val updater = GitHubSelfUpdater(context)
+    private val linuxBridge = LinuxRuntimeBridge(context)
+    private val diffusionRunner = DiffusionRunner()
+    private val workspaceDir = File(context.filesDir, "agent-workspace").apply { mkdirs() }
+    private val skillsDir = File(context.filesDir, "skills").apply { mkdirs() }
+    private val generatedImagesDir = File(context.filesDir, "generated").apply { mkdirs() }
+    private val slotSaveDir = File(context.noBackupFilesDir, "llama-slots").apply { mkdirs() }
+    private val toolExecutor = AgentToolExecutor(context, linuxBridge, workspaceDir)
 
     private var activeSidecarIndex: SidecarIndex = SidecarIndex()
     private var currentHfToken: String = ""
@@ -166,6 +204,53 @@ class MainViewModel @Inject constructor(
 
     private val _pendingFileAttachments = MutableStateFlow<List<PendingFileAttachment>>(emptyList())
     val pendingFileAttachments: StateFlow<List<PendingFileAttachment>> = _pendingFileAttachments.asStateFlow()
+
+    // Persisted across tab switches / recompositions so live & completed reasoning never disappears.
+    private val _expandedReasoningIds = MutableStateFlow<Set<String>>(emptySet())
+    val expandedReasoningIds: StateFlow<Set<String>> = _expandedReasoningIds.asStateFlow()
+
+    private val _collapsedReasoningIds = MutableStateFlow<Set<String>>(emptySet())
+    val collapsedReasoningIds: StateFlow<Set<String>> = _collapsedReasoningIds.asStateFlow()
+
+    private val _usedContextTokens = MutableStateFlow(0)
+    val usedContextTokens: StateFlow<Int> = _usedContextTokens.asStateFlow()
+
+    private val _effectiveContextLimit = MutableStateFlow(8192)
+    val effectiveContextLimit: StateFlow<Int> = _effectiveContextLimit.asStateFlow()
+
+    private val _isCompacting = MutableStateFlow(false)
+    val isCompacting: StateFlow<Boolean> = _isCompacting.asStateFlow()
+
+    private val _currentPlan = MutableStateFlow<List<AgentPlanStep>>(emptyList())
+    val currentPlan: StateFlow<List<AgentPlanStep>> = _currentPlan.asStateFlow()
+
+    private val _skills = MutableStateFlow<List<AgentSkill>>(emptyList())
+    val skills: StateFlow<List<AgentSkill>> = _skills.asStateFlow()
+
+    private val _pendingApproval = MutableStateFlow<AgentPendingApproval?>(null)
+    val pendingApproval: StateFlow<AgentPendingApproval?> = _pendingApproval.asStateFlow()
+
+    private val _pendingQuestion = MutableStateFlow<AgentUserQuestion?>(null)
+    val pendingQuestion: StateFlow<AgentUserQuestion?> = _pendingQuestion.asStateFlow()
+
+    private val _linuxStatus = MutableStateFlow(LinuxRuntimeStatus(false, false, false, statusDetail = "確認中…"))
+    val linuxStatus: StateFlow<LinuxRuntimeStatus> = _linuxStatus.asStateFlow()
+
+    private val _sdEngine = MutableStateFlow<InstalledSdEngine?>(null)
+    val sdEngine: StateFlow<InstalledSdEngine?> = _sdEngine.asStateFlow()
+
+    private val _sdModels = MutableStateFlow<List<SdModelBundle>>(emptyList())
+    val sdModels: StateFlow<List<SdModelBundle>> = _sdModels.asStateFlow()
+
+    private val _agentSwapBanner = MutableStateFlow<String?>(null)
+    val agentSwapBanner: StateFlow<String?> = _agentSwapBanner.asStateFlow()
+
+    private val subagentHistory = mutableListOf<SubagentRunSummary>()
+    private var approvalDeferred: CompletableDeferred<Boolean>? = null
+    private var questionDeferred: CompletableDeferred<String>? = null
+    private var lastLoadedModel: ModelAsset? = null
+    private var lastLoadedEngine: InstalledEngine? = null
+    private var lastLoadedConfig: ResolvedLaunchConfig? = null
 
     private val _availableUpdates = MutableStateFlow<List<AvailableUpdate>>(emptyList())
     val availableUpdates: StateFlow<List<AvailableUpdate>> = _availableUpdates.asStateFlow()
@@ -257,16 +342,62 @@ class MainViewModel @Inject constructor(
             _activeConversationId.value = conversationId
             val entities = chatDao.getMessages(conversationId)
             _messages.value = entities.map { e ->
+                val calls = if (e.toolCallsJson.isNotBlank()) {
+                    runCatching { json.decodeFromString<List<AgentToolCallRecord>>(e.toolCallsJson) }.getOrDefault(emptyList())
+                } else emptyList()
                 UiChatMessage(
                     id = e.id,
                     isUser = e.isUser,
                     text = e.text,
                     reasoning = e.reasoning,
                     imageDataUrl = e.imageDataUrl,
+                    generatedImagePath = e.generatedImagePath,
+                    toolCalls = calls,
                     tokensPerSecond = e.tokensPerSecond,
                     draftAcceptancePercent = e.draftAcceptancePercent,
                 )
             }
+            recomputeContextEstimate()
+        }
+    }
+
+    fun toggleReasoning(messageId: String, currentlyExpanded: Boolean) {
+        if (currentlyExpanded) {
+            _expandedReasoningIds.update { it - messageId }
+            _collapsedReasoningIds.update { it + messageId }
+        } else {
+            _expandedReasoningIds.update { it + messageId }
+            _collapsedReasoningIds.update { it - messageId }
+        }
+    }
+
+    private fun recomputeContextEstimate() {
+        val totalText = buildString {
+            append(settings.value.systemPrompt)
+            _messages.value.forEach { m ->
+                append(m.text)
+                m.toolCalls.forEach { tc -> append(tc.outputPreview.orEmpty()) }
+            }
+        }
+        _usedContextTokens.value = ContextManager.estimateTokens(totalText)
+        val propsCtx = serverProps.value?.slotContextSize ?: 0
+        val activeModel = _models.value.firstOrNull { it.id == settings.value.activeModelId }
+        val configured = settings.value.contextSettings.selectedContextSize
+        _effectiveContextLimit.value = when {
+            propsCtx > 0 -> propsCtx
+            configured > 0 -> configured
+            activeModel != null -> previewConfigFor(activeModel)?.contextSize ?: 8192
+            else -> 8192
+        }
+    }
+
+    private fun refreshAgentEnvironment() {
+        viewModelScope.launch(Dispatchers.IO) {
+            _linuxStatus.value = linuxBridge.queryStatus()
+            _sdEngine.value = SdEngineLocator.find(context)
+            val dirs = listOf(settings.value.modelsDir, "${settings.value.modelsDir}/sd") + settings.value.extraScanDirs
+            _sdModels.value = SdModelScanner.scan(dirs)
+            _skills.value = SkillLoader.loadAll(skillsDir, settings.value.disabledSkillNames)
         }
     }
 
@@ -319,6 +450,8 @@ class MainViewModel @Inject constructor(
             } else {
                 base
             }
+            refreshAgentEnvironment()
+            recomputeContextEstimate()
         }
     }
 
@@ -388,6 +521,9 @@ class MainViewModel @Inject constructor(
             apiKey = currentApiKey(s),
             engineCapabilities = engineCapabilities.value,
             openClCacheDir = openClCacheDir(),
+            slotSaveDir = slotSaveDir.absolutePath,
+            sleepIdleSeconds = s.sleepIdleSeconds.takeIf { it > 0 },
+            speedHistory = s.speedHistory,
         )
     }
 
@@ -400,10 +536,12 @@ class MainViewModel @Inject constructor(
     private fun effectiveOverrides(modelId: String, s: AppSettings): ModelLaunchOverrides {
         val perModel = s.modelOverrides[modelId] ?: ModelLaunchOverrides()
         val specId = if (perModel.speculativeTypeId != "auto") perModel.speculativeTypeId else s.defaultSpeculativeTypeId
+        val ctxOverride = if (perModel.contextSize > 0) perModel.contextSize else s.contextSettings.selectedContextSize
         return perModel.copy(
             backend = if (perModel.backend != BackendType.AUTO) perModel.backend else s.defaultBackend,
             speculative = if (perModel.speculative != SpeculativeMode.AUTO) perModel.speculative else s.defaultSpeculative,
             speculativeTypeId = specId,
+            contextSize = ctxOverride,
         )
     }
 
@@ -442,6 +580,9 @@ class MainViewModel @Inject constructor(
                     apiKey = currentApiKey(s),
                     engineCapabilities = engineCapabilities.value,
                     openClCacheDir = openClCacheDir(),
+                    slotSaveDir = slotSaveDir.absolutePath,
+                    sleepIdleSeconds = s.sleepIdleSeconds.takeIf { it > 0 },
+                    speedHistory = s.speedHistory,
                     forceNoHost = forceNoHost,
                     forceAdrenoLargeBuffer = forceAdrenoLargeBuffer,
                     forceDisableCompanions = forceDisableCompanions,
@@ -449,6 +590,10 @@ class MainViewModel @Inject constructor(
                 EngineForegroundService.start(context, "${model.displayName} (${cfg.badgeLabel})")
                 val ok = processManager.start(engine, cfg, localPort, apiKey = currentApiKey(s))
                 if (ok) {
+                    lastLoadedModel = model
+                    lastLoadedEngine = engine
+                    lastLoadedConfig = cfg
+                    recomputeContextEstimate()
                     _statusMessage.value = "${model.displayName} を準備しました (${cfg.badgeLabel})"
                     return@launch
                 }
@@ -666,12 +811,12 @@ class MainViewModel @Inject constructor(
         val assistantMsg = UiChatMessage(isUser = false, text = "", isStreaming = true)
         _messages.update { it + userMsg + assistantMsg }
 
-        val history = buildList {
-            add(ChatPayloadMessage(role = "system", content = settings.value.systemPrompt))
+        val agentHistory = buildList {
+            add(ChatPayloadMessage(role = "system", content = buildAgentSystemPrompt(activeModel)))
             for (m in _messages.value.dropLast(1)) {
                 add(ChatPayloadMessage(if (m.isUser) "user" else "assistant", m.text, m.imageDataUrl))
             }
-        }
+        }.toMutableList()
 
         chatJob?.cancel()
         chatJob = viewModelScope.launch {
@@ -704,34 +849,103 @@ class MainViewModel @Inject constructor(
                 ),
             )
 
-            var rawContent = ""
-            var externalReasoning = ""
+            maybeExpandOrCompactContext(activeModel)
+
+            val allToolRecords = mutableListOf<AgentToolCallRecord>()
+            var accumulatedVisible = ""
+            var accumulatedReasoning = ""
+            var lastGeneratedImagePath: String? = null
             var tps: Double? = null
+            var promptTps: Double? = null
             var accept: Double? = null
+            val maxAgentSteps = 12
 
-            val curSettings = settings.value
-            val perModel = activeModel?.id?.let { curSettings.modelOverrides[it] }
-            val props = serverProps.value
-            val modelCap = maxTokensLimitFor(activeModel)
-            val effectiveTemp = (perModel?.temperature ?: curSettings.temperature).toDouble()
-            val effectiveMaxTokens = (perModel?.maxTokens?.takeIf { it > 0 } ?: curSettings.maxTokens)
-                .coerceIn(64, modelCap)
-            val effectiveEffort = perModel?.reasoningEffort?.takeIf { effort ->
-                val allowed = props?.selectableEffortLevels.orEmpty()
-                allowed.isEmpty() || effort.equals("auto", ignoreCase = true) || effort in allowed
-            }
+            for (step in 0 until maxAgentSteps) {
+                val activeRunning = serverState.value as? ServerState.Running ?: break
+                val curSettings = settings.value
+                val perModel = activeModel?.id?.let { curSettings.modelOverrides[it] }
+                val props = serverProps.value
+                val modelCap = maxTokensLimitFor(activeModel)
+                val effectiveTemp = (perModel?.temperature ?: curSettings.temperature).toDouble()
+                val effectiveMaxTokens = (perModel?.maxTokens?.takeIf { it > 0 } ?: curSettings.maxTokens)
+                    .coerceIn(64, modelCap)
+                val effectiveEffort = perModel?.reasoningEffort?.takeIf { effort ->
+                    val allowed = props?.selectableEffortLevels.orEmpty()
+                    allowed.isEmpty() || effort.equals("auto", ignoreCase = true) || effort in allowed
+                }
+                val activeTools = AgentToolRegistry.enabledTools(
+                    disabledIds = curSettings.disabledToolIds,
+                    webEnabled = curSettings.webSearchEnabled,
+                    permissionMode = curSettings.agentPermissionMode,
+                )
 
-            sseClient.streamChat(
-                port = running.port,
-                apiKey = currentApiKey(curSettings),
-                messages = history,
-                temperature = effectiveTemp,
-                maxTokens = effectiveMaxTokens,
-                reasoningEffort = effectiveEffort,
-                hasEffortLevels = props?.reasoningEffortLevels?.isNotEmpty() == true,
-            )
-                .catch { e ->
-                    val errText = rawContent.ifBlank { "応答エラー: ${e.message}" }
+                var stepRawContent = ""
+                var stepExternalReasoning = ""
+                var stepToolCalls: List<AgentToolCall> = emptyList()
+                var stepFailed: String? = null
+
+                sseClient.streamChat(
+                    port = activeRunning.port,
+                    apiKey = currentApiKey(curSettings),
+                    messages = agentHistory,
+                    temperature = effectiveTemp,
+                    maxTokens = effectiveMaxTokens,
+                    reasoningEffort = effectiveEffort,
+                    hasEffortLevels = props?.reasoningEffortLevels?.isNotEmpty() == true,
+                    tools = activeTools,
+                )
+                    .catch { e ->
+                        stepFailed = e.message ?: "streaming error"
+                    }
+                    .collect { delta ->
+                        when (delta) {
+                            is StreamDelta.Content -> stepRawContent += delta.text
+                            is StreamDelta.Reasoning -> stepExternalReasoning += delta.text
+                            is StreamDelta.ToolCalls -> stepToolCalls = delta.calls
+                            is StreamDelta.Speed -> {
+                                tps = delta.tokensPerSecond ?: tps
+                                promptTps = delta.promptTokensPerSecond ?: promptTps
+                                accept = delta.draftAcceptance ?: accept
+                            }
+                            is StreamDelta.Usage -> {
+                                val total = delta.promptTokens + delta.completionTokens
+                                if (total > 0) _usedContextTokens.value = total
+                            }
+                            StreamDelta.Done -> Unit
+                        }
+                        val parsed = ReasoningParser.split(stepRawContent, stepExternalReasoning)
+                        val displayVisible = if (accumulatedVisible.isNotEmpty() && parsed.visibleText.isNotEmpty()) {
+                            "$accumulatedVisible\n\n${parsed.visibleText}"
+                        } else {
+                            accumulatedVisible.ifEmpty { parsed.visibleText }
+                        }
+                        val displayReasoning = if (accumulatedReasoning.isNotEmpty() && parsed.reasoningText.isNotEmpty()) {
+                            "$accumulatedReasoning\n\n${parsed.reasoningText}"
+                        } else {
+                            accumulatedReasoning.ifEmpty { parsed.reasoningText }
+                        }
+                        _messages.update { list ->
+                            list.map {
+                                if (it.id != assistantMsg.id) return@map it
+                                it.copy(
+                                    text = displayVisible,
+                                    reasoning = displayReasoning,
+                                    toolCalls = allToolRecords.toList(),
+                                    generatedImagePath = lastGeneratedImagePath,
+                                    tokensPerSecond = tps,
+                                    draftAcceptancePercent = accept,
+                                    isStreaming = true,
+                                    isThinkingInProgress = delta !is StreamDelta.Done && (
+                                        parsed.isThinkingInProgress ||
+                                            (stepExternalReasoning.isNotEmpty() && stepRawContent.isEmpty() && stepToolCalls.isEmpty())
+                                        ),
+                                )
+                            }
+                        }
+                    }
+
+                if (stepFailed != null) {
+                    val errText = accumulatedVisible.ifBlank { "応答エラー: $stepFailed" }
                     _messages.update { list ->
                         list.map {
                             if (it.id == assistantMsg.id) {
@@ -739,62 +953,600 @@ class MainViewModel @Inject constructor(
                             } else it
                         }
                     }
+                    persistAssistantMessage(assistantMsg.id, convId, errText, accumulatedReasoning, allToolRecords, lastGeneratedImagePath, tps, accept, activeModel)
+                    return@launch
+                }
+
+                val parsedStep = ReasoningParser.split(stepRawContent, stepExternalReasoning)
+                val (cleanedVisible, inlineCalls) = if (stepToolCalls.isEmpty()) {
+                    ToolCallParser.extractInlineToolCalls(parsedStep.visibleText)
+                } else {
+                    parsedStep.visibleText to emptyList()
+                }
+                val finalCalls = stepToolCalls.ifEmpty { inlineCalls }
+
+                if (parsedStep.reasoningText.isNotBlank()) {
+                    accumulatedReasoning = if (accumulatedReasoning.isNotEmpty()) "$accumulatedReasoning\n\n${parsedStep.reasoningText}" else parsedStep.reasoningText
+                }
+                if (cleanedVisible.isNotBlank()) {
+                    accumulatedVisible = if (accumulatedVisible.isNotEmpty()) "$accumulatedVisible\n\n$cleanedVisible" else cleanedVisible
+                }
+
+                if (finalCalls.isEmpty()) {
+                    break
+                }
+
+                agentHistory += ChatPayloadMessage(role = "assistant", content = cleanedVisible, toolCalls = finalCalls)
+
+                val hostCallbacks = createAgentHostCallbacks(activeModel)
+                for (tc in finalCalls) {
+                    val def = AgentToolRegistry.byId(tc.name)
+                    val recordIdx = allToolRecords.size
+                    allToolRecords += AgentToolCallRecord(
+                        id = tc.id,
+                        name = tc.name,
+                        displayName = def?.displayName ?: tc.name,
+                        argumentsPreview = tc.argumentsJson.take(240),
+                        status = if (def != null && curSettings.agentPermissionMode.requiresApproval(def)) {
+                            ToolCallStatus.AWAITING_APPROVAL
+                        } else ToolCallStatus.RUNNING,
+                    )
+                    updateAssistantToolState(assistantMsg.id, accumulatedVisible, accumulatedReasoning, allToolRecords, lastGeneratedImagePath, tps, accept)
+
+                    val approved = if (def != null && curSettings.agentPermissionMode.requiresApproval(def)) {
+                        requestToolApproval(
+                            AgentPendingApproval(
+                                callId = tc.id,
+                                toolId = def.id,
+                                displayName = def.displayName,
+                                argumentsPreview = tc.argumentsJson.take(360),
+                                risk = def.risk,
+                            ),
+                        )
+                    } else true
+
+                    if (!approved) {
+                        allToolRecords[recordIdx] = allToolRecords[recordIdx].copy(
+                            status = ToolCallStatus.DENIED,
+                            outputPreview = "ユーザーが実行を拒否しました。",
+                        )
+                        updateAssistantToolState(assistantMsg.id, accumulatedVisible, accumulatedReasoning, allToolRecords, lastGeneratedImagePath, tps, accept)
+                        agentHistory += ChatPayloadMessage(role = "tool", content = "Permission denied by user.", toolCallId = tc.id, toolName = tc.name)
+                        continue
+                    }
+
+                    allToolRecords[recordIdx] = allToolRecords[recordIdx].copy(status = ToolCallStatus.RUNNING)
+                    updateAssistantToolState(assistantMsg.id, accumulatedVisible, accumulatedReasoning, allToolRecords, lastGeneratedImagePath, tps, accept)
+
+                    val result = toolExecutor.execute(tc, hostCallbacks) { progress ->
+                        allToolRecords[recordIdx] = allToolRecords[recordIdx].copy(outputPreview = progress)
+                        updateAssistantToolState(assistantMsg.id, accumulatedVisible, accumulatedReasoning, allToolRecords, lastGeneratedImagePath, tps, accept)
+                    }
+                    if (!result.imagePath.isNullOrBlank()) {
+                        lastGeneratedImagePath = result.imagePath
+                    }
+                    allToolRecords[recordIdx] = allToolRecords[recordIdx].copy(
+                        status = if (result.ok) ToolCallStatus.DONE else ToolCallStatus.FAILED,
+                        outputPreview = result.output.take(1200),
+                        imagePath = result.imagePath,
+                        durationMs = result.durationMs,
+                    )
+                    updateAssistantToolState(assistantMsg.id, accumulatedVisible, accumulatedReasoning, allToolRecords, lastGeneratedImagePath, tps, accept)
+                    agentHistory += ChatPayloadMessage(
+                        role = "tool",
+                        content = result.output.take(12_000),
+                        toolCallId = tc.id,
+                        toolName = tc.name,
+                    )
+                }
+
+                maybeExpandOrCompactContext(activeModel)
+            }
+
+            _messages.update { list ->
+                list.map {
+                    if (it.id != assistantMsg.id) return@map it
+                    it.copy(
+                        text = accumulatedVisible,
+                        reasoning = accumulatedReasoning,
+                        toolCalls = allToolRecords.toList(),
+                        generatedImagePath = lastGeneratedImagePath,
+                        tokensPerSecond = tps,
+                        draftAcceptancePercent = accept,
+                        isStreaming = false,
+                        isThinkingInProgress = false,
+                    )
+                }
+            }
+            persistAssistantMessage(assistantMsg.id, convId, accumulatedVisible, accumulatedReasoning, allToolRecords, lastGeneratedImagePath, tps, accept, activeModel)
+
+            // Record measured speed so AutoAcceleratorSelector automatically favors the fastest healthy backend.
+            val finalRunning = serverState.value as? ServerState.Running
+            if (activeModel != null && finalRunning != null && tps != null && tps!! > 0.0) {
+                val rec = SpeedBenchmarkRecord(
+                    modelId = activeModel.id,
+                    backend = finalRunning.config.backend,
+                    speculativeTypeId = finalRunning.config.speculative.name.lowercase(),
+                    tokensPerSecond = tps!!,
+                    promptTokensPerSecond = promptTps ?: 0.0,
+                    draftAcceptancePercent = accept ?: 0.0,
+                )
+                settingsStore.update { s ->
+                    val pruned = s.speedHistory.filterNot { it.modelId == rec.modelId && it.backend == rec.backend && it.speculativeTypeId == rec.speculativeTypeId }
+                    s.copy(speedHistory = pruned + rec)
+                }
+            }
+            recomputeContextEstimate()
+        }
+    }
+
+    private fun updateAssistantToolState(
+        msgId: String,
+        visible: String,
+        reasoning: String,
+        records: List<AgentToolCallRecord>,
+        imgPath: String?,
+        tps: Double?,
+        accept: Double?,
+    ) {
+        _messages.update { list ->
+            list.map {
+                if (it.id != msgId) it
+                else it.copy(
+                    text = visible,
+                    reasoning = reasoning,
+                    toolCalls = records.toList(),
+                    generatedImagePath = imgPath,
+                    tokensPerSecond = tps,
+                    draftAcceptancePercent = accept,
+                    isStreaming = true,
+                    isThinkingInProgress = false,
+                )
+            }
+        }
+    }
+
+    private suspend fun persistAssistantMessage(
+        msgId: String,
+        convId: String,
+        text: String,
+        reasoning: String,
+        records: List<AgentToolCallRecord>,
+        imgPath: String?,
+        tps: Double?,
+        accept: Double?,
+        activeModel: ModelAsset?,
+    ) {
+        val toolJson = if (records.isEmpty()) "" else runCatching { json.encodeToString(records) }.getOrDefault("")
+        chatDao.upsertMessage(
+            ChatMessageEntity(
+                id = msgId,
+                conversationId = convId,
+                isUser = false,
+                text = text,
+                reasoning = reasoning,
+                imageDataUrl = null,
+                tokensPerSecond = tps,
+                draftAcceptancePercent = accept,
+                createdAt = System.currentTimeMillis(),
+                toolCallsJson = toolJson,
+                generatedImagePath = imgPath,
+            ),
+        )
+        chatDao.touchConversation(convId, System.currentTimeMillis(), activeModel?.id, activeModel?.displayName)
+    }
+
+    private fun buildAgentSystemPrompt(activeModel: ModelAsset?): String = buildString {
+        appendLine(settings.value.systemPrompt)
+        appendLine()
+        appendLine("【エージェント実行環境】")
+        appendLine("- 権限モード: ${settings.value.agentPermissionMode.displayLabel}")
+        appendLine("- ワークスペース: ${workspaceDir.absolutePath}")
+        appendLine("- Linux環境: ${_linuxStatus.value.statusDetail}")
+        appendLine("- diffusion.cpp 画像生成: ${if (_sdEngine.value != null && _sdModels.value.isNotEmpty()) "利用可能 (${_sdModels.value.size}モデル)" else "未導入"}")
+        val enabledSkills = _skills.value.filter { it.enabled }
+        if (enabledSkills.isNotEmpty()) {
+            appendLine("- 利用可能スキル（必要時は read_skill で手順を参照）: ${enabledSkills.joinToString(", ") { "${it.name}(${it.description.take(40)})" }}")
+        }
+        val mems = settings.value.agentMemories.takeLast(8)
+        if (mems.isNotEmpty()) {
+            appendLine("- 記憶済みメモ:")
+            mems.forEach { appendLine("  * ${it.key}: ${it.value.take(80)}") }
+        }
+        if (activeModel != null) {
+            appendLine("- ロード中モデル: ${activeModel.displayName}")
+        }
+    }.trim()
+
+    private suspend fun requestToolApproval(approval: AgentPendingApproval): Boolean {
+        val def = CompletableDeferred<Boolean>()
+        approvalDeferred = def
+        _pendingApproval.value = approval
+        return try {
+            def.await()
+        } finally {
+            _pendingApproval.value = null
+            approvalDeferred = null
+        }
+    }
+
+    fun approvePendingTool() {
+        approvalDeferred?.complete(true)
+    }
+
+    fun denyPendingTool() {
+        approvalDeferred?.complete(false)
+    }
+
+    private suspend fun askUserInteractive(question: AgentUserQuestion): String {
+        val def = CompletableDeferred<String>()
+        questionDeferred = def
+        _pendingQuestion.value = question
+        return try {
+            def.await()
+        } finally {
+            _pendingQuestion.value = null
+            questionDeferred = null
+        }
+    }
+
+    fun answerPendingQuestion(answer: String) {
+        questionDeferred?.complete(answer)
+    }
+
+    private fun createAgentHostCallbacks(activeModel: ModelAsset?): AgentHostCallbacks = object : AgentHostCallbacks {
+        override val hardware: HardwareProfile get() = _hardware.value
+        override val installedEngines: List<InstalledEngine> get() = _installedEngines.value
+        override val activeModel: ModelAsset? get() = activeModel
+        override val contextUsed: Int get() = _usedContextTokens.value
+        override val contextLimit: Int get() = _effectiveContextLimit.value
+        override val lastTokensPerSecond: Double? get() = telemetry.value.tokensPerSecond
+        override val sdEngine: InstalledSdEngine? get() = _sdEngine.value
+        override val sdModels: List<SdModelBundle> get() = _sdModels.value
+        override val mcpServers: List<McpServerConfig> get() = settings.value.mcpServers
+        override val skillsDir: File get() = this@MainViewModel.skillsDir
+        override val disabledSkills: Set<String> get() = settings.value.disabledSkillNames
+        override val currentPlan: List<AgentPlanStep> get() = _currentPlan.value
+        override val memories: List<AgentMemoryEntry> get() = settings.value.agentMemories
+        override val goals: List<AgentGoal> get() = settings.value.agentGoals
+        override val scheduledTasks: List<AgentScheduledTask> get() = settings.value.scheduledTasks
+        override val subagentHistory: List<SubagentRunSummary> get() = this@MainViewModel.subagentHistory
+        override val allowFullComputer: Boolean get() = settings.value.agentPermissionMode == AgentPermissionMode.FULL_COMPUTER_AUTO
+        override val webEnabled: Boolean get() = settings.value.webSearchEnabled
+
+        override fun onUpdatePlan(steps: List<AgentPlanStep>) {
+            _currentPlan.value = steps
+        }
+
+        override suspend fun onSaveGoal(goal: AgentGoal) {
+            settingsStore.update { s ->
+                val list = s.agentGoals.filterNot { it.id == goal.id } + goal
+                s.copy(agentGoals = list)
+            }
+        }
+
+        override suspend fun onSaveMemory(entry: AgentMemoryEntry) {
+            settingsStore.update { s ->
+                val list = s.agentMemories.filterNot { it.key == entry.key } + entry
+                s.copy(agentMemories = list)
+            }
+        }
+
+        override suspend fun onSaveScheduledTask(task: AgentScheduledTask) {
+            settingsStore.update { s -> s.copy(scheduledTasks = s.scheduledTasks.filterNot { it.id == task.id } + task) }
+        }
+
+        override suspend fun onCancelScheduledTask(id: String) {
+            settingsStore.update { s -> s.copy(scheduledTasks = s.scheduledTasks.filterNot { it.id == id }) }
+        }
+
+        override suspend fun onSaveSkill(skill: AgentSkill): AgentSkill {
+            val saved = SkillLoader.saveSkill(skillsDir, skill)
+            _skills.value = SkillLoader.loadAll(skillsDir, settings.value.disabledSkillNames)
+            return saved
+        }
+
+        override suspend fun onAskUser(question: AgentUserQuestion): String = askUserInteractive(question)
+
+        override suspend fun onInvokeSubagent(role: String, task: String, allowWeb: Boolean): String {
+            val running = serverState.value as? ServerState.Running ?: return "Error: LLM server not running"
+            val s = settings.value
+            val result = sseClient.completeOnce(
+                port = running.port,
+                apiKey = currentApiKey(s),
+                messages = listOf(
+                    ChatPayloadMessage("system", "あなたは専門サブエージェント「$role」です。依頼されたタスクを正確に分析し、要点を簡潔な日本語で報告してください。"),
+                    ChatPayloadMessage("user", task),
+                ),
+                temperature = 0.3,
+                maxTokens = 1024,
+                reasoningEffort = "off",
+            )
+            this@MainViewModel.subagentHistory += SubagentRunSummary(
+                id = UUID.randomUUID().toString().take(8),
+                role = role,
+                task = task,
+                resultSummary = result,
+            )
+            return "[サブエージェント:$role]\n$result"
+        }
+
+        override suspend fun onGenerateImageWithRamSwap(
+            params: SdGenerationParams,
+            onProgress: (String) -> Unit,
+        ): SdGenerationResult = generateImageWithRamSwap(params, onProgress)
+    }
+
+    /**
+     * 4-step RAM-safe diffusion.cpp orchestration:
+     * 1) Preserve KV slot & sleep/unload LLM to free RAM/VRAM
+     * 2) Execute sd-cli with optimal parameters
+     * 3) Return generated PNG path for conversation embedding
+     * 4) Always reload LLM & restore slot cache to seamlessly resume the conversation
+     */
+    private suspend fun generateImageWithRamSwap(
+        params: SdGenerationParams,
+        onProgress: (String) -> Unit,
+    ): SdGenerationResult {
+        val sdEng = SdEngineLocator.find(context).also { _sdEngine.value = it }
+            ?: return SdGenerationResult(ok = false, error = "diffusion.cpp プラグイン (io.github.tokumeiesu.expressllama.engine.sd) が未インストールです。")
+        val dirs = listOf(settings.value.modelsDir, "${settings.value.modelsDir}/sd") + settings.value.extraScanDirs
+        val sdModelList = SdModelScanner.scan(dirs).also { _sdModels.value = it }
+        val sdModel = sdModelList.firstOrNull()
+            ?: return SdGenerationResult(ok = false, error = "${settings.value.modelsDir}/sd に diffusion モデル (.safetensors / .gguf) が見つかりません。")
+
+        val savedModel = lastLoadedModel
+        val savedEngine = lastLoadedEngine
+        val savedConfig = lastLoadedConfig
+        val apiKey = currentApiKey(settings.value)
+        var slotSaved = false
+
+        return try {
+            // ① Save KV slot & sleep/unload LLM to free RAM
+            if (serverState.value is ServerState.Running) {
+                _agentSwapBanner.value = "画像生成のため LLM スロットを退避・RAM 解放中…"
+                onProgress("LLM KVスロット保存・RAM解放中…")
+                if (engineCapabilities.value.supportsSlotSavePath) {
+                    slotSaved = processManager.saveSlot(localPort, apiKey, 0, "sd-swap.bin")
+                }
+                processManager.sleepOrUnloadForMemory(localPort, apiKey, savedModel?.displayName)
+            }
+
+            // ② Generate image via stable-diffusion.cpp
+            _agentSwapBanner.value = "diffusion.cpp (${sdModel.name}) で画像生成中…"
+            diffusionRunner.generate(
+                engine = sdEng,
+                model = sdModel,
+                rawParams = params,
+                hardware = _hardware.value,
+                outputDir = generatedImagesDir,
+                onProgress = { line ->
+                    _agentSwapBanner.value = "画像生成中: $line"
+                    onProgress(line)
+                },
+            )
+        } finally {
+            // ④ Always reload LLM & restore slot cache to continue conversation seamlessly
+            if (savedModel != null && savedEngine != null && savedConfig != null) {
+                _agentSwapBanner.value = "LLM (${savedModel.displayName}) を再ロードして会話へ復帰中…"
+                onProgress("LLM を再ロード中…")
+                val reloaded = processManager.start(savedEngine, savedConfig, localPort, apiKey = apiKey)
+                if (reloaded && slotSaved) {
+                    processManager.restoreSlot(localPort, apiKey, 0, "sd-swap.bin")
+                }
+            }
+            _agentSwapBanner.value = null
+        }
+    }
+
+    // ---- Context window management (selectable before/during chat, auto-expand, auto-compact) ----
+
+    fun setContextSize(newSize: Int) {
+        viewModelScope.launch {
+            settingsStore.update { it.copy(contextSettings = it.contextSettings.copy(selectedContextSize = newSize)) }
+            val activeModel = _models.value.firstOrNull { it.id == settings.value.activeModelId }
+            val targetLabel = if (newSize == 0) "自動" else "${newSize} tokens"
+            _effectiveContextLimit.value = if (newSize > 0) newSize else (activeModel?.let { previewConfigFor(it)?.contextSize } ?: 8192)
+            if (serverState.value is ServerState.Running && activeModel != null) {
+                _statusMessage.value = "コンテキスト上限を $targetLabel に変更し再ロード中…"
+                reloadActiveModelWithPreservedSlot(activeModel)
+            } else {
+                _statusMessage.value = "コンテキスト上限を $targetLabel に設定しました"
+            }
+        }
+    }
+
+    fun setAutoExpandContext(enabled: Boolean) {
+        updateSettings { it.copy(contextSettings = it.contextSettings.copy(autoExpand = enabled)) }
+    }
+
+    fun setAutoCompactContext(enabled: Boolean) {
+        updateSettings { it.copy(contextSettings = it.contextSettings.copy(autoCompact = enabled)) }
+    }
+
+    private suspend fun reloadActiveModelWithPreservedSlot(model: ModelAsset) {
+        val engine = lastLoadedEngine ?: pickEngineForDevice() ?: return
+        val s = settings.value
+        val ov = effectiveOverrides(model.id, s)
+        val cfg = AutoAcceleratorSelector.resolve(
+            hardware = _hardware.value,
+            model = model,
+            overrides = ov,
+            engineNativeLibDir = engine.nativeLibDir,
+            installedVariant = engine.variant,
+            failures = s.failureHistory.toSet(),
+            port = localPort,
+            host = currentHost(s),
+            apiKey = currentApiKey(s),
+            engineCapabilities = engineCapabilities.value,
+            openClCacheDir = openClCacheDir(),
+            slotSaveDir = slotSaveDir.absolutePath,
+            sleepIdleSeconds = s.sleepIdleSeconds.takeIf { it > 0 },
+            speedHistory = s.speedHistory,
+        )
+        val ok = processManager.start(engine, cfg, localPort, apiKey = currentApiKey(s))
+        if (ok) {
+            lastLoadedModel = model
+            lastLoadedEngine = engine
+            lastLoadedConfig = cfg
+            recomputeContextEstimate()
+        }
+    }
+
+    private suspend fun maybeExpandOrCompactContext(activeModel: ModelAsset?) {
+        activeModel ?: return
+        val s = settings.value
+        val used = _usedContextTokens.value
+        val limit = _effectiveContextLimit.value
+        val nextExpanded = ContextManager.shouldAutoExpand(
+            usedTokens = used,
+            currentLimit = limit,
+            settings = s.contextSettings,
+            modelMaxContext = activeModel.maxContextLength,
+            usableRamBytes = _hardware.value.usableLlmRamBytes,
+            residentModelBytes = activeModel.estimatedResidentBytes,
+        )
+        if (nextExpanded != null) {
+            _statusMessage.value = "コンテキストを $limit → $nextExpanded tokens に自動拡張しました"
+            settingsStore.update { it.copy(contextSettings = it.contextSettings.copy(selectedContextSize = nextExpanded)) }
+            _effectiveContextLimit.value = nextExpanded
+            reloadActiveModelWithPreservedSlot(activeModel)
+            return
+        }
+        val canExpandMore = ContextManager.nextExpandedContext(
+            limit, activeModel.maxContextLength, _hardware.value.usableLlmRamBytes, activeModel.estimatedResidentBytes,
+        ) != null
+        if (ContextManager.shouldAutoCompact(used, limit, s.contextSettings, canExpandMore)) {
+            compactConversationNow()
+        }
+    }
+
+    fun compactConversationNow() {
+        val convId = _activeConversationId.value ?: return
+        val running = serverState.value as? ServerState.Running ?: return
+        val currentMsgs = _messages.value
+        if (currentMsgs.size < 4 || _isCompacting.value) return
+        viewModelScope.launch {
+            _isCompacting.value = true
+            runCatching {
+                val keepTail = 2
+                val older = currentMsgs.dropLast(keepTail)
+                val recent = currentMsgs.takeLast(keepTail)
+                val transcript = older.joinToString("\n\n") { m ->
+                    "${if (m.isUser) "User" else "Assistant"}: ${m.text.take(1500)}"
+                }
+                val summary = sseClient.completeOnce(
+                    port = running.port,
+                    apiKey = currentApiKey(settings.value),
+                    messages = listOf(
+                        ChatPayloadMessage("system", "会話履歴の圧縮要約アシスタントです。重要な事実・決定・未完了タスクを漏らさず簡潔にまとめてください。"),
+                        ChatPayloadMessage("user", ContextManager.buildCompactionPrompt(transcript)),
+                    ),
+                    temperature = 0.2,
+                    maxTokens = 768,
+                    reasoningEffort = "off",
+                )
+                val summaryMsg = UiChatMessage(
+                    isUser = false,
+                    text = "【会話サマリー（自動圧縮済み）】\n$summary",
+                )
+                val compacted = listOf(summaryMsg) + recent
+                _messages.value = compacted
+                chatDao.deleteMessagesForConversation(convId)
+                val baseTime = System.currentTimeMillis()
+                compacted.forEachIndexed { idx, m ->
                     chatDao.upsertMessage(
                         ChatMessageEntity(
-                            id = assistantMsg.id,
+                            id = m.id,
                             conversationId = convId,
-                            isUser = false,
-                            text = errText,
-                            reasoning = externalReasoning,
-                            imageDataUrl = null,
-                            tokensPerSecond = tps,
-                            draftAcceptancePercent = accept,
-                            createdAt = now + 1,
+                            isUser = m.isUser,
+                            text = m.text,
+                            reasoning = m.reasoning,
+                            imageDataUrl = m.imageDataUrl,
+                            tokensPerSecond = m.tokensPerSecond,
+                            draftAcceptancePercent = m.draftAcceptancePercent,
+                            createdAt = baseTime + idx,
+                            generatedImagePath = m.generatedImagePath,
                         ),
                     )
                 }
-                .collect { delta ->
-                    when (delta) {
-                        is StreamDelta.Content -> rawContent += delta.text
-                        is StreamDelta.Reasoning -> externalReasoning += delta.text
-                        is StreamDelta.Speed -> {
-                            tps = delta.tokensPerSecond ?: tps
-                            accept = delta.draftAcceptance ?: accept
-                        }
-                        StreamDelta.Done -> Unit
-                    }
-                    val parsed = ReasoningParser.split(rawContent, externalReasoning)
-                    val done = delta is StreamDelta.Done
-                    _messages.update { list ->
-                        list.map {
-                            if (it.id != assistantMsg.id) return@map it
-                            it.copy(
-                                text = parsed.visibleText,
-                                reasoning = parsed.reasoningText,
-                                tokensPerSecond = tps,
-                                draftAcceptancePercent = accept,
-                                isStreaming = !done,
-                                isThinkingInProgress = !done && parsed.isThinkingInProgress,
-                            )
-                        }
-                    }
-                    if (done) {
-                        chatDao.upsertMessage(
-                            ChatMessageEntity(
-                                id = assistantMsg.id,
-                                conversationId = convId,
-                                isUser = false,
-                                text = parsed.visibleText,
-                                reasoning = parsed.reasoningText,
-                                imageDataUrl = null,
-                                tokensPerSecond = tps,
-                                draftAcceptancePercent = accept,
-                                createdAt = System.currentTimeMillis(),
-                            ),
-                        )
-                        chatDao.touchConversation(convId, System.currentTimeMillis(), activeModel?.id, activeModel?.displayName)
-                    }
-                }
+                recomputeContextEstimate()
+                _statusMessage.value = "会話を圧縮しました（${older.size}件 → サマリー1件）"
+            }.onFailure { e ->
+                _statusMessage.value = "圧縮に失敗しました: ${e.message}"
+            }
+            _isCompacting.value = false
+        }
+    }
+
+    // ---- Agent Settings, Skills & MCP ----
+
+    fun toggleWebSearch() = updateSettings { it.copy(webSearchEnabled = !it.webSearchEnabled) }
+
+    fun setAgentPermissionMode(mode: AgentPermissionMode) = updateSettings { it.copy(agentPermissionMode = mode) }
+
+    fun toggleToolEnabled(toolId: String, enabled: Boolean) = updateSettings { s ->
+        s.copy(disabledToolIds = if (enabled) s.disabledToolIds - toolId else s.disabledToolIds + toolId)
+    }
+
+    fun toggleSkillEnabled(name: String, enabled: Boolean) {
+        updateSettings { s ->
+            s.copy(disabledSkillNames = if (enabled) s.disabledSkillNames - name else s.disabledSkillNames + name)
+        }
+        _skills.value = SkillLoader.loadAll(skillsDir, if (enabled) settings.value.disabledSkillNames - name else settings.value.disabledSkillNames + name)
+    }
+
+    fun saveCustomSkill(name: String, description: String, body: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val saved = SkillLoader.saveSkill(skillsDir, AgentSkill(name, description, body, source = "user"))
+            _skills.value = SkillLoader.loadAll(skillsDir, settings.value.disabledSkillNames)
+            _statusMessage.value = "スキルを保存しました: ${saved.name}"
+        }
+    }
+
+    fun deleteCustomSkill(name: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            SkillLoader.deleteSkill(skillsDir, name)
+            _skills.value = SkillLoader.loadAll(skillsDir, settings.value.disabledSkillNames)
+        }
+    }
+
+    fun importSkillFile(uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val raw = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+                    ?: error("ファイルを読み込めません")
+                val fallbackName = queryDisplayName(uri)?.removeSuffix(".md") ?: "imported-skill"
+                val parsed = SkillLoader.parseSkillMarkdown(raw, fallbackName, source = "imported")
+                SkillLoader.saveSkill(skillsDir, parsed)
+                _skills.value = SkillLoader.loadAll(skillsDir, settings.value.disabledSkillNames)
+                _statusMessage.value = "スキルを取り込みました: ${parsed.name}"
+            }.onFailure { e ->
+                _statusMessage.value = "スキル取込失敗: ${e.message}"
+            }
+        }
+    }
+
+    fun addMcpServer(name: String, url: String) = updateSettings { s ->
+        val cfg = McpServerConfig(id = UUID.randomUUID().toString().take(8), name = name.trim(), url = url.trim())
+        s.copy(mcpServers = s.mcpServers + cfg)
+    }
+
+    fun removeMcpServer(id: String) = updateSettings { s ->
+        s.copy(mcpServers = s.mcpServers.filterNot { it.id == id })
+    }
+
+    fun cancelScheduledTask(id: String) {
+        AgentScheduleWorker.cancel(context, id)
+        updateSettings { s -> s.copy(scheduledTasks = s.scheduledTasks.filterNot { it.id == id }) }
+    }
+
+    fun reoptimizeSpeed() {
+        viewModelScope.launch {
+            settingsStore.update { it.copy(failureHistory = emptyList(), speedHistory = emptyList()) }
+            refreshEnvironmentAndProbe()
+            _models.value.firstOrNull { it.id == settings.value.activeModelId }?.let { loadModel(it) }
+            _statusMessage.value = "最速バックエンドと最新 llama.cpp 最適化を再検出しています…"
         }
     }
 

@@ -80,6 +80,7 @@ kotlin {
 dependencies {
     implementation(project(":core-model"))
     implementation(project(":core-hf"))
+    implementation(project(":core-agent"))
     implementation(project(":core-updater"))
     implementation(project(":core-runtime"))
 

@@ -149,6 +149,19 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
     val serverProps by viewModel.serverProps.collectAsState()
     val telemetry by viewModel.telemetry.collectAsState()
     val messages by viewModel.messages.collectAsState()
+    val expandedReasoningIds by viewModel.expandedReasoningIds.collectAsState()
+    val collapsedReasoningIds by viewModel.collapsedReasoningIds.collectAsState()
+    val usedContextTokens by viewModel.usedContextTokens.collectAsState()
+    val effectiveContextLimit by viewModel.effectiveContextLimit.collectAsState()
+    val isCompacting by viewModel.isCompacting.collectAsState()
+    val planSteps by viewModel.currentPlan.collectAsState()
+    val skills by viewModel.skills.collectAsState()
+    val linuxStatus by viewModel.linuxStatus.collectAsState()
+    val sdEngine by viewModel.sdEngine.collectAsState()
+    val sdModels by viewModel.sdModels.collectAsState()
+    val pendingApproval by viewModel.pendingApproval.collectAsState()
+    val pendingQuestion by viewModel.pendingQuestion.collectAsState()
+    val agentSwapBanner by viewModel.agentSwapBanner.collectAsState()
     val pendingAttachment by viewModel.pendingAttachmentDataUrl.collectAsState()
     val pendingFileAttachments by viewModel.pendingFileAttachments.collectAsState()
     val downloads by viewModel.downloads.collectAsState()
@@ -314,12 +327,26 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
                             0 -> ChatScreen(
                                 models = models,
                                 activeModelId = settings.activeModelId,
+                                settings = settings,
                                 serverState = serverState,
                                 serverProps = serverProps,
                                 activeReasoningEffort = settings.activeModelId?.let { settings.modelOverrides[it]?.reasoningEffort },
                                 telemetry = telemetry,
                                 engineCapabilities = capabilities,
                                 messages = messages,
+                                expandedReasoningIds = expandedReasoningIds,
+                                collapsedReasoningIds = collapsedReasoningIds,
+                                usedContextTokens = usedContextTokens,
+                                effectiveContextLimit = effectiveContextLimit,
+                                isCompacting = isCompacting,
+                                planSteps = planSteps,
+                                skills = skills,
+                                linuxStatus = linuxStatus,
+                                sdEngine = sdEngine,
+                                sdModels = sdModels,
+                                pendingApproval = pendingApproval,
+                                pendingQuestion = pendingQuestion,
+                                agentSwapBanner = agentSwapBanner,
                                 pendingAttachment = pendingAttachment,
                                 pendingFileAttachments = pendingFileAttachments,
                                 showMenuButton = showMenuButton,

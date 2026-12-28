@@ -23,6 +23,9 @@ object AutoAcceleratorSelector {
         apiKey: String? = null,
         engineCapabilities: EngineCapabilities = EngineCapabilities.DEFAULT,
         openClCacheDir: String? = null,
+        slotSaveDir: String? = null,
+        sleepIdleSeconds: Int? = null,
+        speedHistory: List<SpeedBenchmarkRecord> = emptyList(),
         forceNoHost: Boolean = false,
         forceAdrenoLargeBuffer: Boolean = false,
         forceDisableCompanions: Boolean = false,
@@ -32,7 +35,7 @@ object AutoAcceleratorSelector {
             .map { it.backend to it.speculative }
             .toSet()
 
-        val backend = chooseBackend(hardware, model, overrides, installedVariant, failedPairs)
+        val backend = chooseBackend(hardware, model, overrides, installedVariant, failedPairs, speedHistory)
         val dynamicSpecOverride = overrides.speculativeTypeId
             .trim()
             .lowercase()
@@ -62,6 +65,8 @@ object AutoAcceleratorSelector {
                 SpeculativeMode.DRAFT_DFLASH -> "draft-dflash"
                 SpeculativeMode.DRAFT_DSPARK -> "draft-dspark"
                 SpeculativeMode.DRAFT_MTP -> "draft-mtp"
+                // Zero-RAM self-speculative fallback (ngram-mod / ngram-simple) when no draft model exists.
+                SpeculativeMode.NONE -> engineCapabilities.bestSelfSpeculativeType()
                 else -> null
             }
         }?.takeIf { engineCapabilities.supportsSpecTypeValue(it) }
@@ -75,6 +80,8 @@ object AutoAcceleratorSelector {
                 (model.isMoe && residentBytes > (hardware.usableLlmRamBytes * 0.60).toLong()))
         val contextSize = chooseContextSize(hardware, model, overrides)
         val threads = chooseThreads(hardware, backend)
+        val threadsBatch = chooseThreadsBatch(hardware, backend, threads)
+        val (batchSize, ubatchSize) = chooseBatchSizes(hardware, backend)
         val flashAttn = if (overrides.flashAttention != "auto") {
             overrides.flashAttention
         } else {
@@ -145,6 +152,11 @@ object AutoAcceleratorSelector {
             fitTargetMiB = fitTargetMiB,
             forceNoHost = forceNoHost,
             threads = threads,
+            threadsBatch = threadsBatch,
+            batchSize = batchSize,
+            ubatchSize = ubatchSize,
+            slotSaveDir = slotSaveDir,
+            sleepIdleSeconds = sleepIdleSeconds,
             kvCacheTypeK = kvK,
             kvCacheTypeV = kvV,
             port = port,
@@ -193,10 +205,31 @@ object AutoAcceleratorSelector {
         overrides: ModelLaunchOverrides,
         installedVariant: EngineVariant,
         failedPairs: Set<Pair<BackendType, SpeculativeMode>>,
+        speedHistory: List<SpeedBenchmarkRecord> = emptyList(),
     ): BackendType {
         if (overrides.backend != BackendType.AUTO) return overrides.backend
 
         fun isFailed(b: BackendType) = failedPairs.any { it.first == b && it.second == SpeculativeMode.NONE }
+
+        val healthyBackends = buildList {
+            if (installedVariant == EngineVariant.SNAPDRAGON && hardware.isSnapdragon) {
+                if (hardware.hexagonProbeOk && !isFailed(BackendType.HEXAGON_HTP)) add(BackendType.HEXAGON_HTP)
+                if (hardware.openClProbeOk && !isFailed(BackendType.OPENCL_ADRENO)) add(BackendType.OPENCL_ADRENO)
+                if (hardware.vulkanProbeOk && !isFailed(BackendType.VULKAN)) add(BackendType.VULKAN)
+            } else if (installedVariant == EngineVariant.VULKAN && hardware.vulkanProbeOk && !isFailed(BackendType.VULKAN)) {
+                add(BackendType.VULKAN)
+            }
+            add(BackendType.CPU)
+        }
+
+        // If the user's device already recorded real tok/s measurements across multiple healthy backends,
+        // automatically prefer the measurably fastest one (avoiding stuck 4 tok/s choices).
+        val modelRecords = speedHistory.filter { it.modelId == model.id && it.backend in healthyBackends && it.tokensPerSecond > 0.0 }
+        val distinctMeasuredBackends = modelRecords.map { it.backend }.distinct()
+        if (distinctMeasuredBackends.size >= 2) {
+            val fastest = modelRecords.maxByOrNull { it.tokensPerSecond }?.backend
+            if (fastest != null) return fastest
+        }
 
         val htpFriendlyQuant = model.quantKind == GgufQuantKind.Q4_0 ||
             model.quantKind == GgufQuantKind.Q8_0 ||
@@ -361,8 +394,27 @@ object AutoAcceleratorSelector {
         val cores = hardware.cpuCores.coerceAtLeast(2)
         return when {
             backend == BackendType.HEXAGON_HTP -> 4
-            hardware.isSnapdragon8Elite -> 6 // Oryon 2 Prime + 4 Perf sweet spot avoiding E-core stalls.
+            hardware.isSnapdragon8Elite -> 6 // Oryon 2 Prime + 4 Perf sweet spot for decode.
             else -> (cores - 2).coerceIn(2, 6)
+        }
+    }
+
+    private fun chooseThreadsBatch(hardware: HardwareProfile, backend: BackendType, decodeThreads: Int): Int {
+        val cores = hardware.cpuCores.coerceAtLeast(2)
+        return when {
+            backend == BackendType.HEXAGON_HTP -> minOf(cores, 6)
+            hardware.isSnapdragon8Elite -> minOf(cores, 8) // Oryon has 2P + 6P (no E-cores), full prefill width.
+            else -> maxOf(decodeThreads, (cores - 1).coerceIn(2, 8))
+        }
+    }
+
+    private fun chooseBatchSizes(hardware: HardwareProfile, backend: BackendType): Pair<Int, Int> {
+        val highRam = hardware.totalRamBytes >= 11L * GIB
+        return when (backend) {
+            BackendType.OPENCL_ADRENO -> if (highRam) 512 to 512 else 512 to 256
+            BackendType.VULKAN -> if (highRam) 512 to 512 else 256 to 256
+            BackendType.HEXAGON_HTP -> 512 to 256
+            BackendType.CPU, BackendType.AUTO -> if (highRam) 512 to 256 else 256 to 128
         }
     }
 
@@ -538,6 +590,11 @@ object AutoAcceleratorSelector {
         fitTargetMiB: Int?,
         forceNoHost: Boolean,
         threads: Int,
+        threadsBatch: Int,
+        batchSize: Int,
+        ubatchSize: Int,
+        slotSaveDir: String?,
+        sleepIdleSeconds: Int?,
         kvCacheTypeK: String?,
         kvCacheTypeV: String?,
         port: Int,
@@ -554,7 +611,28 @@ object AutoAcceleratorSelector {
             add("-c"); add(contextSize.toString())
         }
         add("-t"); add(threads.toString())
+        if (engineCapabilities.isProbed && engineCapabilities.supportsThreadsBatch && threadsBatch > threads) {
+            add("-tb"); add(threadsBatch.toString())
+        }
+        if (engineCapabilities.isProbed && engineCapabilities.supportsBatchSize) {
+            add("-b"); add(batchSize.toString())
+        }
+        if (engineCapabilities.isProbed && engineCapabilities.supportsUbatchSize) {
+            add("-ub"); add(ubatchSize.toString())
+        }
         add("--jinja")
+        if (engineCapabilities.isProbed && engineCapabilities.supportsKvUnified) {
+            add("--kv-unified")
+        }
+        if (engineCapabilities.isProbed && engineCapabilities.supportsCtxCheckpoints) {
+            add("--ctx-checkpoints"); add("16")
+        }
+        if (!slotSaveDir.isNullOrBlank() && engineCapabilities.isProbed && engineCapabilities.supportsSlotSavePath) {
+            add("--slot-save-path"); add(slotSaveDir)
+        }
+        if (sleepIdleSeconds != null && sleepIdleSeconds > 0 && engineCapabilities.isProbed && engineCapabilities.supportsSleepIdleSeconds) {
+            add("--sleep-idle-seconds"); add(sleepIdleSeconds.toString())
+        }
         if (engineCapabilities.supportsLoadMode) {
             add("--load-mode"); add(loadMode.cliValue)
         }
@@ -574,6 +652,9 @@ object AutoAcceleratorSelector {
             }
         } else {
             add("-ngl"); add(if (backend == BackendType.CPU) "0" else "99")
+        }
+        if (model.isMoe && backend != BackendType.CPU && engineCapabilities.isProbed && engineCapabilities.supportsMoeCacheFit) {
+            add("--moe-cache-fit")
         }
         if (forceNoHost && backend == BackendType.HEXAGON_HTP && engineCapabilities.supportsNoHost) {
             add("--no-host")

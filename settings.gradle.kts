@@ -25,9 +25,12 @@ rootProject.name = "ExpressLlama"
 include(
     ":core-model",
     ":core-hf",
+    ":core-agent",
     ":core-updater",
     ":core-runtime",
     ":engine-plugin-snapdragon",
     ":engine-plugin-vulkan",
+    ":engine-plugin-linux",
+    ":engine-plugin-sd",
     ":app",
 )

@@ -1,0 +1,65 @@
+name: Build Linux Runtime Plugin (GPL-3.0)
+
+on:
+  workflow_dispatch:
+    inputs:
+      plugin_tag:
+        description: "Plugin version tag (e.g. 0.1.0)"
+        required: false
+        default: "0.1.0"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux-plugin:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          java-version: "21"
+          distribution: temurin
+
+      - uses: android-actions/setup-android@v4
+        with:
+          log-accepted-android-sdk-licenses: false
+
+      - name: Install NDK r29 and build PRoot from DroidDeck recipe
+        run: |
+          sdkmanager "ndk;29.0.14206865"
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends gawk patch make curl
+          chmod +x engine-plugin-linux/proot/build.sh
+          NDK="${ANDROID_HOME}/ndk/29.0.14206865" \
+            ./engine-plugin-linux/proot/build.sh engine-plugin-linux/src/main/jniLibs/arm64-v8a
+
+      - name: Restore signing keystore (optional)
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [[ -n "$KEYSTORE_BASE64" ]]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            echo "KEYSTORE_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+          fi
+
+      - name: Assemble Linux Runtime Plugin APK
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          TAG: ${{ inputs.plugin_tag }}
+        run: |
+          chmod +x gradlew
+          ./gradlew :engine-plugin-linux:assembleRelease \
+            -PlinuxPluginTag="$TAG" -PlinuxPluginBuild="${GITHUB_RUN_NUMBER}" --no-daemon
+          mkdir -p dist
+          cp engine-plugin-linux/build/outputs/apk/release/engine-plugin-linux-release.apk \
+            "dist/expressllama-engine-linux-${TAG}.apk"
+
+      - name: Upload Linux plugin artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: expressllama-linux-plugin-apk
+          path: dist/expressllama-engine-linux-*.apk

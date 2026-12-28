@@ -19,6 +19,8 @@
     <queries>
         <package android:name="io.github.tokumeiesu.expressllama.engine.snapdragon" />
         <package android:name="io.github.tokumeiesu.expressllama.engine.vulkan" />
+        <package android:name="io.github.tokumeiesu.expressllama.engine.linux" />
+        <package android:name="io.github.tokumeiesu.expressllama.engine.sd" />
     </queries>
 
     <application

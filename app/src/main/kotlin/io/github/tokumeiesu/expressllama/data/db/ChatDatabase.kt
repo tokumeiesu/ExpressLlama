@@ -10,6 +10,8 @@ import androidx.room.OnConflictStrategy
 import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 
 @Entity(tableName = "conversations")
@@ -44,6 +46,8 @@ data class ChatMessageEntity(
     val tokensPerSecond: Double?,
     val draftAcceptancePercent: Double?,
     val createdAt: Long,
+    val toolCallsJson: String = "",
+    val generatedImagePath: String? = null,
 )
 
 @Dao
@@ -66,13 +70,23 @@ interface ChatDao {
     @Query("DELETE FROM conversations WHERE id = :id")
     suspend fun deleteConversation(id: String)
 
+    @Query("DELETE FROM chat_messages WHERE conversationId = :conversationId")
+    suspend fun deleteMessagesForConversation(conversationId: String)
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertMessage(message: ChatMessageEntity)
 }
 
+val MIGRATION_1_2 = object : Migration(1, 2) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE chat_messages ADD COLUMN toolCallsJson TEXT NOT NULL DEFAULT ''")
+        db.execSQL("ALTER TABLE chat_messages ADD COLUMN generatedImagePath TEXT")
+    }
+}
+
 @Database(
     entities = [ConversationEntity::class, ChatMessageEntity::class],
-    version = 1,
+    version = 2,
     exportSchema = false,
 )
 abstract class ChatDatabase : RoomDatabase() {
