@@ -28,3 +28,9 @@ The distributed **ExpressLlama** application APK is licensed under the **GNU Gen
 - Upstream: <https://github.com/ggml-org/llama.cpp>
 - License: **MIT**
 - Repackaged separately via `.github/workflows/sync-llama-cpp.yml` into engine plugins (`engine-snapdragon-*`, `engine-vulkan-*`).
+
+## 5. whisper.cpp
+- Upstream: <https://github.com/ggml-org/whisper.cpp>
+- License: **MIT**
+- Pinned commit: `third_party/whisper.env` (automatically tracked at the same cadence as `llama.cpp`)
+- Build script: `scripts/build_embedded_whisper.sh` (compiled directly into `app/src/main/jniLibs/arm64-v8a/libwhisper_cli.so`)

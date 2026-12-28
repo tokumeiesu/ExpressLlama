@@ -401,4 +401,29 @@ class LinkerAndPropsTest {
         assertEquals("slot computation aborted", msg)
         assertNull(client.parseSseError("""{"choices":[{"delta":{"content":"hello"}}]}"""))
     }
+
+    @Test
+    fun whisperCliArgs_buildsFlagsAndCleansTranscriptOutput() {
+        val args = WhisperCliArgs.build(
+            modelPath = "/storage/emulated/0/Download/ExpressLlama/whisper/ggml-base.bin",
+            wavPath = "/cache/rec.wav",
+            outputPrefix = "/cache/rec-out",
+            language = "ja",
+            threads = 4,
+        )
+        assertTrue(args.contains("-m"))
+        assertTrue(args.contains("-f"))
+        assertTrue(args.contains("-nt"))
+        assertTrue(args.contains("-otxt"))
+        assertEquals("ja", args[args.indexOf("-l") + 1])
+
+        val raw = """
+            whisper_init_from_file_with_params_no_state: loading model
+            main: processing '/cache/rec.wav'
+            [00:00:00.000 --> 00:00:02.100]  こんにちは、
+            [00:00:02.100 --> 00:00:04.000]  テストです。
+            output_txt: saving output to '/cache/rec-out.txt'
+        """.trimIndent()
+        assertEquals("こんにちは、 テストです。", WhisperCliArgs.cleanTranscript(raw))
+    }
 }

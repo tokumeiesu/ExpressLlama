@@ -117,8 +117,11 @@ class LinuxRuntimeBridge(private val context: Context) {
     fun stageDroidDeckOverlay(force: Boolean = false) {
         val root = rootfsDir()
         if (!root.isDirectory) return
-        val stamp = File(root, ".expressllama-overlay-v1")
-        if (!force && stamp.isFile && File(root, "usr/local/bin/droiddeck-desktop").isFile) return
+        val stamp = File(root, ".expressllama-overlay-v2")
+        if (!force && stamp.isFile &&
+            File(root, "usr/local/bin/droiddeck-session").isFile &&
+            File(root, "usr/local/bin/droiddeck-desktop").isFile
+        ) return
         fun copyTree(assetPath: String) {
             val children = runCatching { context.assets.list(assetPath) }.getOrNull().orEmpty()
             if (children.isEmpty()) {
@@ -221,6 +224,10 @@ class LinuxRuntimeBridge(private val context: Context) {
         }
         val emptyDir = File(root, "etc/droiddeck/empty").apply { mkdirs() }
         appendBind(cmd, "${emptyDir.path}:/sys/fs/selinux")
+        val backlightDir = File(root, "etc/droiddeck/backlight").apply { mkdirs() }
+        if (File("/sys/class/backlight").list() == null) {
+            appendBind(cmd, "${backlightDir.path}:/sys/class/backlight")
+        }
         if (File("/sys/class/thermal").list() == null) {
             val noThermal = File(root, "etc/droiddeck/no-thermal").apply { mkdirs() }
             appendBind(cmd, "${noThermal.path}:/sys/class/thermal")
@@ -232,6 +239,21 @@ class LinuxRuntimeBridge(private val context: Context) {
             } else false
         }.getOrElse { it is ErrnoException }
         if (pciDenied) appendBind(cmd, "${emptyDir.path}:/sys/bus/pci/devices")
+        bindAdrenoStats(cmd)
+    }
+
+    /** Matches upstream DroidDeck `LinuxRuntime.bindAdrenoStats()` for GPU clock/load/temp nodes. */
+    private fun bindAdrenoStats(cmd: MutableList<String>) {
+        val kgsl = "/sys/class/kgsl/kgsl-3d0/"
+        val gpuLoad = listOf(kgsl + "gpu_busy_percentage", kgsl + "devfreq/gpu_load").firstOrNull { File(it).canRead() }
+        val gpuClock = listOf(kgsl + "devfreq/cur_freq", kgsl + "gpuclk").firstOrNull { File(it).canRead() }
+        val gpuTemp = listOf(kgsl + "temp", kgsl + "devfreq/temp").firstOrNull { File(it).canRead() }
+        if (gpuLoad != null) appendBind(cmd, "$gpuLoad:/sys/kernel/debug/dri/0/perf_now")
+        if (gpuClock != null) appendBind(cmd, "$gpuClock:/sys/devices/platform/soc@0/3d00000.gpu/devfreq/3d00000.gpu/cur_freq")
+        if (gpuTemp != null) {
+            appendBind(cmd, "$gpuTemp:/sys/class/thermal/thermal_zone28/temp")
+            appendBind(cmd, "$gpuTemp:/sys/class/thermal/thermal_zone26/temp")
+        }
     }
 
     fun buildProotCommand(
@@ -285,6 +307,9 @@ class LinuxRuntimeBridge(private val context: Context) {
         }
         val ext = File("/storage/emulated/0")
         if (ext.isDirectory) {
+            // Bind shared storage at its EXACT host path (matching DroidDeck `LinuxRuntime.java:256`)
+            // so DD_DEBUG_DIR and DD_LOG (/storage/emulated/0/Download/ExpressLlama/linux/...) resolve!
+            appendBind(cmd, ext.absolutePath)
             appendBind(cmd, "${ext.absolutePath}:/sdcard")
         }
 
@@ -323,9 +348,11 @@ class LinuxRuntimeBridge(private val context: Context) {
             if (locale.language == "ja") add("LANGUAGE=ja:en")
             add("TZ=$tz")
             add("XDG_RUNTIME_DIR=$GUEST_RUNTIME_DIR")
+            add("XDG_DATA_HOME=/root/.local/share")
+            add("XDG_CONFIG_HOME=/root/.config")
+            add("XDG_CACHE_HOME=/root/.cache")
             add("XDG_SESSION_TYPE=wayland")
             add("WAYLAND_DISPLAY=wayland-0")
-            add("DISPLAY=:0")
             add("DD_WIDTH=${width.coerceAtLeast(320)}")
             add("DD_HEIGHT=${height.coerceAtLeast(240)}")
             add("DD_DEBUG_DIR=${logDir.absolutePath}")
@@ -348,7 +375,10 @@ class LinuxRuntimeBridge(private val context: Context) {
             add("DD_SYNC_FALLBACK=1")
             add("DD_FSYNC_FIRST=1")
             add("PULSE_SERVER=unix:$GUEST_RUNTIME_DIR/pulse/native")
-            vulkanIcd()?.let { add("VK_ICD_FILENAMES=${it.absolutePath}") }
+            vulkanIcd()?.let { icd ->
+                add("VK_ICD_FILENAMES=${icd.absolutePath}")
+                add("DD_VK_DRIVER=${icd.absolutePath}")
+            }
         }
     }
 
@@ -452,7 +482,11 @@ class LinuxRuntimeBridge(private val context: Context) {
             fakeRoot = true,
             includeDesktopBinds = true,
         )
-        val pb = ProcessBuilder(cmd).apply { redirectErrorStream(true) }
+        val pb = ProcessBuilder(cmd).apply {
+            redirectErrorStream(true)
+            val devNull = File("/dev/null")
+            if (devNull.exists()) redirectInput(ProcessBuilder.Redirect.from(devNull))
+        }
         applyHostProotEnv(pb.environment())
         return runCatching {
             val proc = pb.start()

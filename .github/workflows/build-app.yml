@@ -104,8 +104,64 @@ jobs:
             dist/sd-jnilibs/*
             dist/sd-assets/*
 
+  build-native-whisper:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read pinned whisper.cpp commit
+        id: whisper-ver
+        run: |
+          source third_party/whisper.env
+          echo "whisper_repo=$WHISPER_REPO" >> "$GITHUB_OUTPUT"
+          echo "whisper_commit=$WHISPER_COMMIT" >> "$GITHUB_OUTPUT"
+
+      - name: Restore cached embedded whisper.cpp binary
+        id: cache-whisper
+        uses: actions/cache@v4
+        with:
+          path: |
+            dist/whisper-jnilibs
+            dist/whisper-assets
+          key: embedded-whisper-${{ steps.whisper-ver.outputs.whisper_commit }}-${{ hashFiles('scripts/build_embedded_whisper.sh') }}
+
+      - uses: android-actions/setup-android@v4
+        if: steps.cache-whisper.outputs.cache-hit != 'true'
+        with:
+          log-accepted-android-sdk-licenses: false
+
+      - name: Install NDK r29 and build tools
+        if: steps.cache-whisper.outputs.cache-hit != 'true'
+        run: |
+          sdkmanager "ndk;29.0.14206865"
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends ninja-build cmake git
+          echo "ANDROID_NDK=${ANDROID_HOME}/ndk/29.0.14206865" >> "$GITHUB_ENV"
+
+      - name: Checkout ggml-org/whisper.cpp (pinned)
+        if: steps.cache-whisper.outputs.cache-hit != 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: ggml-org/whisper.cpp
+          ref: ${{ steps.whisper-ver.outputs.whisper_commit }}
+          path: whisper-cpp-src
+          fetch-depth: 1
+
+      - name: Cross-compile stripped static whisper-cli directly for app APK
+        if: steps.cache-whisper.outputs.cache-hit != 'true'
+        run: |
+          chmod +x scripts/build_embedded_whisper.sh
+          ./scripts/build_embedded_whisper.sh whisper-cpp-src dist/whisper-jnilibs dist/whisper-assets/whisper-engine-meta.json
+
+      - name: Upload embedded whisper.cpp artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: embedded-whisper-native
+          path: |
+            dist/whisper-jnilibs/*
+            dist/whisper-assets/*
+
   build-and-test:
-    needs: [build-native-linux, build-native-sd]
+    needs: [build-native-linux, build-native-sd, build-native-whisper]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -130,8 +186,10 @@ jobs:
           cp -f dist/native-in/embedded-linux-jnilibs/*.so app/src/main/jniLibs/arm64-v8a/
           cp -f dist/native-in/embedded-sd-native/sd-jnilibs/*.so app/src/main/jniLibs/arm64-v8a/
           cp -f dist/native-in/embedded-sd-native/sd-assets/sd-engine-meta.json app/src/main/assets/
+          cp -f dist/native-in/embedded-whisper-native/whisper-jnilibs/*.so app/src/main/jniLibs/arm64-v8a/
+          cp -f dist/native-in/embedded-whisper-native/whisper-assets/whisper-engine-meta.json app/src/main/assets/
           chmod 0755 app/src/main/jniLibs/arm64-v8a/*.so
-          ls -lh app/src/main/jniLibs/arm64-v8a/ app/src/main/assets/sd-engine-meta.json
+          ls -lh app/src/main/jniLibs/arm64-v8a/ app/src/main/assets/sd-engine-meta.json app/src/main/assets/whisper-engine-meta.json
 
       - name: Restore signing keystore (optional secret)
         env:
@@ -184,7 +242,7 @@ jobs:
             --manifest dist/manifest.json --kind app --apk "dist/${APK_NAME}" \
             --version-name "$VERSION" --version-code "${GITHUB_RUN_NUMBER}" \
             --download-url "$URL" --signer-sha256 "$SIGNER_SHA" --channel stable \
-            --notes "ExpressLlama ${VERSION} (DroidDeck Linux + stable-diffusion.cpp 完全内蔵)"
+            --notes "ExpressLlama ${VERSION} (DroidDeck Linux + stable-diffusion.cpp + whisper.cpp 完全内蔵)"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "dist/${APK_NAME}" "dist/manifest.json" --clobber
           else

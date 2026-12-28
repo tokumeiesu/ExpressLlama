@@ -8,8 +8,50 @@ package io.github.tokumeiesu.expressllama.core.model
 object StoragePaths {
     const val DEFAULT_SHARED_MODELS_DIR = "/storage/emulated/0/Download/ExpressLlama/models"
     const val DEFAULT_SD_MODELS_DIR = "/storage/emulated/0/Download/ExpressLlama/sd"
+    const val DEFAULT_WHISPER_MODELS_DIR = "/storage/emulated/0/Download/ExpressLlama/whisper"
     const val DEFAULT_LINUX_DIR = "/storage/emulated/0/Download/ExpressLlama/linux"
     const val APP_MEDIA_FALLBACK_SUBDIR = "Android/media/io.github.tokumeiesu.expressllama/models"
+
+    /**
+     * Converts an Android SAF OpenDocumentTree documentId (e.g. `primary:Download/MyModels`,
+     * `raw:/storage/emulated/0/Download`, or `<SD_UUID>:Models`) into a real POSIX path.
+     */
+    fun resolveTreeUriToPosixPath(
+        documentId: String?,
+        externalStorageRoot: String = "/storage/emulated/0",
+    ): String? {
+        val raw = documentId?.trim().orEmpty()
+        if (raw.isEmpty()) return null
+        if (raw.startsWith("raw:", ignoreCase = true)) {
+            return raw.substring(4).trim().trimEnd('/').ifEmpty { null }
+        }
+        val root = externalStorageRoot.trimEnd('/').ifEmpty { "/storage/emulated/0" }
+        val colonIdx = raw.indexOf(':')
+        if (colonIdx < 0) return null
+        val volume = raw.substring(0, colonIdx).trim()
+        val rel = raw.substring(colonIdx + 1).trim().trim('/')
+        return when {
+            volume.equals("primary", ignoreCase = true) -> if (rel.isEmpty()) root else "$root/$rel"
+            volume.equals("home", ignoreCase = true) -> if (rel.isEmpty()) "$root/Documents" else "$root/Documents/$rel"
+            volume.matches(Regex("^[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}$")) ->
+                if (rel.isEmpty()) "/storage/$volume" else "/storage/$volume/$rel"
+            else -> null
+        }
+    }
+
+    /**
+     * Pure helper for pruning stale model state when a model is deleted from disk or picker.
+     */
+    fun nextActiveModelIdAfterDelete(
+        currentActiveId: String?,
+        deletedId: String,
+        remainingModelIds: List<String>,
+    ): String? = when {
+        currentActiveId == null -> remainingModelIds.firstOrNull()
+        currentActiveId == deletedId -> remainingModelIds.firstOrNull()
+        currentActiveId in remainingModelIds -> currentActiveId
+        else -> remainingModelIds.firstOrNull()
+    }
 
     private val SHARD_REGEX = Regex("""^(.+)-(\d{5})-of-(\d{5})\.gguf$""", RegexOption.IGNORE_CASE)
     private val QUANT_REGEX = Regex(

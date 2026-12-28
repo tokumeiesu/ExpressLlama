@@ -51,6 +51,9 @@ data class DownloadTaskState(
 ) {
     val progress: Float
         get() = if (totalBytes > 0L) (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
+
+    val fileName: String
+        get() = File(destinationPath).name.ifBlank { title }
 }
 
 private data class DownloadJobSpec(
@@ -324,6 +327,7 @@ class ModelDownloadManager @Inject constructor(
         dest: File,
         hfToken: String,
     ): Boolean {
+        runCatching { dest.parentFile?.mkdirs() }
         val part = File(dest.parentFile, "${dest.name}.part")
         if (dest.exists() && file.sizeBytes > 0L && dest.length() == file.sizeBytes) {
             updateTask(id) { it.copy(downloadedBytes = dest.length(), status = DownloadStatus.COMPLETED) }
@@ -378,8 +382,14 @@ class ModelDownloadManager @Inject constructor(
                     return false
                 }
                 if (dest.exists()) dest.delete()
-                if (!part.renameTo(dest)) {
-                    throw IOException("ファイル移動に失敗: ${dest.name}")
+                moveRegularFile(part, dest)
+                runCatching {
+                    android.media.MediaScannerConnection.scanFile(
+                        context,
+                        arrayOf(dest.absolutePath),
+                        null,
+                        null,
+                    )
                 }
                 updateTask(id) { it.copy(downloadedBytes = dest.length(), totalBytes = dest.length(), status = DownloadStatus.COMPLETED) }
                 true
@@ -425,6 +435,67 @@ class ModelDownloadManager @Inject constructor(
             "${current.label} — $dlMb MB"
         }
         DownloadForegroundService.updateProgress(context, title, text, percent)
+    }
+
+    fun removeTasksForPaths(paths: Set<String>) {
+        if (paths.isEmpty()) return
+        val toRemove = _tasks.value.filter { it.destinationPath in paths }.map { it.id }
+        toRemove.forEach { removeTask(it, deletePartFile = true) }
+    }
+
+    private fun moveRegularFile(part: File, dest: File) {
+        if (part.renameTo(dest)) return
+        try {
+            java.nio.file.Files.move(
+                part.toPath(),
+                dest.toPath(),
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+            )
+            return
+        } catch (_: Exception) {
+        }
+        part.inputStream().use { input ->
+            FileOutputStream(dest).use { out -> input.copyTo(out) }
+        }
+        part.delete()
+    }
+
+    /** Downloads a single raw file (e.g. whisper.cpp ggml-base.bin) directly as a real file in Downloads. */
+    suspend fun downloadRawFile(
+        url: String,
+        dest: File,
+        title: String,
+        label: String,
+        expectedSizeBytes: Long = 0L,
+    ): Result<File> = kotlinx.coroutines.withContext(Dispatchers.IO) {
+        runCatching {
+            dest.parentFile?.mkdirs()
+            if (dest.isFile && dest.length() > 1024L && (expectedSizeBytes <= 0L || dest.length() >= expectedSizeBytes * 98 / 100)) {
+                return@runCatching dest
+            }
+            val id = UUID.randomUUID().toString()
+            _tasks.update {
+                it + DownloadTaskState(
+                    id = id,
+                    title = title,
+                    label = label,
+                    destinationPath = dest.absolutePath,
+                    totalBytes = expectedSizeBytes,
+                )
+            }
+            val ok = downloadFileResumable(
+                id = id,
+                file = HfFileEntry(path = dest.name, sizeBytes = expectedSizeBytes, downloadUrl = url),
+                dest = dest,
+                hfToken = "",
+            )
+            syncForegroundService(force = true, finishedSummary = if (ok) "${dest.name} を取得しました" else null)
+            if (!ok) {
+                val err = _tasks.value.firstOrNull { it.id == id }?.error ?: "ダウンロード失敗"
+                throw IOException(err)
+            }
+            dest
+        }
     }
 
     private fun updateTask(id: String, transform: (DownloadTaskState) -> DownloadTaskState) {

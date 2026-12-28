@@ -97,6 +97,7 @@ import io.github.tokumeiesu.expressllama.core.runtime.DiffusionCapabilities
 import io.github.tokumeiesu.expressllama.core.runtime.DiffusionRunner
 import io.github.tokumeiesu.expressllama.core.runtime.FailureClassifier
 import io.github.tokumeiesu.expressllama.core.runtime.InstalledSdEngine
+import io.github.tokumeiesu.expressllama.core.runtime.InstalledWhisperEngine
 import io.github.tokumeiesu.expressllama.core.runtime.LinuxRuntimeBridge
 import io.github.tokumeiesu.expressllama.core.runtime.LinuxRuntimeStatus
 import io.github.tokumeiesu.expressllama.core.runtime.SdEngineLocator
@@ -104,6 +105,13 @@ import io.github.tokumeiesu.expressllama.core.runtime.SdGenerationParams
 import io.github.tokumeiesu.expressllama.core.runtime.SdGenerationResult
 import io.github.tokumeiesu.expressllama.core.runtime.SdModelBundle
 import io.github.tokumeiesu.expressllama.core.runtime.SdModelScanner
+import io.github.tokumeiesu.expressllama.core.runtime.WhisperDefaults
+import io.github.tokumeiesu.expressllama.core.runtime.WhisperEngineLocator
+import io.github.tokumeiesu.expressllama.core.runtime.WhisperModelInfo
+import io.github.tokumeiesu.expressllama.core.runtime.WhisperModelScanner
+import io.github.tokumeiesu.expressllama.core.runtime.WhisperRunner
+import io.github.tokumeiesu.expressllama.data.WhisperVoiceRecorder
+import android.provider.DocumentsContract
 import io.github.tokumeiesu.expressllama.linux.DroidDeckDesktopInstaller
 import io.github.tokumeiesu.expressllama.linux.LinuxInstallProgress
 import io.github.tokumeiesu.expressllama.data.AgentScheduleWorker
@@ -138,7 +146,7 @@ data class UiChatMessage(
     val createdAtMs: Long = System.currentTimeMillis(),
 )
 
-enum class ExploreMode { LLM, DIFFUSION }
+enum class ExploreMode { LLM, DIFFUSION, DOWNLOADED }
 
 data class ExploreSheetState(
     val repoId: String,
@@ -174,6 +182,8 @@ class MainViewModel @Inject constructor(
     private val updater = GitHubSelfUpdater(context)
     private val linuxBridge = LinuxRuntimeBridge(context)
     private val diffusionRunner = DiffusionRunner()
+    private val whisperRunner = WhisperRunner()
+    private val whisperRecorder = WhisperVoiceRecorder(context)
     private val workspaceDir = File(context.filesDir, "agent-workspace").apply { mkdirs() }
     private val skillsDir = File(context.filesDir, "skills").apply { mkdirs() }
     private val generatedImagesDir = File(context.filesDir, "generated").apply { mkdirs() }
@@ -278,6 +288,21 @@ class MainViewModel @Inject constructor(
 
     private val _selectedSdModelPath = MutableStateFlow<String?>(null)
     val selectedSdModelPath: StateFlow<String?> = _selectedSdModelPath.asStateFlow()
+
+    private val _whisperEngine = MutableStateFlow<InstalledWhisperEngine?>(null)
+    val whisperEngine: StateFlow<InstalledWhisperEngine?> = _whisperEngine.asStateFlow()
+
+    private val _whisperModels = MutableStateFlow<List<WhisperModelInfo>>(emptyList())
+    val whisperModels: StateFlow<List<WhisperModelInfo>> = _whisperModels.asStateFlow()
+
+    private val _isRecordingVoice = MutableStateFlow(false)
+    val isRecordingVoice: StateFlow<Boolean> = _isRecordingVoice.asStateFlow()
+
+    private val _isTranscribingVoice = MutableStateFlow(false)
+    val isTranscribingVoice: StateFlow<Boolean> = _isTranscribingVoice.asStateFlow()
+
+    private val _voiceStatusText = MutableStateFlow<String?>(null)
+    val voiceStatusText: StateFlow<String?> = _voiceStatusText.asStateFlow()
 
     private val _exploreMode = MutableStateFlow(ExploreMode.LLM)
     val exploreMode: StateFlow<ExploreMode> = _exploreMode.asStateFlow()
@@ -483,6 +508,10 @@ class MainViewModel @Inject constructor(
             if (_selectedSdModelPath.value == null || scanned.none { it.primaryPath == _selectedSdModelPath.value }) {
                 _selectedSdModelPath.value = scanned.firstOrNull()?.primaryPath
             }
+            _whisperEngine.value = WhisperEngineLocator.find(context)
+            _whisperModels.value = WhisperModelScanner.scan(
+                listOf(StoragePaths.DEFAULT_WHISPER_MODELS_DIR, "${settings.value.modelsDir}/whisper").distinct(),
+            )
             _skills.value = SkillLoader.loadAll(skillsDir, settings.value.disabledSkillNames)
             ensureLinuxReadyIfEnabled()
         }
@@ -626,8 +655,129 @@ class MainViewModel @Inject constructor(
         viewModelScope.launch {
             val dirs = listOf(currentSettings.modelsDir) + currentSettings.extraScanDirs
             runCatching { File(currentSettings.modelsDir).mkdirs() }
-            _models.value = scanner.scanDirectories(dirs, activeSidecarIndex.companionRules)
+            val scanned = withContext(Dispatchers.IO) {
+                scanner.scanDirectories(dirs, activeSidecarIndex.companionRules)
+            }
+            _models.value = scanned
+            val curActive = settings.value.activeModelId
+            if (curActive != null && scanned.none { it.id == curActive }) {
+                val nextActive = StoragePaths.nextActiveModelIdAfterDelete(
+                    currentActiveId = curActive,
+                    deletedId = curActive,
+                    remainingModelIds = scanned.map { it.id },
+                )
+                settingsStore.update { it.copy(activeModelId = nextActive) }
+            }
+            recomputeContextEstimate()
         }
+    }
+
+    fun setModelsDirFromTreeUri(treeUri: Uri) {
+        viewModelScope.launch {
+            runCatching {
+                val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                context.contentResolver.takePersistableUriPermission(treeUri, flags)
+            }
+            val docId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull()
+            val extRoot = Environment.getExternalStorageDirectory()?.absolutePath ?: "/storage/emulated/0"
+            val resolved = StoragePaths.resolveTreeUriToPosixPath(docId, extRoot)
+            if (resolved == null) {
+                _statusMessage.value = "このフォルダのパスを取得できませんでした。Download 配下など通常の共有フォルダを選択してください。"
+                return@launch
+            }
+            val dir = File(resolved)
+            val ok = withContext(Dispatchers.IO) { runCatching { dir.mkdirs(); dir.isDirectory }.getOrDefault(false) }
+            if (!ok) {
+                _statusMessage.value = "フォルダを作成・参照できませんでした: $resolved（すべてのファイルへのアクセスを確認してください）"
+                return@launch
+            }
+            settingsStore.update { it.copy(modelsDir = resolved) }
+            scanModels(settingsStore.settingsFlow.first())
+            _statusMessage.value = "モデル保存先を変更しました: $resolved"
+        }
+    }
+
+    fun toggleWhisperVoiceInput(onTranscribed: (String) -> Unit) {
+        val engine = _whisperEngine.value
+        if (engine == null) {
+            _statusMessage.value = "内蔵 whisper.cpp が未組込です（CI リリース版で利用可能）"
+            return
+        }
+        if (_isTranscribingVoice.value) return
+        if (_isRecordingVoice.value) {
+            _isRecordingVoice.value = false
+            _isTranscribingVoice.value = true
+            _voiceStatusText.value = "whisper.cpp 文字起こし中…"
+            viewModelScope.launch {
+                val wavResult = withContext(Dispatchers.IO) { whisperRecorder.stop() }
+                val wav = wavResult.getOrNull()
+                if (wav == null) {
+                    _isTranscribingVoice.value = false
+                    _voiceStatusText.value = null
+                    _statusMessage.value = "録音エラー: ${wavResult.exceptionOrNull()?.message ?: "音声が空です"}"
+                    return@launch
+                }
+                val modelPath = _whisperModels.value.firstOrNull()?.filePath
+                if (modelPath == null) {
+                    wav.delete()
+                    _isTranscribingVoice.value = false
+                    _voiceStatusText.value = null
+                    _statusMessage.value = "Whisper モデルが未取得です"
+                    return@launch
+                }
+                val threads = if (_hardware.value.isSnapdragon8Elite) 4 else (_hardware.value.cpuCores / 2).coerceIn(2, 4)
+                val res = whisperRunner.transcribe(engine, modelPath, wav, language = "ja", threads = threads)
+                wav.delete()
+                _isTranscribingVoice.value = false
+                _voiceStatusText.value = null
+                if (res.ok && res.text.isNotBlank()) {
+                    onTranscribed(res.text)
+                } else if (!res.ok) {
+                    _statusMessage.value = "音声認識エラー: ${res.error.orEmpty()}"
+                } else {
+                    _statusMessage.value = "音声を検出できませんでした"
+                }
+            }
+            return
+        }
+        viewModelScope.launch {
+            var modelPath = _whisperModels.value.firstOrNull()?.filePath
+            if (modelPath == null) {
+                val whisperDir = File(StoragePaths.DEFAULT_WHISPER_MODELS_DIR).apply { mkdirs() }
+                val target = File(whisperDir, WhisperDefaults.DEFAULT_MODEL_FILE_NAME)
+                _voiceStatusText.value = "whisper.cpp モデル (${WhisperDefaults.DEFAULT_MODEL_FILE_NAME}) を取得中…"
+                _statusMessage.value = "初回音声入力のため Whisper モデル (~148 MB) を Download/ExpressLlama/whisper へ取得します"
+                val dl = downloadManager.downloadRawFile(
+                    url = WhisperDefaults.DEFAULT_MODEL_URL,
+                    dest = target,
+                    title = "whisper.cpp",
+                    label = "音声認識モデル (${WhisperDefaults.DEFAULT_MODEL_FILE_NAME})",
+                    expectedSizeBytes = WhisperDefaults.DEFAULT_MODEL_SIZE_BYTES,
+                )
+                if (dl.isFailure) {
+                    _voiceStatusText.value = null
+                    _statusMessage.value = "Whisper モデル取得に失敗しました: ${dl.exceptionOrNull()?.message}"
+                    return@launch
+                }
+                _whisperModels.value = WhisperModelScanner.scan(
+                    listOf(StoragePaths.DEFAULT_WHISPER_MODELS_DIR, "${settings.value.modelsDir}/whisper").distinct(),
+                )
+                modelPath = target.absolutePath
+            }
+            val startRes = withContext(Dispatchers.IO) { whisperRecorder.start() }
+            startRes.onSuccess {
+                _isRecordingVoice.value = true
+                _voiceStatusText.value = "録音中…（もう一度タップで whisper.cpp 変換）"
+            }.onFailure { e ->
+                _voiceStatusText.value = null
+                _statusMessage.value = "マイク起動エラー: ${e.message}"
+            }
+        }
+    }
+
+    override fun onCleared() {
+        whisperRecorder.cancel()
+        super.onCleared()
     }
 
     fun hasAllFilesAccess(): Boolean =
@@ -923,16 +1073,42 @@ class MainViewModel @Inject constructor(
 
     fun deleteLocalModel(model: ModelAsset) {
         viewModelScope.launch(Dispatchers.IO) {
-            if (settings.value.activeModelId == model.id && serverState.value is ServerState.Running) {
-                stopServer()
+            val s = settings.value
+            val failedCfgArgs = (serverState.value as? ServerState.Failed)?.config?.cliArgs.orEmpty()
+            val matchesRunningOrFailed = s.activeModelId == model.id ||
+                lastLoadedModel?.id == model.id ||
+                failedCfgArgs.any { it == model.primaryFilePath }
+            if (matchesRunningOrFailed) {
+                if (serverState.value !is ServerState.Stopped) {
+                    stopServer()
+                }
+                lastLoadedModel = null
+                lastLoadedEngine = null
+                lastLoadedConfig = null
             }
             val paths = (listOf(model.primaryFilePath) + model.shardPaths + model.sidecars.map { it.filePath }).distinct()
+            downloadManager.removeTasksForPaths(paths.toSet())
             paths.forEach { p -> runCatching { File(p).delete() } }
             val parent = File(model.primaryFilePath).parentFile
-            if (parent != null && parent.absolutePath != settings.value.modelsDir && parent.listFiles().isNullOrEmpty()) {
+            if (parent != null && parent.absolutePath != s.modelsDir && parent.listFiles().isNullOrEmpty()) {
                 runCatching { parent.delete() }
             }
-            scanModels()
+            val dirs = listOf(s.modelsDir) + s.extraScanDirs
+            val remaining = scanner.scanDirectories(dirs, activeSidecarIndex.companionRules)
+            _models.value = remaining
+            val nextActiveId = StoragePaths.nextActiveModelIdAfterDelete(
+                currentActiveId = s.activeModelId,
+                deletedId = model.id,
+                remainingModelIds = remaining.map { it.id },
+            )
+            settingsStore.update { cur ->
+                cur.copy(
+                    activeModelId = nextActiveId,
+                    modelOverrides = cur.modelOverrides - model.id,
+                    failureHistory = cur.failureHistory.filterNot { it.modelId == model.id },
+                )
+            }
+            recomputeContextEstimate()
             _statusMessage.value = "モデルを削除しました: ${model.displayName}"
         }
     }
@@ -1999,7 +2175,9 @@ class MainViewModel @Inject constructor(
     fun setExploreMode(mode: ExploreMode) {
         _exploreMode.value = mode
         _selectedFeatureFilterId.value = null
-        searchHuggingFace()
+        if (mode != ExploreMode.DOWNLOADED) {
+            searchHuggingFace()
+        }
     }
 
     fun updateHfQuery(q: String) {
@@ -2384,6 +2562,7 @@ class MainViewModel @Inject constructor(
             appendLine("Engine Capabilities: probed=${caps.isProbed} (flags=${caps.supportedFlags.size}) specTypes=${caps.speculativeTypes.joinToString(",")} fit=${caps.supportsFit} moeCacheFit=${caps.supportsMoeCacheFit} lazy=${caps.supportsLazyMode} lora=${caps.supportsLora} loraScaled=${caps.supportsLoraScaled} cvec=${caps.supportsControlVector} mmproj=${caps.supportsMmproj} spec=${caps.supportsSpecType} vocoder=${caps.supportsVocoder}")
             val sdCaps = _diffusionCapabilities.value
             appendLine("Diffusion (Embedded): engine=${_sdEngine.value?.versionTag ?: "none"} probed=${sdCaps.isProbed} (flags=${sdCaps.supportedFlags.size}) vulkan=${sdCaps.supportsVulkanBackend} fa=${sdCaps.supportsDiffusionFa || sdCaps.supportsFlashAttn} models=${_sdModels.value.size}")
+            appendLine("Whisper (Embedded): engine=${_whisperEngine.value?.versionTag ?: "none"} models=${_whisperModels.value.size}")
             val linux = _linuxStatus.value
             appendLine("Linux (Embedded DroidDeck): proot=${linux.prootReady} wayland=${linux.waylandReady} rootfs=${linux.rootfsInstalled} desktop=${linux.desktopInstalled} detail=${linux.statusDetail}")
             serverProps.value?.let { p ->

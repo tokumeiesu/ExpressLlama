@@ -155,7 +155,11 @@ class AppSettingsStore @Inject constructor(
             prefs[Keys.MODEL_OVERRIDES] = json.encodeToString(next.modelOverrides)
             prefs[Keys.FAILURE_HISTORY] = json.encodeToString(next.failureHistory.takeLast(64))
             prefs[Keys.SPEED_HISTORY] = json.encodeToString(next.speedHistory.takeLast(64))
-            if (next.activeModelId != null) prefs[Keys.ACTIVE_MODEL_ID] = next.activeModelId
+            if (next.activeModelId != null) {
+                prefs[Keys.ACTIVE_MODEL_ID] = next.activeModelId
+            } else {
+                prefs.remove(Keys.ACTIVE_MODEL_ID)
+            }
             prefs[Keys.SYSTEM_PROMPT] = next.systemPrompt
             prefs[Keys.TEMPERATURE] = next.temperature.coerceIn(0f, 2f)
             prefs[Keys.MAX_TOKENS] = next.maxTokens.coerceIn(64, 2_000_000)

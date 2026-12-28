@@ -29,12 +29,16 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilledIconButton
@@ -43,20 +47,23 @@ import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -69,8 +76,24 @@ import io.github.tokumeiesu.expressllama.linux.LinuxInstallProgress
 import io.github.tokumeiesu.expressllama.linux.TurnipDriverInfo
 import io.github.tokumeiesu.expressllama.linux.TurnipDriverInstaller
 import io.github.tokumeiesu.expressllama.ui.MainViewModel
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import java.io.File
+
+private data class LinuxBootState(
+    val status: String = "DroidDeck Wayland コンポジタを初期化中…",
+    val elapsedSec: Int = 0,
+    val error: String? = null,
+    val hasFirstFrame: Boolean = false,
+)
 
 /**
  * Faithful port of DroidDeck's `CompositorHost.kt` (GPL-3.0-or-later):
@@ -91,6 +114,176 @@ private object DroidDeckDesktopHost {
     @Volatile var vsyncGeneration: Int = 0
     @Volatile var attachedSurface: Surface? = null
     @Volatile var lastGuestLogLines: List<String> = emptyList()
+
+    // Process-wide persistent boot scope so switching tabs NEVER resets elapsed seconds or cancels boot!
+    private val hostScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var bootJob: Job? = null
+    private val _bootState = MutableStateFlow(LinuxBootState())
+    val bootState: StateFlow<LinuxBootState> = _bootState.asStateFlow()
+
+    fun markFirstFrame() {
+        firstFrameSeen = true
+        _bootState.update { it.copy(hasFirstFrame = true, error = null) }
+    }
+
+    @Synchronized
+    fun ensureBooting(
+        context: Context,
+        linuxStatus: LinuxRuntimeStatus,
+        rtDir: File,
+        sharedDir: File,
+        launchGuest: (driverId: String, width: Int, height: Int, onLog: (String) -> Unit) -> Process?,
+    ) {
+        if (firstFrameSeen) return
+        if (!linuxStatus.rootfsInstalled || !linuxStatus.prootReady || !linuxStatus.waylandReady) return
+        if (bootJob?.isActive == true) return
+        val existingError = _bootState.value.error
+        if (existingError != null && guestProcess?.isAlive != true) return
+
+        bootJob = hostScope.launch {
+            _bootState.update { it.copy(error = null) }
+            val socketFile = File(rtDir, "wayland-0")
+            val startedAtMs = SystemClock.elapsedRealtime()
+            fun elapsed() = ((SystemClock.elapsedRealtime() - startedAtMs) / 1000L).toInt()
+
+            while (SystemClock.elapsedRealtime() - startedAtMs < 20_000L) {
+                val fault = runCatching { WaylandCompositor.compositorFault() }.getOrDefault("")
+                if (fault.isNotBlank()) {
+                    _bootState.update { it.copy(error = "コンポジタエラー: $fault", elapsedSec = elapsed()) }
+                    return@launch
+                }
+                if (started && socketFile.exists()) {
+                    compositorSocketReady = true
+                    break
+                }
+                _bootState.update {
+                    it.copy(
+                        elapsedSec = elapsed(),
+                        status = if (!started) {
+                            "Wayland コンポジタ起動待機中… (${elapsed()}秒)"
+                        } else {
+                            "wayland-0 ソケット準備中… (${elapsed()}秒)"
+                        },
+                    )
+                }
+                delay(200)
+            }
+
+            if (!socketFile.exists()) {
+                val logTail = readLogTail(File(sharedDir, "wayland.log"))
+                _bootState.update {
+                    it.copy(
+                        elapsedSec = elapsed(),
+                        error = buildString {
+                            appendLine("Wayland ソケット (wayland-0) が作成されませんでした。")
+                            if (logTail.isNotBlank()) append(logTail)
+                        }.trim(),
+                    )
+                }
+                return@launch
+            }
+
+            if (guestProcess?.isAlive != true) {
+                clearGuestLogs()
+                _bootState.update { it.copy(status = "KDE Plasma デスクトップを起動中… (${elapsed()}秒)", elapsedSec = elapsed()) }
+                val driver = activeDriver ?: TurnipDriverInstaller.ensureInstalled(context.applicationContext).also {
+                    activeDriver = it
+                }
+                val proc = launchGuest(driver?.id ?: "system", lastSurfaceWidth, lastSurfaceHeight) { line ->
+                    appendGuestLog(line)
+                }
+                guestProcess = proc
+                if (proc == null) {
+                    _bootState.update {
+                        it.copy(
+                            elapsedSec = elapsed(),
+                            error = "PRoot ゲストプロセスを起動できませんでした (${linuxStatus.statusDetail})。",
+                        )
+                    }
+                    return@launch
+                }
+            }
+
+            while (!firstFrameSeen) {
+                val fault = runCatching { WaylandCompositor.compositorFault() }.getOrDefault("")
+                if (fault.isNotBlank()) {
+                    _bootState.update { it.copy(error = "コンポジタエラー: $fault", elapsedSec = elapsed()) }
+                    return@launch
+                }
+                val proc = guestProcess
+                if (proc != null && !proc.isAlive) {
+                    val exit = runCatching { proc.exitValue() }.getOrDefault(-1)
+                    val desktopTail = readLogTail(File(sharedDir, "desktop.log"), maxLines = 16)
+                    val sessionTail = readLogTail(File(sharedDir, "session.log"), maxLines = 10)
+                    val memTail = lastGuestLogLines.joinToString("\n")
+                    _bootState.update {
+                        it.copy(
+                            elapsedSec = elapsed(),
+                            error = buildString {
+                                appendLine("デスクトップが終了しました (code=$exit)")
+                                val tail = listOf(desktopTail, sessionTail).filter { s -> s.isNotBlank() }.joinToString("\n---\n")
+                                    .ifBlank { memTail }
+                                if (tail.isNotBlank()) append(tail)
+                            }.trim(),
+                        )
+                    }
+                    return@launch
+                }
+                val sec = elapsed()
+                val latest = lastGuestLogLines.lastOrNull()
+                _bootState.update {
+                    it.copy(
+                        elapsedSec = sec,
+                        status = if (latest != null) {
+                            "起動中 (${sec}秒): $latest"
+                        } else {
+                            "DroidDeck Linux デスクトップを起動中… (${sec}秒)"
+                        },
+                    )
+                }
+                delay(1000)
+            }
+        }
+    }
+
+    @Synchronized
+    fun restartBoot(
+        context: Context,
+        linuxStatus: LinuxRuntimeStatus,
+        rtDir: File,
+        sharedDir: File,
+        launchGuest: (driverId: String, width: Int, height: Int, onLog: (String) -> Unit) -> Process?,
+    ) {
+        bootJob?.cancel()
+        bootJob = null
+        guestProcess?.destroyForcibly()
+        guestProcess = null
+        firstFrameSeen = false
+        clearGuestLogs()
+        _bootState.value = LinuxBootState()
+        ensureBooting(context, linuxStatus, rtDir, sharedDir, launchGuest)
+    }
+
+    fun combinedLogDump(sharedDir: File): String = buildString {
+        appendLine("=== ExpressLlama DroidDeck Linux Logs ===")
+        appendLine("started=$started socketReady=$compositorSocketReady firstFrame=$firstFrameSeen driver=${activeDriver?.id ?: "system"}")
+        appendLine("size=${lastSurfaceWidth}x$lastSurfaceHeight")
+        _bootState.value.error?.let {
+            appendLine("--- bootError ---")
+            appendLine(it)
+        }
+        listOf("desktop.log", "session.log", "wayland.log").forEach { name ->
+            val tail = readLogTail(File(sharedDir, name), maxLines = 60)
+            if (tail.isNotBlank()) {
+                appendLine("--- $name ---")
+                appendLine(tail)
+            }
+        }
+        if (lastGuestLogLines.isNotEmpty()) {
+            appendLine("--- memory tail ---")
+            appendLine(lastGuestLogLines.joinToString("\n"))
+        }
+    }
 
     private val vsyncThread: HandlerThread by lazy {
         HandlerThread("droiddeck-vsync", AndroidProcess.THREAD_PRIORITY_DISPLAY).apply { start() }
@@ -339,10 +532,12 @@ fun LinuxDesktopScreen(
     viewModel: MainViewModel,
 ) {
     val ctx = LocalContext.current
-    var hasFirstFrame by remember { mutableStateOf(DroidDeckDesktopHost.firstFrameSeen) }
-    var bootStatus by remember { mutableStateOf("DroidDeck Wayland コンポジタを初期化中…") }
-    var bootError by remember { mutableStateOf<String?>(null) }
-    var retryToken by remember { mutableIntStateOf(0) }
+    @Suppress("DEPRECATION")
+    val clipboard = LocalClipboardManager.current
+    val bootState by DroidDeckDesktopHost.bootState.collectAsState()
+    val hasFirstFrame = bootState.hasFirstFrame || DroidDeckDesktopHost.firstFrameSeen
+    val bootStatus = bootState.status
+    val bootError = bootState.error
     var lastTouchMs by remember { mutableStateOf(0L) }
     var lastTouchY by remember { mutableStateOf(0f) }
 
@@ -356,97 +551,23 @@ fun LinuxDesktopScreen(
         }
     }
 
-    // Wait strictly for Wayland compositor attach + `wayland-0` socket BEFORE launching guest session
-    // (eliminates the race where `droiddeck-session` starts before the compositor socket exists).
+    // Start (or silently re-attach to) the process-wide persistent boot coroutine so switching tabs
+    // NEVER resets elapsed seconds or cancels background preparation!
     LaunchedEffect(
         linuxStatus.rootfsInstalled,
         linuxStatus.desktopInstalled,
         linuxStatus.prootReady,
         linuxStatus.waylandReady,
-        retryToken,
     ) {
-        if (!linuxStatus.rootfsInstalled || !linuxStatus.prootReady || !linuxStatus.waylandReady) return@LaunchedEffect
-        bootError = null
-        val rtDir = viewModel.linuxGuestRuntimeDir()
-        val socketFile = File(rtDir, "wayland-0")
-
-        var waitedMs = 0
-        while (waitedMs < 15_000) {
-            val fault = runCatching { WaylandCompositor.compositorFault() }.getOrDefault("")
-            if (fault.isNotBlank()) {
-                bootError = "コンポジタエラー: $fault"
-                return@LaunchedEffect
-            }
-            if (DroidDeckDesktopHost.started && socketFile.exists()) {
-                DroidDeckDesktopHost.compositorSocketReady = true
-                break
-            }
-            bootStatus = if (!DroidDeckDesktopHost.started) {
-                "Wayland コンポジタ起動待機中…"
-            } else {
-                "wayland-0 ソケット準備中… (${waitedMs / 1000}秒)"
-            }
-            delay(150)
-            waitedMs += 150
-        }
-
-        if (!socketFile.exists()) {
-            val logTail = readLogTail(File(viewModel.sharedLinuxDir(), "wayland.log"))
-            bootError = buildString {
-                appendLine("Wayland ソケット (wayland-0) が作成されませんでした。")
-                if (logTail.isNotBlank()) append(logTail)
-            }.trim()
-            return@LaunchedEffect
-        }
-
-        if (DroidDeckDesktopHost.guestProcess?.isAlive != true) {
-            DroidDeckDesktopHost.clearGuestLogs()
-            bootStatus = "KDE Plasma デスクトップを起動中…"
-            val driver = DroidDeckDesktopHost.activeDriver ?: TurnipDriverInstaller.ensureInstalled(ctx).also {
-                DroidDeckDesktopHost.activeDriver = it
-            }
-            val proc = viewModel.startLinuxDesktopProcess(
-                displayDriverId = driver?.id ?: "system",
-                width = DroidDeckDesktopHost.lastSurfaceWidth,
-                height = DroidDeckDesktopHost.lastSurfaceHeight,
-                onLog = { line -> DroidDeckDesktopHost.appendGuestLog(line) },
-            )
-            DroidDeckDesktopHost.guestProcess = proc
-            if (proc == null) {
-                bootError = "PRoot ゲストプロセスを起動できませんでした (${linuxStatus.statusDetail})。"
-                return@LaunchedEffect
-            }
-        }
-
-        // Monitor first frame, compositor faults, and guest exit so we never spin endlessly.
-        var elapsedSec = 0
-        while (!DroidDeckDesktopHost.firstFrameSeen) {
-            val fault = runCatching { WaylandCompositor.compositorFault() }.getOrDefault("")
-            if (fault.isNotBlank()) {
-                bootError = "コンポジタエラー: $fault"
-                return@LaunchedEffect
-            }
-            val proc = DroidDeckDesktopHost.guestProcess
-            if (proc != null && !proc.isAlive) {
-                val exit = runCatching { proc.exitValue() }.getOrDefault(-1)
-                val desktopTail = readLogTail(File(viewModel.sharedLinuxDir(), "desktop.log"))
-                val memTail = DroidDeckDesktopHost.lastGuestLogLines.joinToString("\n")
-                bootError = buildString {
-                    appendLine("デスクトップが終了しました (code=$exit)")
-                    val tail = desktopTail.ifBlank { memTail }
-                    if (tail.isNotBlank()) append(tail)
-                }.trim()
-                return@LaunchedEffect
-            }
-            val latest = DroidDeckDesktopHost.lastGuestLogLines.lastOrNull()
-            bootStatus = if (latest != null) {
-                "起動中 (${elapsedSec}秒): $latest"
-            } else {
-                "DroidDeck Linux デスクトップを起動中… (${elapsedSec}秒)"
-            }
-            delay(1000)
-            elapsedSec++
-        }
+        DroidDeckDesktopHost.ensureBooting(
+            context = ctx,
+            linuxStatus = linuxStatus,
+            rtDir = viewModel.linuxGuestRuntimeDir(),
+            sharedDir = viewModel.sharedLinuxDir(),
+            launchGuest = { driverId, w, h, onLog ->
+                viewModel.startLinuxDesktopProcess(driverId, w, h, onLog)
+            },
+        )
     }
 
     Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
@@ -495,8 +616,7 @@ fun LinuxDesktopScreen(
 
                     runCatching {
                         WaylandCompositor.setFirstFrameListener {
-                            DroidDeckDesktopHost.firstFrameSeen = true
-                            container.post { hasFirstFrame = true }
+                            DroidDeckDesktopHost.markFirstFrame()
                         }
                         WaylandCompositor.setTextInputListener { enabled, _, _, _, _, _ ->
                             val tappedRecently = SystemClock.uptimeMillis() - lastTouchMs < 1500L
@@ -787,13 +907,28 @@ fun LinuxDesktopScreen(
                             maxLines = 12,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        Button(onClick = {
-                            DroidDeckDesktopHost.guestProcess?.destroyForcibly()
-                            DroidDeckDesktopHost.guestProcess = null
-                            bootError = null
-                            retryToken++
-                        }) {
-                            Text("再試行")
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(onClick = {
+                                clipboard.setText(AnnotatedString(DroidDeckDesktopHost.combinedLogDump(viewModel.sharedLinuxDir())))
+                                viewModel.notify("Linux 起動ログをコピーしました")
+                            }) {
+                                Icon(Icons.Rounded.ContentCopy, null, Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("ログをコピー")
+                            }
+                            Button(onClick = {
+                                DroidDeckDesktopHost.restartBoot(
+                                    context = ctx,
+                                    linuxStatus = linuxStatus,
+                                    rtDir = viewModel.linuxGuestRuntimeDir(),
+                                    sharedDir = viewModel.sharedLinuxDir(),
+                                    launchGuest = { driverId, w, h, onLog ->
+                                        viewModel.startLinuxDesktopProcess(driverId, w, h, onLog)
+                                    },
+                                )
+                            }) {
+                                Text("再試行")
+                            }
                         }
                     }
                 }

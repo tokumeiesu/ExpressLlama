@@ -167,6 +167,11 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
     val linuxStatus by viewModel.linuxStatus.collectAsState()
     val linuxInstallProgress by viewModel.linuxInstallProgress.collectAsState()
     val sdEngine by viewModel.sdEngine.collectAsState()
+    val whisperEngine by viewModel.whisperEngine.collectAsState()
+    val whisperModels by viewModel.whisperModels.collectAsState()
+    val isRecordingVoice by viewModel.isRecordingVoice.collectAsState()
+    val isTranscribingVoice by viewModel.isTranscribingVoice.collectAsState()
+    val voiceStatusText by viewModel.voiceStatusText.collectAsState()
     val diffusionCapabilities by viewModel.diffusionCapabilities.collectAsState()
     val sdModels by viewModel.sdModels.collectAsState()
     val selectedSdModelPath by viewModel.selectedSdModelPath.collectAsState()
@@ -364,6 +369,10 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
                                 skills = skills,
                                 linuxStatus = linuxStatus,
                                 sdEngine = sdEngine,
+                                whisperEngine = whisperEngine,
+                                isRecordingWhisper = isRecordingVoice,
+                                isTranscribingWhisper = isTranscribingVoice,
+                                voiceStatusText = voiceStatusText,
                                 diffusionCapabilities = diffusionCapabilities,
                                 sdModels = sdModels,
                                 selectedSdModelPath = selectedSdModelPath,
@@ -394,9 +403,14 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
                                 hardware = hardware,
                                 engineCapabilities = capabilities,
                                 modelsDir = settings.modelsDir,
+                                localModels = models,
+                                sdModels = sdModels,
+                                selectedSdModelPath = selectedSdModelPath,
+                                settings = settings,
                                 downloads = downloads,
                                 exploreSheet = exploreSheet,
                                 viewModel = viewModel,
+                                onModelSelectedForChat = { selectedTab = 0 },
                             )
                             3 -> LinuxDesktopScreen(
                                 linuxStatus = linuxStatus,
@@ -414,6 +428,8 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
                                 installedEngines = engines,
                                 linuxStatus = linuxStatus,
                                 sdEngine = sdEngine,
+                                whisperEngine = whisperEngine,
+                                whisperModels = whisperModels,
                                 engineCapabilities = capabilities,
                                 diffusionCapabilities = diffusionCapabilities,
                                 updates = updates,

@@ -343,3 +343,29 @@ jobs:
           git add third_party/stable-diffusion.env
           git commit -m "chore: bump embedded stable-diffusion.cpp to ${LATEST:0:7}"
           git push origin main
+
+  sync-whisper-cpp:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check latest ggml-org/whisper.cpp commit (same schedule as llama.cpp)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          source third_party/whisper.env
+          LATEST="$(gh api repos/ggml-org/whisper.cpp/commits/master --jq '.sha')"
+          if [[ -z "$LATEST" || "$LATEST" == "$WHISPER_COMMIT" ]]; then
+            echo "whisper.cpp already up to date ($WHISPER_COMMIT)"
+            exit 0
+          fi
+          echo "Updating whisper.cpp: $WHISPER_COMMIT -> $LATEST"
+          cat > third_party/whisper.env <<EOF
+          WHISPER_REPO="https://github.com/ggml-org/whisper.cpp.git"
+          WHISPER_COMMIT="${LATEST}"
+          EOF
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add third_party/whisper.env
+          git commit -m "chore: bump embedded whisper.cpp to ${LATEST:0:7}"
+          git push origin main

@@ -1,5 +1,7 @@
 package io.github.tokumeiesu.expressllama.ui.screens
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -58,7 +60,9 @@ import io.github.tokumeiesu.expressllama.core.model.StoragePaths
 import io.github.tokumeiesu.expressllama.core.runtime.DiffusionCapabilities
 import io.github.tokumeiesu.expressllama.core.runtime.InstalledEngine
 import io.github.tokumeiesu.expressllama.core.runtime.InstalledSdEngine
+import io.github.tokumeiesu.expressllama.core.runtime.InstalledWhisperEngine
 import io.github.tokumeiesu.expressllama.core.runtime.LinuxRuntimeStatus
+import io.github.tokumeiesu.expressllama.core.runtime.WhisperModelInfo
 import io.github.tokumeiesu.expressllama.core.updater.AvailableUpdate
 import io.github.tokumeiesu.expressllama.data.AppSettings
 import io.github.tokumeiesu.expressllama.data.LinuxInputMode
@@ -77,6 +81,8 @@ fun SettingsScreen(
     installedEngines: List<InstalledEngine>,
     linuxStatus: LinuxRuntimeStatus,
     sdEngine: InstalledSdEngine?,
+    whisperEngine: InstalledWhisperEngine?,
+    whisperModels: List<WhisperModelInfo>,
     engineCapabilities: EngineCapabilities,
     diffusionCapabilities: DiffusionCapabilities,
     updates: List<AvailableUpdate>,
@@ -89,6 +95,9 @@ fun SettingsScreen(
     var extraDirInput by remember { mutableStateOf("") }
     var githubRepoInput by remember(settings.githubRepo) { mutableStateOf(settings.githubRepo) }
     var hfTokenInput by remember(settings.hfToken) { mutableStateOf(settings.hfToken) }
+    val modelsDirPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) viewModel.setModelsDirFromTreeUri(uri)
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -275,8 +284,19 @@ fun SettingsScreen(
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    OutlinedButton(onClick = { viewModel.updateSettings { it.copy(modelsDir = modelsDirInput.trim()) } }) {
-                        Text("保存先を更新")
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        OutlinedButton(
+                            onClick = { viewModel.updateSettings { it.copy(modelsDir = modelsDirInput.trim()) } },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("保存先を更新")
+                        }
+                        Button(
+                            onClick = { modelsDirPicker.launch(null) },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("保存先を変更")
+                        }
                     }
 
                     if (settings.extraScanDirs.isNotEmpty()) {
@@ -401,7 +421,7 @@ fun SettingsScreen(
         item {
             ElevatedCard(shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("内蔵ランタイム（Linux・diffusion.cpp）", style = MaterialTheme.typography.titleMedium)
+                    Text("内蔵ランタイム（Linux・diffusion.cpp・whisper.cpp）", style = MaterialTheme.typography.titleMedium)
                     Text(
                         "DroidDeck Linux デスクトップ（GPL-3.0 内蔵）: ${linuxStatus.statusDetail}",
                         style = MaterialTheme.typography.labelLarge,
@@ -429,6 +449,16 @@ fun SettingsScreen(
                     )
                     Text(
                         "diffusion.cpp は本体アプリに完全内蔵されており、llama.cpp と同じ更新周期（1日2回）で最新コミットを自動追従します。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        "whisper.cpp（MIT 内蔵）: ${whisperEngine?.let { "${it.versionTag} · モデル ${whisperModels.size}件" } ?: "CI リリース版で自動内蔵"}",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.secondary,
+                    )
+                    Text(
+                        "音声入力モデル保存先: ${StoragePaths.DEFAULT_WHISPER_MODELS_DIR}（初回マイク押下時に ggml-base.bin を自動取得）",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

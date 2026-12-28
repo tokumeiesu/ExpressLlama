@@ -67,8 +67,7 @@ object DroidDeckDesktopInstaller {
             val runtimeSpec = fetchRuntimeCatalog()
                 ?: throw IOException("DroidDeck Linux カタログの取得に失敗しました")
 
-            val hasRootfs = (File(rootDir, "bin/sh").exists() || File(rootDir, "usr/bin/bash").exists()) &&
-                File(rootDir, "usr/bin/env").exists() &&
+                val hasRootfs = isRootfsComplete(rootDir) &&
                 File(rootDir, "usr/local/bin/droiddeck-session").exists()
             val installedVer = File(rootDir, VERSION_FILE).takeIf { it.isFile }?.readText()?.trim()
 
@@ -87,10 +86,22 @@ object DroidDeckDesktopInstaller {
                 staging.mkdirs()
 
                 onProgress(LinuxInstallProgress("Ubuntu 26.04 LTS を展開中…", 55, true))
-                extractTarZst(archiveFile, staging) { pct ->
+                val stats = extractTarZst(archiveFile, staging) { pct ->
                     onProgress(LinuxInstallProgress("Ubuntu 26.04 LTS を展開中 ($pct%)…", 55 + (pct * 20) / 100, true))
                 }
                 archiveFile.delete()
+
+                if (!isRootfsComplete(staging)) {
+                    val missing = buildList {
+                        if (!File(staging, "bin/sh").exists() && !File(staging, "usr/bin/bash").exists()) add("sh/bash")
+                        if (!File(staging, "usr/bin/env").exists()) add("/usr/bin/env")
+                    }.joinToString(", ")
+                    staging.deleteRecursively()
+                    throw IOException(
+                        "Ubuntu 展開後の必須ファイルが不足しています ($missing) " +
+                            "[entries=${stats.entries}, symlinks=${stats.symlinksCreated}, symlinkFail=${stats.symlinkFailures}, sample=${stats.firstFailure.orEmpty()}]",
+                    )
+                }
 
                 // Preserve user home directory on upgrade if previous rootfs exists.
                 val oldRootHome = File(rootDir, "root")
@@ -119,7 +130,8 @@ object DroidDeckDesktopInstaller {
             if (installDesktopPack) {
                 val packInfo = readDesktopPackInfo(rootDir)
                 val desktopAlreadyPresent = File(rootDir, "usr/share/droiddeck/desktop/files.tsv.gz").isFile &&
-                    File(rootDir, "usr/bin/startplasma-wayland").exists()
+                    File(rootDir, "usr/bin/startplasma-wayland").exists() &&
+                    File(rootDir, ".droiddeck-pkg-desktop-kde").takeIf { it.isFile }?.readText()?.trim() == packInfo?.tag
                 if (packInfo != null && !desktopAlreadyPresent) {
                     val packFile = File(cacheDir, "${packInfo.tag}-desktop.tar.zst")
                     downloadAndVerify(
@@ -131,9 +143,12 @@ object DroidDeckDesktopInstaller {
                         },
                     )
                     onProgress(LinuxInstallProgress("デスクトップ環境を展開中…", 92, true))
+                    prepareDesktopPackInstall(rootDir)
                     extractTarZst(packFile, rootDir) { pct ->
                         onProgress(LinuxInstallProgress("デスクトップ環境を展開中 ($pct%)…", 92 + (pct * 7) / 100, true))
                     }
+                    finishDesktopPackInstall(rootDir)
+                    File(rootDir, ".droiddeck-pkg-desktop-kde").writeText(packInfo.tag)
                     packFile.delete()
                 }
             }
@@ -213,25 +228,87 @@ object DroidDeckDesktopInstaller {
         part.renameTo(dest)
     }
 
+    fun isRootfsComplete(rootDir: File): Boolean =
+        (File(rootDir, "bin/sh").exists() || File(rootDir, "usr/bin/bash").exists()) &&
+            File(rootDir, "usr/bin/env").exists()
+
+    data class ExtractStats(
+        val entries: Int,
+        val symlinksCreated: Int,
+        val symlinkFailures: Int,
+        val firstFailure: String?,
+    )
+
+    /** Matches upstream DroidDeck `DesktopPack.prepareInstall`. */
+    private fun prepareDesktopPackInstall(root: File) {
+        val live = File(root, "var/lib/dpkg/status")
+        val before = File(root, "var/lib/dpkg/status.droiddeck")
+        if (!before.exists() && live.isFile) {
+            runCatching {
+                java.nio.file.Files.copy(
+                    live.toPath(),
+                    before.toPath(),
+                    java.nio.file.StandardCopyOption.COPY_ATTRIBUTES,
+                )
+            }
+        }
+    }
+
+    /** Matches upstream DroidDeck `DesktopPack.finishInstall` (removes replaced files & merges dpkg status). */
+    private fun finishDesktopPackInstall(root: File) {
+        val manifest = File(root, "usr/share/droiddeck/desktop/files.tsv.gz")
+        if (manifest.isFile) {
+            val normalizedRoot = root.toPath().toAbsolutePath().normalize()
+            runCatching {
+                java.util.zip.GZIPInputStream(manifest.inputStream()).bufferedReader().useLines { lines ->
+                    val removals = lines.mapNotNull { line ->
+                        val parts = line.split('\t', limit = 5)
+                        if (parts.size == 5 && parts[0] == "R") parts[1] to parts[4] else null
+                    }.sortedByDescending { it.second.length }.toList()
+                    for ((type, rel) in removals) {
+                        val clean = rel.trimStart('/')
+                        if (clean.isEmpty()) continue
+                        val p = normalizedRoot.resolve(clean).normalize()
+                        if (!p.startsWith(normalizedRoot)) continue
+                        runCatching {
+                            if (type == "D") p.toFile().delete()
+                            else java.nio.file.Files.deleteIfExists(p)
+                        }
+                    }
+                }
+            }
+        }
+        val live = File(root, "var/lib/dpkg/status")
+        val packStatus = File(root, "usr/share/droiddeck/desktop/dpkg-status")
+        val before = File(root, "var/lib/dpkg/status.droiddeck")
+        if (live.isFile && !packStatus.exists()) {
+            runCatching { java.nio.file.Files.copy(live.toPath(), packStatus.toPath()) }
+        }
+        runCatching { java.nio.file.Files.deleteIfExists(before.toPath()) }
+    }
+
     private fun extractTarZst(
         archive: File,
         destRoot: File,
         onPercent: (Int) -> Unit,
-    ) {
+    ): ExtractStats {
         destRoot.mkdirs()
         val normalizedRoot = destRoot.toPath().toAbsolutePath().normalize()
         val totalBytes = archive.length().coerceAtLeast(1L)
         var lastPct = -1
+        var entryCount = 0
         // Verbatim DroidDeck LinuxRuntimeInstaller.extract(): defer ALL symlinks until after regular
         // files and hard links finish so symlinked parent directories never shadow or redirect writes.
         val deferredLinks = LinkedHashMap<File, String>()
         FileInputStream(archive).use { fis ->
             val counting = CountingInputStream(BufferedInputStream(fis, 128 * 1024))
-            ZstdInputStream(counting).use { zstd ->
+            // Enable multi-frame decoding so concatenated zstd archives never stop after frame 1.
+            ZstdInputStream(counting).apply { setContinuous(true) }.use { zstd ->
                 TarArchiveInputStream(zstd).use { tar ->
                     val buf = ByteArray(128 * 1024)
                     while (true) {
                         val entry = tar.nextEntry ?: break
+                        entryCount++
                         val cleanName = entry.name.removePrefix("./").trimStart('/')
                         if (cleanName.isEmpty()) continue
                         val targetPath = normalizedRoot.resolve(cleanName).normalize()
@@ -303,15 +380,26 @@ object DroidDeckDesktopInstaller {
             }
         }
         // Second pass: create deferred symlinks exactly like DroidDeck's LinuxRuntimeInstaller.
+        var symlinksCreated = 0
+        var symlinkFailures = 0
+        var firstFailure: String? = null
         for ((linkFile, linkTarget) in deferredLinks) {
-            runCatching {
+            try {
                 linkFile.parentFile?.mkdirs()
                 val part = File(linkFile.parentFile, ".dd-part-${Integer.toHexString(linkFile.name.hashCode())}")
                 java.nio.file.Files.deleteIfExists(part.toPath())
                 Os.symlink(linkTarget, part.path)
                 atomicPlace(part, linkFile)
+                symlinksCreated++
+            } catch (e: Exception) {
+                symlinkFailures++
+                if (firstFailure == null) firstFailure = "${linkFile.name}->$linkTarget: ${e.message}"
+                runCatching {
+                    File(linkFile.parentFile, ".dd-part-${Integer.toHexString(linkFile.name.hashCode())}").delete()
+                }
             }
         }
+        return ExtractStats(entryCount, symlinksCreated, symlinkFailures, firstFailure)
     }
 
     private fun atomicPlace(part: File, dest: File) {

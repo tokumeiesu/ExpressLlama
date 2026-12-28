@@ -45,7 +45,7 @@ object TurnipDriverInstaller {
                 val assetPath = "graphics_driver/adrenotools-$id.tzst"
                 context.assets.open(assetPath).use { raw ->
                     BufferedInputStream(raw, 64 * 1024).use { buffered ->
-                        ZstdInputStream(buffered).use { zstd ->
+                        ZstdInputStream(buffered).apply { setContinuous(true) }.use { zstd ->
                             TarArchiveInputStream(zstd).use { tar ->
                                 val buf = ByteArray(64 * 1024)
                                 val canonicalRoot = driverDir.canonicalPath

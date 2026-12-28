@@ -73,6 +73,7 @@ import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.SelectAll
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.TravelExplore
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
@@ -128,9 +129,11 @@ import io.github.tokumeiesu.expressllama.core.agent.ToolCallStatus
 import io.github.tokumeiesu.expressllama.core.model.ContextManager
 import io.github.tokumeiesu.expressllama.core.model.EngineCapabilities
 import io.github.tokumeiesu.expressllama.core.model.ModelAsset
+import io.github.tokumeiesu.expressllama.core.model.ModelLaunchOverrides
 import io.github.tokumeiesu.expressllama.core.model.StoragePaths
 import io.github.tokumeiesu.expressllama.core.runtime.DiffusionCapabilities
 import io.github.tokumeiesu.expressllama.core.runtime.InstalledSdEngine
+import io.github.tokumeiesu.expressllama.core.runtime.InstalledWhisperEngine
 import io.github.tokumeiesu.expressllama.core.runtime.LinuxRuntimeStatus
 import io.github.tokumeiesu.expressllama.core.runtime.RuntimeTelemetry
 import io.github.tokumeiesu.expressllama.core.runtime.SdModelBundle
@@ -192,6 +195,10 @@ fun ChatScreen(
     skills: List<AgentSkill>,
     linuxStatus: LinuxRuntimeStatus,
     sdEngine: InstalledSdEngine?,
+    whisperEngine: InstalledWhisperEngine?,
+    isRecordingWhisper: Boolean,
+    isTranscribingWhisper: Boolean,
+    voiceStatusText: String?,
     diffusionCapabilities: DiffusionCapabilities,
     sdModels: List<SdModelBundle>,
     selectedSdModelPath: String?,
@@ -221,6 +228,7 @@ fun ChatScreen(
     var selectingTextMsg by remember { mutableStateOf<UiChatMessage?>(null) }
     var editingMsg by remember { mutableStateOf<UiChatMessage?>(null) }
     var editDraft by remember { mutableStateOf("") }
+    var editingModelOptions by remember { mutableStateOf<ModelAsset?>(null) }
     var isListeningVoice by remember { mutableStateOf(false) }
     val ctx = LocalContext.current
     val speechRecognizer = remember(ctx) {
@@ -285,8 +293,17 @@ fun ChatScreen(
         }
     }
     val micPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) startVoiceRecognition()
-        else viewModel.notify("音声入力にはマイク権限が必要です")
+        if (granted) {
+            if (whisperEngine != null) {
+                viewModel.toggleWhisperVoiceInput { spoken ->
+                    input = if (input.isBlank()) spoken else "$input $spoken"
+                }
+            } else {
+                startVoiceRecognition()
+            }
+        } else {
+            viewModel.notify("音声入力にはマイク権限が必要です")
+        }
     }
     DisposableEffect(speechRecognizer) {
         onDispose { runCatching { speechRecognizer?.destroy() } }
@@ -667,6 +684,34 @@ fun ChatScreen(
             }
         }
 
+        // Live whisper.cpp voice status pill (recording / transcribing / first-run model fetch).
+        AnimatedVisibility(visible = !voiceStatusText.isNullOrBlank()) {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = if (isRecordingWhisper) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.secondaryContainer,
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (isTranscribingWhisper || !isRecordingWhisper) {
+                        LoadingIndicator(modifier = Modifier.size(16.dp))
+                    } else {
+                        Icon(Icons.Rounded.Mic, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onErrorContainer)
+                    }
+                    Text(
+                        text = voiceStatusText.orEmpty(),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (isRecordingWhisper) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSecondaryContainer,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+
         // Attachment preview chips.
         AnimatedVisibility(visible = pendingAttachment != null || pendingFileAttachments.isNotEmpty()) {
             Row(
@@ -903,10 +948,21 @@ fun ChatScreen(
                         }
                     }
 
-                    // 7b. Voice input microphone button
+                    // 7b. Voice input microphone button (prefers embedded offline whisper.cpp)
+                    val voiceActive = isRecordingWhisper || isListeningVoice
                     Surface(
                         onClick = {
-                            if (isListeningVoice) {
+                            if (whisperEngine != null) {
+                                val hasMic = ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) ==
+                                    PackageManager.PERMISSION_GRANTED
+                                if (hasMic) {
+                                    viewModel.toggleWhisperVoiceInput { spoken ->
+                                        input = if (input.isBlank()) spoken else "$input $spoken"
+                                    }
+                                } else {
+                                    micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                }
+                            } else if (isListeningVoice) {
                                 runCatching { speechRecognizer?.stopListening() }
                                 isListeningVoice = false
                             } else {
@@ -917,20 +973,24 @@ fun ChatScreen(
                             }
                         },
                         shape = CircleShape,
-                        color = if (isListeningVoice) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.surfaceContainer,
+                        color = if (voiceActive) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.surfaceContainer,
                         border = BorderStroke(
                             1.dp,
-                            if (isListeningVoice) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
+                            if (voiceActive) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
                         ),
                         modifier = Modifier.size(34.dp),
                     ) {
                         Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = if (isListeningVoice) Icons.Rounded.MicOff else Icons.Rounded.Mic,
-                                contentDescription = if (isListeningVoice) "音声入力停止" else "音声入力",
-                                modifier = Modifier.size(18.dp),
-                                tint = if (isListeningVoice) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
+                            if (isTranscribingWhisper) {
+                                LoadingIndicator(modifier = Modifier.size(16.dp))
+                            } else {
+                                Icon(
+                                    imageVector = if (voiceActive) Icons.Rounded.MicOff else Icons.Rounded.Mic,
+                                    contentDescription = if (voiceActive) "音声入力停止" else "音声入力",
+                                    modifier = Modifier.size(18.dp),
+                                    tint = if (voiceActive) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
                         }
                     }
 
@@ -1260,6 +1320,9 @@ fun ChatScreen(
                                         color = MaterialTheme.colorScheme.secondary,
                                     )
                                 }
+                                IconButton(onClick = { editingModelOptions = model }) {
+                                    Icon(Icons.Rounded.Tune, contentDescription = "モデル設定", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
                                 IconButton(onClick = { viewModel.deleteLocalModel(model) }) {
                                     Icon(Icons.Rounded.DeleteOutline, contentDescription = "削除", tint = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
@@ -1269,6 +1332,20 @@ fun ChatScreen(
                 }
             }
         }
+    }
+
+    editingModelOptions?.let { model ->
+        ModelOptionsSheet(
+            model = model,
+            existing = settings.modelOverrides[model.id] ?: ModelLaunchOverrides(),
+            engineCapabilities = engineCapabilities,
+            onSave = { updated ->
+                viewModel.saveModelOverride(model.id, updated)
+                editingModelOptions = null
+                viewModel.notify("${model.displayName} の詳細オプションを保存しました")
+            },
+            onDismiss = { editingModelOptions = null },
+        )
     }
 
     if (showErrorSheet && serverState is ServerState.Failed) {
