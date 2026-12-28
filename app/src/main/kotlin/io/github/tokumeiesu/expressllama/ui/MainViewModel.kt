@@ -53,6 +53,8 @@ import io.github.tokumeiesu.expressllama.data.DownloadTaskState
 import io.github.tokumeiesu.expressllama.data.EngineForegroundService
 import io.github.tokumeiesu.expressllama.data.LinuxInputMode
 import io.github.tokumeiesu.expressllama.data.ModelDownloadManager
+import io.github.tokumeiesu.expressllama.data.SystemMetrics
+import io.github.tokumeiesu.expressllama.data.SystemResourceMonitor
 import io.github.tokumeiesu.expressllama.data.UpdateCheckWorker
 import io.github.tokumeiesu.expressllama.data.db.ChatDao
 import io.github.tokumeiesu.expressllama.data.db.ChatMessageEntity
@@ -176,6 +178,7 @@ class MainViewModel @Inject constructor(
     private val generatedImagesDir = File(context.filesDir, "generated").apply { mkdirs() }
     private val slotSaveDir = File(context.noBackupFilesDir, "llama-slots").apply { mkdirs() }
     private val toolExecutor = AgentToolExecutor(context, linuxBridge, workspaceDir)
+    private val resourceMonitor = SystemResourceMonitor(context)
 
     private var activeSidecarIndex: SidecarIndex = SidecarIndex()
     private var currentHfToken: String = ""
@@ -196,8 +199,14 @@ class MainViewModel @Inject constructor(
     val serverState: StateFlow<ServerState> = processManager.state
     val serverProps = processManager.serverProps
     val telemetry: StateFlow<RuntimeTelemetry> = processManager.telemetry
+    val lastServerLogLine: StateFlow<String> = processManager.lastLogLine
     val engineCapabilities: StateFlow<EngineCapabilities> = processManager.capabilities
     val downloads: StateFlow<List<DownloadTaskState>> = downloadManager.tasks
+    val systemMetrics: StateFlow<SystemMetrics> = resourceMonitor.observe(1500L)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), SystemMetrics())
+
+    private val _generatingConversationIds = MutableStateFlow<Set<String>>(emptySet())
+    val generatingConversationIds: StateFlow<Set<String>> = _generatingConversationIds.asStateFlow()
 
     private val _activeConversationId = MutableStateFlow<String?>(null)
     val activeConversationId: StateFlow<String?> = _activeConversationId.asStateFlow()
@@ -311,7 +320,8 @@ class MainViewModel @Inject constructor(
     private val _statusMessage = MutableStateFlow<String?>(null)
     val statusMessage: StateFlow<String?> = _statusMessage.asStateFlow()
 
-    private var chatJob: Job? = null
+    private val activeGenerations = mutableMapOf<String, Job>()
+    private val conversationMessages = mutableMapOf<String, List<UiChatMessage>>()
     private var cachedRepoFiles: Pair<List<HfFileEntry>, List<String>>? = null
     private var cachedDiffusionFiles: List<HfFileEntry> = emptyList()
 
@@ -367,10 +377,16 @@ class MainViewModel @Inject constructor(
 
     fun selectConversation(conversationId: String) {
         viewModelScope.launch {
-            stopGeneration()
+            // Never cancel in-flight generations when switching conversations or tabs!
             _activeConversationId.value = conversationId
+            val cached = conversationMessages[conversationId]
+            if (cached != null) {
+                _messages.value = cached
+                recomputeContextEstimate()
+                return@launch
+            }
             val entities = chatDao.getMessages(conversationId)
-            _messages.value = entities.map { e ->
+            val loaded = entities.map { e ->
                 val calls = if (e.toolCallsJson.isNotBlank()) {
                     runCatching { json.decodeFromString<List<AgentToolCallRecord>>(e.toolCallsJson) }.getOrDefault(emptyList())
                 } else emptyList()
@@ -386,7 +402,24 @@ class MainViewModel @Inject constructor(
                     draftAcceptancePercent = e.draftAcceptancePercent,
                 )
             }
-            recomputeContextEstimate()
+            conversationMessages[conversationId] = loaded
+            if (_activeConversationId.value == conversationId) {
+                _messages.value = loaded
+                recomputeContextEstimate()
+            }
+        }
+    }
+
+    private fun updateConversationMessages(
+        convId: String,
+        transform: (List<UiChatMessage>) -> List<UiChatMessage>,
+    ) {
+        val current = conversationMessages[convId]
+            ?: if (_activeConversationId.value == convId) _messages.value else emptyList()
+        val updated = transform(current)
+        conversationMessages[convId] = updated
+        if (_activeConversationId.value == convId) {
+            _messages.value = updated
         }
     }
 
@@ -414,7 +447,7 @@ class MainViewModel @Inject constructor(
                 m.toolCalls.forEach { tc -> append(tc.outputPreview.orEmpty()) }
             }
         }
-        val toolTokens = sseClient.estimateToolsTokenCount(activeTools)
+        val toolTokens = if (curSettings.smartToolSelection) 0 else sseClient.estimateToolsTokenCount(activeTools)
         _usedContextTokens.value = ContextManager.estimateTokens(totalText) + toolTokens
         val propsCtx = serverProps.value?.slotContextSize ?: 0
         val activeModel = _models.value.firstOrNull { it.id == curSettings.activeModelId }
@@ -479,8 +512,17 @@ class MainViewModel @Inject constructor(
 
     fun sharedLinuxDir(): File = linuxBridge.sharedLinuxDir()
 
-    fun startLinuxDesktopProcess(displayDriverId: String = "system", onLog: (String) -> Unit): Process? =
-        linuxBridge.startDesktopProcess(displayDriverId = displayDriverId, onLog = onLog)
+    fun startLinuxDesktopProcess(
+        displayDriverId: String = "system",
+        width: Int = 1280,
+        height: Int = 720,
+        onLog: (String) -> Unit,
+    ): Process? = linuxBridge.startDesktopProcess(
+        displayDriverId = displayDriverId,
+        width = width,
+        height = height,
+        onLog = onLog,
+    )
 
     fun setLinuxInputMode(mode: LinuxInputMode) = updateSettings { it.copy(linuxInputMode = mode) }
 
@@ -520,6 +562,9 @@ class MainViewModel @Inject constructor(
 
     fun deleteConversation(conversationId: String) {
         viewModelScope.launch {
+            activeGenerations.remove(conversationId)?.cancel()
+            _generatingConversationIds.update { it - conversationId }
+            conversationMessages.remove(conversationId)
             chatDao.deleteConversation(conversationId)
             if (_activeConversationId.value == conversationId) {
                 _activeConversationId.value = null
@@ -836,7 +881,9 @@ class MainViewModel @Inject constructor(
     }
 
     fun stopServer() {
-        chatJob?.cancel()
+        activeGenerations.values.forEach { it.cancel() }
+        activeGenerations.clear()
+        _generatingConversationIds.value = emptySet()
         processManager.stop()
         EngineForegroundService.stop(context)
     }
@@ -967,21 +1014,25 @@ class MainViewModel @Inject constructor(
         val convId = _activeConversationId.value ?: UUID.randomUUID().toString().also {
             _activeConversationId.value = it
         }
-        val isNewConversation = _messages.value.isEmpty()
+        val isNewConversation = (conversationMessages[convId] ?: _messages.value).isEmpty()
 
         val userMsg = UiChatMessage(isUser = true, text = combinedText, imageDataUrl = attached)
         val assistantMsg = UiChatMessage(isUser = false, text = "", isStreaming = true)
-        _messages.update { it + userMsg + assistantMsg }
+        updateConversationMessages(convId) { it + userMsg + assistantMsg }
 
+        val historySnapshot = (conversationMessages[convId] ?: _messages.value).dropLast(1)
+        val conversationAlreadyUsedTools = historySnapshot.any { it.toolCalls.isNotEmpty() }
         val agentHistory = buildList {
             add(ChatPayloadMessage(role = "system", content = buildAgentSystemPrompt(activeModel)))
-            for (m in _messages.value.dropLast(1)) {
+            for (m in historySnapshot) {
                 add(ChatPayloadMessage(if (m.isUser) "user" else "assistant", m.text, m.imageDataUrl))
             }
         }.toMutableList()
 
-        chatJob?.cancel()
-        chatJob = viewModelScope.launch {
+        activeGenerations.remove(convId)?.cancel()
+        _generatingConversationIds.update { it + convId }
+        val job = viewModelScope.launch {
+          try {
             if (isNewConversation) {
                 val title = trimmed.ifBlank { files.firstOrNull()?.fileName ?: "画像チャット" }.take(32)
                 chatDao.upsertConversation(
@@ -1038,10 +1089,16 @@ class MainViewModel @Inject constructor(
                     val allowed = props?.selectableEffortLevels.orEmpty()
                     allowed.isEmpty() || effort.equals("auto", ignoreCase = true) || effort in allowed
                 }
-                val activeTools = if (skipToolsDueToCtx) emptyList() else AgentToolRegistry.enabledTools(
+                val allEnabledTools = if (skipToolsDueToCtx) emptyList() else AgentToolRegistry.enabledTools(
                     disabledIds = curSettings.disabledToolIds,
                     webEnabled = curSettings.webSearchEnabled,
                     permissionMode = curSettings.agentPermissionMode,
+                )
+                val activeTools = if (skipToolsDueToCtx) emptyList() else AgentToolRegistry.selectToolsForMessage(
+                    userText = combinedText,
+                    enabledTools = allEnabledTools,
+                    smartAutoSelect = curSettings.smartToolSelection,
+                    conversationUsedTools = conversationAlreadyUsedTools || allToolRecords.isNotEmpty(),
                 )
 
                 var stepRawContent = ""
@@ -1079,7 +1136,9 @@ class MainViewModel @Inject constructor(
                             }
                             is StreamDelta.Usage -> {
                                 val total = delta.promptTokens + delta.completionTokens
-                                if (total > 0) _usedContextTokens.value = total
+                                if (total > 0 && _activeConversationId.value == convId) {
+                                    _usedContextTokens.value = total
+                                }
                             }
                             StreamDelta.Done -> Unit
                         }
@@ -1094,7 +1153,7 @@ class MainViewModel @Inject constructor(
                         } else {
                             accumulatedReasoning.ifEmpty { parsed.reasoningText }
                         }
-                        _messages.update { list ->
+                        updateConversationMessages(convId) { list ->
                             list.map {
                                 if (it.id != assistantMsg.id) return@map it
                                 it.copy(
@@ -1142,7 +1201,7 @@ class MainViewModel @Inject constructor(
 
                 if (stepFailed != null) {
                     val errText = accumulatedVisible.ifBlank { "応答エラー: $stepFailed" }
-                    _messages.update { list ->
+                    updateConversationMessages(convId) { list ->
                         list.map {
                             if (it.id == assistantMsg.id) {
                                 it.copy(text = errText, isStreaming = false, isThinkingInProgress = false)
@@ -1187,7 +1246,7 @@ class MainViewModel @Inject constructor(
                             ToolCallStatus.AWAITING_APPROVAL
                         } else ToolCallStatus.RUNNING,
                     )
-                    updateAssistantToolState(assistantMsg.id, accumulatedVisible, accumulatedReasoning, allToolRecords, lastGeneratedImagePath, tps, accept)
+                    updateAssistantToolState(convId, assistantMsg.id, accumulatedVisible, accumulatedReasoning, allToolRecords, lastGeneratedImagePath, tps, accept)
 
                     val approved = if (def != null && curSettings.agentPermissionMode.requiresApproval(def)) {
                         requestToolApproval(
@@ -1206,17 +1265,17 @@ class MainViewModel @Inject constructor(
                             status = ToolCallStatus.DENIED,
                             outputPreview = "ユーザーが実行を拒否しました。",
                         )
-                        updateAssistantToolState(assistantMsg.id, accumulatedVisible, accumulatedReasoning, allToolRecords, lastGeneratedImagePath, tps, accept)
+                        updateAssistantToolState(convId, assistantMsg.id, accumulatedVisible, accumulatedReasoning, allToolRecords, lastGeneratedImagePath, tps, accept)
                         agentHistory += ChatPayloadMessage(role = "tool", content = "Permission denied by user.", toolCallId = tc.id, toolName = tc.name)
                         continue
                     }
 
                     allToolRecords[recordIdx] = allToolRecords[recordIdx].copy(status = ToolCallStatus.RUNNING)
-                    updateAssistantToolState(assistantMsg.id, accumulatedVisible, accumulatedReasoning, allToolRecords, lastGeneratedImagePath, tps, accept)
+                    updateAssistantToolState(convId, assistantMsg.id, accumulatedVisible, accumulatedReasoning, allToolRecords, lastGeneratedImagePath, tps, accept)
 
                     val result = toolExecutor.execute(tc, hostCallbacks) { progress ->
                         allToolRecords[recordIdx] = allToolRecords[recordIdx].copy(outputPreview = progress)
-                        updateAssistantToolState(assistantMsg.id, accumulatedVisible, accumulatedReasoning, allToolRecords, lastGeneratedImagePath, tps, accept)
+                        updateAssistantToolState(convId, assistantMsg.id, accumulatedVisible, accumulatedReasoning, allToolRecords, lastGeneratedImagePath, tps, accept)
                     }
                     if (!result.imagePath.isNullOrBlank()) {
                         lastGeneratedImagePath = result.imagePath
@@ -1227,7 +1286,7 @@ class MainViewModel @Inject constructor(
                         imagePath = result.imagePath,
                         durationMs = result.durationMs,
                     )
-                    updateAssistantToolState(assistantMsg.id, accumulatedVisible, accumulatedReasoning, allToolRecords, lastGeneratedImagePath, tps, accept)
+                    updateAssistantToolState(convId, assistantMsg.id, accumulatedVisible, accumulatedReasoning, allToolRecords, lastGeneratedImagePath, tps, accept)
                     agentHistory += ChatPayloadMessage(
                         role = "tool",
                         content = result.output.take(12_000),
@@ -1240,7 +1299,7 @@ class MainViewModel @Inject constructor(
                 step++
             }
 
-            _messages.update { list ->
+            updateConversationMessages(convId) { list ->
                 list.map {
                     if (it.id != assistantMsg.id) return@map it
                     it.copy(
@@ -1273,11 +1332,19 @@ class MainViewModel @Inject constructor(
                     s.copy(speedHistory = pruned + rec)
                 }
             }
-            recomputeContextEstimate()
+            if (_activeConversationId.value == convId) recomputeContextEstimate()
+          } finally {
+            if (activeGenerations[convId] == coroutineContext[Job]) {
+                activeGenerations.remove(convId)
+                _generatingConversationIds.update { it - convId }
+            }
+          }
         }
+        activeGenerations[convId] = job
     }
 
     private fun updateAssistantToolState(
+        convId: String,
         msgId: String,
         visible: String,
         reasoning: String,
@@ -1286,7 +1353,7 @@ class MainViewModel @Inject constructor(
         tps: Double?,
         accept: Double?,
     ) {
-        _messages.update { list ->
+        updateConversationMessages(convId) { list ->
             list.map {
                 if (it.id != msgId) it
                 else it.copy(
@@ -1691,6 +1758,8 @@ class MainViewModel @Inject constructor(
 
     fun toggleWebSearch() = updateSettings { it.copy(webSearchEnabled = !it.webSearchEnabled) }
 
+    fun toggleSmartToolSelection(enabled: Boolean) = updateSettings { it.copy(smartToolSelection = enabled) }
+
     fun setAgentPermissionMode(mode: AgentPermissionMode) = updateSettings { it.copy(agentPermissionMode = mode) }
 
     fun toggleToolEnabled(toolId: String, enabled: Boolean) {
@@ -1764,9 +1833,11 @@ class MainViewModel @Inject constructor(
         }
     }
 
-    fun stopGeneration() {
-        chatJob?.cancel()
-        _messages.update { list ->
+    fun stopGeneration(conversationId: String? = _activeConversationId.value) {
+        val convId = conversationId ?: return
+        activeGenerations.remove(convId)?.cancel()
+        _generatingConversationIds.update { it - convId }
+        updateConversationMessages(convId) { list ->
             list.map { if (it.isStreaming) it.copy(isStreaming = false, isThinkingInProgress = false) else it }
         }
     }
@@ -1776,8 +1847,9 @@ class MainViewModel @Inject constructor(
         val idx = _messages.value.indexOfFirst { it.id == messageId && it.isUser }
         if (idx < 0 || newText.isBlank()) return
         viewModelScope.launch {
-            stopGeneration()
+            stopGeneration(convId)
             val prefix = _messages.value.take(idx)
+            conversationMessages[convId] = prefix
             _messages.value = prefix
             chatDao.deleteMessagesForConversation(convId)
             val baseTime = System.currentTimeMillis() - prefix.size * 10L
@@ -1807,7 +1879,7 @@ class MainViewModel @Inject constructor(
     }
 
     fun newChat() {
-        stopGeneration()
+        // Never cancel running background generations when starting a new chat!
         _activeConversationId.value = null
         _messages.value = emptyList()
         recomputeContextEstimate()

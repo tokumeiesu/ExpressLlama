@@ -56,6 +56,9 @@ import io.github.tokumeiesu.expressllama.core.agent.AgentToolRegistry
 import io.github.tokumeiesu.expressllama.core.agent.ToolCategory
 import io.github.tokumeiesu.expressllama.core.model.ContextManager
 import io.github.tokumeiesu.expressllama.core.model.ContextSettings
+import io.github.tokumeiesu.expressllama.core.runtime.RuntimeTelemetry
+import io.github.tokumeiesu.expressllama.data.SystemMetrics
+import io.github.tokumeiesu.expressllama.ui.formatBytes
 import java.text.NumberFormat
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -237,7 +240,9 @@ fun ContextControlSheet(
 @Composable
 fun ToolsAndSkillsSheet(
     disabledToolIds: Set<String>,
+    smartToolSelection: Boolean,
     skills: List<AgentSkill>,
+    onToggleSmartToolSelection: (Boolean) -> Unit,
     onToggleTool: (String, Boolean) -> Unit,
     onToggleSkill: (String, Boolean) -> Unit,
     onSaveSkill: (String, String, String) -> Unit,
@@ -279,6 +284,29 @@ fun ToolsAndSkillsSheet(
             ) {
                 when (tab) {
                     0 -> {
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("必要に応じてツールを自動選択（高速）", style = MaterialTheme.typography.titleSmall)
+                                    Text(
+                                        "通常会話で不要な4,000トークン超のツール定義送信を省き、応答開始を大幅に高速化します。",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                Switch(
+                                    checked = smartToolSelection,
+                                    onCheckedChange = onToggleSmartToolSelection,
+                                )
+                            }
+                        }
                         ToolCategory.entries.forEach { cat ->
                             val tools = AgentToolRegistry.ALL_TOOLS.filter { it.category == cat }
                             if (tools.isEmpty()) return@forEach
@@ -342,5 +370,121 @@ fun ToolsAndSkillsSheet(
                 }
             }
         }
+    }
+}
+
+@Composable
+fun SystemMonitorSheet(
+    metrics: SystemMetrics,
+    telemetry: RuntimeTelemetry,
+    onDismiss: () -> Unit,
+) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .navigationBarsPadding()
+                .padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text("システムリソースモニター", style = MaterialTheme.typography.titleLarge)
+
+            MonitorMetricRow(
+                title = "RAM 使用量",
+                valueLabel = if (metrics.ramTotalBytes > 0L) {
+                    "${formatBytes(metrics.ramUsedBytes)} / ${formatBytes(metrics.ramTotalBytes)} (${metrics.ramPercent}%)"
+                } else "計測中…",
+                ratio = metrics.ramPercent / 100f,
+                isAlert = metrics.ramPercent >= 88,
+            )
+
+            MonitorMetricRow(
+                title = "CPU 使用率" + if (metrics.cpuSource.isNotBlank()) " (${metrics.cpuSource})" else "",
+                valueLabel = metrics.cpuPercent?.let { "$it%" } ?: "取得不可",
+                ratio = (metrics.cpuPercent ?: 0) / 100f,
+                isAlert = (metrics.cpuPercent ?: 0) >= 90,
+            )
+
+            val gpuClockSuffix = metrics.gpuClockMhz?.let { cur ->
+                val max = metrics.gpuMaxClockMhz?.let { " / $it MHz" } ?: " MHz"
+                " · $cur$max"
+            }.orEmpty()
+            MonitorMetricRow(
+                title = "GPU 使用率 (Adreno)",
+                valueLabel = (metrics.gpuPercent?.let { "$it%" } ?: "取得不可") + gpuClockSuffix,
+                ratio = (metrics.gpuPercent ?: 0) / 100f,
+                isAlert = (metrics.gpuPercent ?: 0) >= 95,
+            )
+
+            metrics.temperatureCelsius?.let { temp ->
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("端末温度", style = MaterialTheme.typography.labelLarge)
+                        Text(
+                            "${"%.1f".format(Locale.US, temp)} °C",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = if (temp >= 45f) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                }
+            }
+
+            if (telemetry.tokensPerSecond != null || telemetry.promptTokensPerSecond != null) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("LLM 推論速度", style = MaterialTheme.typography.labelLarge)
+                        telemetry.tokensPerSecond?.let {
+                            Text("生成: ${"%.1f".format(Locale.US, it)} tok/s", style = MaterialTheme.typography.bodyMedium)
+                        }
+                        telemetry.promptTokensPerSecond?.let {
+                            Text("プロンプト処理: ${"%.1f".format(Locale.US, it)} tok/s", style = MaterialTheme.typography.bodyMedium)
+                        }
+                        telemetry.draftAcceptancePercent?.let {
+                            Text("投機採用率: ${it.toInt()}%", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MonitorMetricRow(
+    title: String,
+    valueLabel: String,
+    ratio: Float,
+    isAlert: Boolean,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(title, style = MaterialTheme.typography.labelLarge)
+            Text(
+                valueLabel,
+                style = MaterialTheme.typography.labelMedium,
+                color = if (isAlert) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        LinearProgressIndicator(
+            progress = { ratio.coerceIn(0f, 1f) },
+            modifier = Modifier.fillMaxWidth(),
+            color = if (isAlert) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+        )
     }
 }

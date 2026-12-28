@@ -345,6 +345,9 @@ class LlamaServerProcessManager(
     private val _lastProbeOutput = MutableStateFlow("")
     val lastProbeOutput: StateFlow<String> = _lastProbeOutput.asStateFlow()
 
+    private val _lastLogLine = MutableStateFlow("")
+    val lastLogLine: StateFlow<String> = _lastLogLine.asStateFlow()
+
     fun mergeCapabilitiesFromManifest(manifestCaps: EngineCapabilities) {
         val current = _capabilities.value
         val mergedFlags = current.supportedFlags + manifestCaps.supportedFlags
@@ -761,6 +764,8 @@ class LlamaServerProcessManager(
                             if (logRing.size >= 250) logRing.removeFirst()
                             logRing.addLast(line)
                         }
+                        val trimmed = line.trim()
+                        if (trimmed.isNotEmpty()) _lastLogLine.value = trimmed.take(140)
                         parseTelemetry(line)
                     }
                 }

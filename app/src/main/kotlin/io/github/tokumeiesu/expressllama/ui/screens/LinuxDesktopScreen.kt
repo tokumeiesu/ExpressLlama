@@ -5,11 +5,17 @@ import android.content.Context
 import android.content.res.Configuration
 import android.graphics.Color as AndroidColor
 import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.Process as AndroidProcess
 import android.os.SystemClock
+import android.system.Os
 import android.text.InputType
+import android.view.Choreographer
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
@@ -30,6 +36,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Menu
+import androidx.compose.material3.Button
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButtonDefaults
@@ -42,6 +49,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -49,6 +57,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.droiddeck.launcher.input.EvdevKeys
@@ -59,17 +69,148 @@ import io.github.tokumeiesu.expressllama.linux.LinuxInstallProgress
 import io.github.tokumeiesu.expressllama.linux.TurnipDriverInfo
 import io.github.tokumeiesu.expressllama.linux.TurnipDriverInstaller
 import io.github.tokumeiesu.expressllama.ui.MainViewModel
+import kotlinx.coroutines.delay
 import java.io.File
 
 /**
- * Process-wide host state for DroidDeck's native Wayland compositor thread.
- * Switching sidebar screens reattaches the Surface cleanly without double-starting.
+ * Faithful port of DroidDeck's `CompositorHost.kt` (GPL-3.0-or-later):
+ * - Runs the native Wayland compositor's display-priority vsync thread (`nativeStartVsync()` on API 33+,
+ *   with `Choreographer.postVsyncCallback` / `nativeFrameTimeline` + `nativeVsync` fallback).
+ * - Configures pacing & output dimensions before `nativeStartWithSurface()`.
+ * - Keeps the compositor thread alive across sidebar screen switches and cleanly pauses vsync on detach.
  */
 private object DroidDeckDesktopHost {
     @Volatile var started: Boolean = false
+    @Volatile var compositorSocketReady: Boolean = false
     @Volatile var guestProcess: Process? = null
     @Volatile var activeDriver: TurnipDriverInfo? = null
     @Volatile var firstFrameSeen: Boolean = false
+    @Volatile var lastSurfaceWidth: Int = 1280
+    @Volatile var lastSurfaceHeight: Int = 720
+    @Volatile var vsyncRunning: Boolean = false
+    @Volatile var vsyncGeneration: Int = 0
+    @Volatile var attachedSurface: Surface? = null
+    @Volatile var lastGuestLogLines: List<String> = emptyList()
+
+    private val vsyncThread: HandlerThread by lazy {
+        HandlerThread("droiddeck-vsync", AndroidProcess.THREAD_PRIORITY_DISPLAY).apply { start() }
+    }
+    private val vsyncHandler: Handler by lazy { Handler(vsyncThread.looper) }
+
+    private fun postVsync(generation: Int) {
+        val choreographer = Choreographer.getInstance()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            choreographer.postVsyncCallback { data ->
+                if (generation != vsyncGeneration) return@postVsyncCallback
+                val lines = data.frameTimelines
+                val line = data.preferredFrameTimeline
+                val period = if (lines.size > 1) {
+                    lines[1].expectedPresentationTimeNanos - lines[0].expectedPresentationTimeNanos
+                } else {
+                    0L
+                }
+                WaylandCompositor.nativeFrameTimeline(line.expectedPresentationTimeNanos, line.deadlineNanos, period)
+                WaylandCompositor.nativeVsync(data.frameTimeNanos)
+                if (vsyncRunning) postVsync(generation)
+            }
+            return
+        }
+        choreographer.postFrameCallback { frameTimeNanos ->
+            if (generation != vsyncGeneration) return@postFrameCallback
+            WaylandCompositor.nativeVsync(frameTimeNanos)
+            if (vsyncRunning) postVsync(generation)
+        }
+    }
+
+    private fun resumeVsync() {
+        if (vsyncRunning) return
+        val generation = ++vsyncGeneration
+        vsyncRunning = true
+        vsyncHandler.post {
+            synchronized(this) {
+                if (!vsyncRunning || generation != vsyncGeneration) return@post
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU || !WaylandCompositor.nativeStartVsync()) {
+                    postVsync(generation)
+                }
+            }
+        }
+    }
+
+    private fun pauseVsync() {
+        vsyncRunning = false
+        ++vsyncGeneration
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            runCatching { WaylandCompositor.nativeStopVsync() }
+        }
+    }
+
+    @Synchronized
+    fun startOrAttach(
+        context: Context,
+        surface: Surface,
+        rtDir: File,
+        logPath: File,
+        driver: TurnipDriverInfo?,
+        width: Int,
+        height: Int,
+        refreshHz: Float,
+    ) {
+        ensureKeymap(context, rtDir)
+        logPath.parentFile?.mkdirs()
+        if (width > 0 && height > 0) {
+            lastSurfaceWidth = width
+            lastSurfaceHeight = height
+        }
+        runCatching {
+            val clockFile = File(rtDir, "tmp/.dd-clock").apply { parentFile?.mkdirs() }
+            WaylandCompositor.nativeSetClockControl(clockFile.path)
+            WaylandCompositor.nativeSetRenderOnCommit(false)
+            WaylandCompositor.nativeSetBlackFrameInsertion(false)
+            WaylandCompositor.nativeSetFpsLimit(0)
+            WaylandCompositor.nativeSetLayerFrameRate(refreshHz)
+            WaylandCompositor.nativeSetOutputRefreshRate(refreshHz)
+            if (Build.VERSION.SDK_INT >= 31 && surface.isValid) {
+                runCatching {
+                    surface.setFrameRate(refreshHz, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT, Surface.CHANGE_FRAME_RATE_ALWAYS)
+                }
+            }
+            if (!started) {
+                WaylandCompositor.setSessionLogFile(logPath)
+                runCatching { Os.setenv("DD_WAYLAND_LOG", logPath.absolutePath, true) }
+                WaylandCompositor.nativeSetScaleMode(0, 0)
+                WaylandCompositor.nativeSetOutputSize(lastSurfaceWidth, lastSurfaceHeight)
+                WaylandCompositor.nativeStartWithSurface(
+                    surface,
+                    rtDir.absolutePath,
+                    driver?.driverPath,
+                    driver?.libraryName,
+                    context.applicationInfo.nativeLibraryDir,
+                    true,
+                )
+                started = true
+            } else {
+                WaylandCompositor.nativeSetSurface(surface)
+                if (width > 0 && height > 0) {
+                    WaylandCompositor.nativeSetOutputSize(width, height)
+                    WaylandCompositor.nativeResizeOutput(width, height)
+                }
+            }
+            attachedSurface = surface
+            resumeVsync()
+        }
+    }
+
+    @Synchronized
+    fun detach(surface: Surface?) {
+        if (!started) return
+        if (surface != null && attachedSurface != null && attachedSurface !== surface) return
+        attachedSurface = null
+        pauseVsync()
+        runCatching {
+            WaylandCompositor.nativeSetTickRate(0f)
+            WaylandCompositor.nativeSetSurface(null)
+        }
+    }
 
     fun ensureKeymap(context: Context, runtimeDir: File) {
         val dst = File(runtimeDir, "keymap.xkb")
@@ -79,6 +220,18 @@ private object DroidDeckDesktopHost {
                 dst.outputStream().use { out -> input.copyTo(out) }
             }
         }
+    }
+
+    fun appendGuestLog(line: String) {
+        synchronized(this) {
+            val trimmed = line.trim()
+            if (trimmed.isEmpty()) return
+            lastGuestLogLines = (lastGuestLogLines + trimmed.take(180)).takeLast(12)
+        }
+    }
+
+    fun clearGuestLogs() {
+        synchronized(this) { lastGuestLogLines = emptyList() }
     }
 }
 
@@ -172,8 +325,8 @@ private class DroidDeckImeBridge(context: Context) : View(context) {
 /**
  * Fullscreen, zero-clutter DroidDeck Wayland Linux Desktop view.
  * No tabs, no manual start/install/software/fullscreen/keyboard buttons:
- * opening 「Linux」 in the sidebar immediately provisions (if first run) and renders the
- * hardware-accelerated Turnip/Zink Kubuntu Plasma desktop directly.
+ * opening 「Linux」 in the sidebar immediately provisions (if first run), starts the Wayland
+ * compositor + vsync loop, waits for `wayland-0`, and launches DroidDeck's real KDE Plasma session (`lxqt`).
  */
 @SuppressLint("ClickableViewAccessibility")
 @Composable
@@ -187,6 +340,9 @@ fun LinuxDesktopScreen(
 ) {
     val ctx = LocalContext.current
     var hasFirstFrame by remember { mutableStateOf(DroidDeckDesktopHost.firstFrameSeen) }
+    var bootStatus by remember { mutableStateOf("DroidDeck Wayland コンポジタを初期化中…") }
+    var bootError by remember { mutableStateOf<String?>(null) }
+    var retryToken by remember { mutableIntStateOf(0) }
     var lastTouchMs by remember { mutableStateOf(0L) }
     var lastTouchY by remember { mutableStateOf(0f) }
 
@@ -200,15 +356,96 @@ fun LinuxDesktopScreen(
         }
     }
 
-    // Automatically boot DroidDeck guest desktop session once rootfs is ready.
-    LaunchedEffect(linuxStatus.rootfsInstalled, linuxStatus.prootReady, linuxStatus.waylandReady) {
-        if (linuxStatus.rootfsInstalled && linuxStatus.prootReady && linuxStatus.waylandReady &&
-            DroidDeckDesktopHost.guestProcess?.isAlive != true
-        ) {
+    // Wait strictly for Wayland compositor attach + `wayland-0` socket BEFORE launching guest session
+    // (eliminates the race where `droiddeck-session` starts before the compositor socket exists).
+    LaunchedEffect(
+        linuxStatus.rootfsInstalled,
+        linuxStatus.desktopInstalled,
+        linuxStatus.prootReady,
+        linuxStatus.waylandReady,
+        retryToken,
+    ) {
+        if (!linuxStatus.rootfsInstalled || !linuxStatus.prootReady || !linuxStatus.waylandReady) return@LaunchedEffect
+        bootError = null
+        val rtDir = viewModel.linuxGuestRuntimeDir()
+        val socketFile = File(rtDir, "wayland-0")
+
+        var waitedMs = 0
+        while (waitedMs < 15_000) {
+            val fault = runCatching { WaylandCompositor.compositorFault() }.getOrDefault("")
+            if (fault.isNotBlank()) {
+                bootError = "コンポジタエラー: $fault"
+                return@LaunchedEffect
+            }
+            if (DroidDeckDesktopHost.started && socketFile.exists()) {
+                DroidDeckDesktopHost.compositorSocketReady = true
+                break
+            }
+            bootStatus = if (!DroidDeckDesktopHost.started) {
+                "Wayland コンポジタ起動待機中…"
+            } else {
+                "wayland-0 ソケット準備中… (${waitedMs / 1000}秒)"
+            }
+            delay(150)
+            waitedMs += 150
+        }
+
+        if (!socketFile.exists()) {
+            val logTail = readLogTail(File(viewModel.sharedLinuxDir(), "wayland.log"))
+            bootError = buildString {
+                appendLine("Wayland ソケット (wayland-0) が作成されませんでした。")
+                if (logTail.isNotBlank()) append(logTail)
+            }.trim()
+            return@LaunchedEffect
+        }
+
+        if (DroidDeckDesktopHost.guestProcess?.isAlive != true) {
+            DroidDeckDesktopHost.clearGuestLogs()
+            bootStatus = "KDE Plasma デスクトップを起動中…"
             val driver = DroidDeckDesktopHost.activeDriver ?: TurnipDriverInstaller.ensureInstalled(ctx).also {
                 DroidDeckDesktopHost.activeDriver = it
             }
-            DroidDeckDesktopHost.guestProcess = viewModel.startLinuxDesktopProcess(driver?.id ?: "system") {}
+            val proc = viewModel.startLinuxDesktopProcess(
+                displayDriverId = driver?.id ?: "system",
+                width = DroidDeckDesktopHost.lastSurfaceWidth,
+                height = DroidDeckDesktopHost.lastSurfaceHeight,
+                onLog = { line -> DroidDeckDesktopHost.appendGuestLog(line) },
+            )
+            DroidDeckDesktopHost.guestProcess = proc
+            if (proc == null) {
+                bootError = "PRoot ゲストプロセスを起動できませんでした (${linuxStatus.statusDetail})。"
+                return@LaunchedEffect
+            }
+        }
+
+        // Monitor first frame, compositor faults, and guest exit so we never spin endlessly.
+        var elapsedSec = 0
+        while (!DroidDeckDesktopHost.firstFrameSeen) {
+            val fault = runCatching { WaylandCompositor.compositorFault() }.getOrDefault("")
+            if (fault.isNotBlank()) {
+                bootError = "コンポジタエラー: $fault"
+                return@LaunchedEffect
+            }
+            val proc = DroidDeckDesktopHost.guestProcess
+            if (proc != null && !proc.isAlive) {
+                val exit = runCatching { proc.exitValue() }.getOrDefault(-1)
+                val desktopTail = readLogTail(File(viewModel.sharedLinuxDir(), "desktop.log"))
+                val memTail = DroidDeckDesktopHost.lastGuestLogLines.joinToString("\n")
+                bootError = buildString {
+                    appendLine("デスクトップが終了しました (code=$exit)")
+                    val tail = desktopTail.ifBlank { memTail }
+                    if (tail.isNotBlank()) append(tail)
+                }.trim()
+                return@LaunchedEffect
+            }
+            val latest = DroidDeckDesktopHost.lastGuestLogLines.lastOrNull()
+            bootStatus = if (latest != null) {
+                "起動中 (${elapsedSec}秒): $latest"
+            } else {
+                "DroidDeck Linux デスクトップを起動中… (${elapsedSec}秒)"
+            }
+            delay(1000)
+            elapsedSec++
         }
     }
 
@@ -252,13 +489,10 @@ fun LinuxDesktopScreen(
                     }
 
                     container.setOnApplyWindowInsetsListener { v, insets ->
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                            panForIme()
-                        }
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) panForIme()
                         v.onApplyWindowInsets(insets)
                     }
 
-                    // Bind Wayland text-input-unstable-v3 directly to Android IME show/hide.
                     runCatching {
                         WaylandCompositor.setFirstFrameListener {
                             DroidDeckDesktopHost.firstFrameSeen = true
@@ -275,37 +509,39 @@ fun LinuxDesktopScreen(
                             }
                             container.post { panForIme() }
                         }
-                        WaylandCompositor.setTextInputFallbackListener { text, token ->
+                        WaylandCompositor.setTextInputFallbackListener { text, _ ->
                             if (text.isNotEmpty()) runCatching { WaylandCompositor.textInputCommit(text) }
                             true
                         }
                     }
 
+                    fun currentRefreshHz(): Float = runCatching {
+                        val dm = viewCtx.getSystemService(Context.DISPLAY_SERVICE) as? android.hardware.display.DisplayManager
+                        @Suppress("DEPRECATION")
+                        (dm?.getDisplay(android.view.Display.DEFAULT_DISPLAY)?.refreshRate ?: 60f).coerceIn(30f, 240f)
+                    }.getOrDefault(60f)
+
                     surfaceView.holder.addCallback(object : SurfaceHolder.Callback {
                         override fun surfaceCreated(holder: SurfaceHolder) {
                             val rtDir = viewModel.linuxGuestRuntimeDir()
-                            DroidDeckDesktopHost.ensureKeymap(viewCtx, rtDir)
                             val logPath = File(viewModel.sharedLinuxDir(), "wayland.log")
                             val driver = DroidDeckDesktopHost.activeDriver ?: TurnipDriverInstaller.ensureInstalled(viewCtx).also {
                                 DroidDeckDesktopHost.activeDriver = it
                             }
+                            val frame = holder.surfaceFrame
+                            val w = frame?.width()?.takeIf { it > 0 } ?: viewCtx.resources.displayMetrics.widthPixels
+                            val h = frame?.height()?.takeIf { it > 0 } ?: viewCtx.resources.displayMetrics.heightPixels
+                            DroidDeckDesktopHost.startOrAttach(
+                                context = viewCtx,
+                                surface = holder.surface,
+                                rtDir = rtDir,
+                                logPath = logPath,
+                                driver = driver,
+                                width = w,
+                                height = h,
+                                refreshHz = currentRefreshHz(),
+                            )
                             runCatching {
-                                if (!DroidDeckDesktopHost.started) {
-                                    WaylandCompositor.setSessionLogFile(logPath)
-                                    runCatching { android.system.Os.setenv("DD_WAYLAND_LOG", logPath.absolutePath, true) }
-                                    WaylandCompositor.nativeSetScaleMode(0, 0)
-                                    WaylandCompositor.nativeStartWithSurface(
-                                        holder.surface,
-                                        rtDir.absolutePath,
-                                        driver?.driverPath,
-                                        driver?.libraryName,
-                                        viewCtx.applicationInfo.nativeLibraryDir,
-                                        true,
-                                    )
-                                    DroidDeckDesktopHost.started = true
-                                } else {
-                                    WaylandCompositor.nativeSetSurface(holder.surface)
-                                }
                                 WaylandCompositor.nativeSetCursorComposite(latestInputMode.value == LinuxInputMode.TRACKPAD)
                             }
                         }
@@ -313,6 +549,8 @@ fun LinuxDesktopScreen(
                         override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
                             if (width > 0 && height > 0) {
                                 fullH = height
+                                DroidDeckDesktopHost.lastSurfaceWidth = width
+                                DroidDeckDesktopHost.lastSurfaceHeight = height
                                 if (DroidDeckDesktopHost.started) {
                                     runCatching {
                                         WaylandCompositor.nativeSetOutputSize(width, height)
@@ -323,13 +561,10 @@ fun LinuxDesktopScreen(
                         }
 
                         override fun surfaceDestroyed(holder: SurfaceHolder) {
-                            if (DroidDeckDesktopHost.started) {
-                                runCatching { WaylandCompositor.nativeSetSurface(null) }
-                            }
+                            DroidDeckDesktopHost.detach(holder.surface)
                         }
                     })
 
-                    // Touch input (Direct Touch default, Trackpad selectable in Settings) + Mouse button support.
                     surfaceView.setOnTouchListener { _, event ->
                         if (!DroidDeckDesktopHost.started) return@setOnTouchListener true
                         if (event.actionMasked == MotionEvent.ACTION_DOWN || event.actionMasked == MotionEvent.ACTION_UP) {
@@ -382,7 +617,6 @@ fun LinuxDesktopScreen(
                                 }
                             }
                         } else {
-                            // Trackpad mode: relative deltas + tap click + 2-finger scroll/right-click.
                             when (event.actionMasked) {
                                 MotionEvent.ACTION_DOWN -> {
                                     lastX = event.x; lastY = event.y
@@ -415,7 +649,7 @@ fun LinuxDesktopScreen(
                                 MotionEvent.ACTION_UP -> {
                                     val quick = SystemClock.uptimeMillis() - downAt < 280L
                                     if (quick && !moved) {
-                                        val btn = if (twoFingerDrag) 273 else 272 // BTN_RIGHT / BTN_LEFT
+                                        val btn = if (twoFingerDrag) 273 else 272
                                         runCatching {
                                             WaylandCompositor.nativeSendSceneInput(WaylandCompositor.SCENE_BUTTON, btn, 1)
                                             WaylandCompositor.nativeSendSceneInput(WaylandCompositor.SCENE_BUTTON, btn, 0)
@@ -428,7 +662,6 @@ fun LinuxDesktopScreen(
                         true
                     }
 
-                    // Hardware mouse hover, scroll wheel, and secondary/middle buttons.
                     surfaceView.setOnGenericMotionListener { _, event ->
                         if (!DroidDeckDesktopHost.started || !event.isFromSource(InputDevice.SOURCE_MOUSE)) {
                             return@setOnGenericMotionListener false
@@ -454,9 +687,9 @@ fun LinuxDesktopScreen(
                             MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.ACTION_BUTTON_RELEASE -> {
                                 val down = if (event.actionMasked == MotionEvent.ACTION_BUTTON_PRESS) 1 else 0
                                 val btn = when (event.actionButton) {
-                                    MotionEvent.BUTTON_SECONDARY -> 273 // BTN_RIGHT
-                                    MotionEvent.BUTTON_TERTIARY -> 274  // BTN_MIDDLE
-                                    else -> 272                         // BTN_LEFT
+                                    MotionEvent.BUTTON_SECONDARY -> 273
+                                    MotionEvent.BUTTON_TERTIARY -> 274
+                                    else -> 272
                                 }
                                 runCatching {
                                     WaylandCompositor.nativeSendSceneInput(WaylandCompositor.SCENE_BUTTON, btn, down)
@@ -467,7 +700,6 @@ fun LinuxDesktopScreen(
                         }
                     }
 
-                    // Hardware keyboard passthrough using DroidDeck's exact EvdevKeys table.
                     surfaceView.setOnKeyListener { _, keyCode, event ->
                         if (!DroidDeckDesktopHost.started || keyCode == KeyEvent.KEYCODE_BACK) return@setOnKeyListener false
                         val evdev = EvdevKeys.fromKeyCode(keyCode)
@@ -497,7 +729,7 @@ fun LinuxDesktopScreen(
             )
         }
 
-        // Minimal automatic first-run provisioning overlay (no buttons/tabs).
+        // Minimal automatic first-run provisioning overlay.
         if (!linuxStatus.rootfsInstalled || installProgress.isRunning) {
             Surface(
                 shape = RoundedCornerShape(22.dp),
@@ -530,7 +762,7 @@ fun LinuxDesktopScreen(
         } else if (!hasFirstFrame) {
             Surface(
                 shape = RoundedCornerShape(20.dp),
-                color = Color.Black.copy(alpha = 0.72f),
+                color = Color.Black.copy(alpha = 0.78f),
                 modifier = Modifier.align(Alignment.Center).padding(24.dp),
             ) {
                 Column(
@@ -538,12 +770,32 @@ fun LinuxDesktopScreen(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    LoadingIndicator(modifier = Modifier.size(32.dp))
-                    Text(
-                        "DroidDeck Linux デスクトップを起動中…",
-                        color = Color.White,
-                        style = MaterialTheme.typography.labelLarge,
-                    )
+                    if (bootError == null) {
+                        LoadingIndicator(modifier = Modifier.size(32.dp))
+                        Text(
+                            bootStatus,
+                            color = Color.White,
+                            style = MaterialTheme.typography.labelLarge,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    } else {
+                        Text(
+                            bootError.orEmpty(),
+                            color = Color(0xFFFFB4AB),
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                            maxLines = 12,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Button(onClick = {
+                            DroidDeckDesktopHost.guestProcess?.destroyForcibly()
+                            DroidDeckDesktopHost.guestProcess = null
+                            bootError = null
+                            retryToken++
+                        }) {
+                            Text("再試行")
+                        }
+                    }
                 }
             }
         }
@@ -572,3 +824,8 @@ fun LinuxDesktopScreen(
         }
     }
 }
+
+private fun readLogTail(file: File, maxLines: Int = 8): String = runCatching {
+    if (!file.isFile || file.length() == 0L) return ""
+    file.readLines().takeLast(maxLines).joinToString("\n").take(900)
+}.getOrDefault("")

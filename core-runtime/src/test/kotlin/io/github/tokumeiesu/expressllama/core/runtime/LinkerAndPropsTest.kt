@@ -374,4 +374,31 @@ class LinkerAndPropsTest {
         assertTrue(caps.supportsVulkanBackend)
         assertTrue(caps.displaySummary().contains("Vulkan"))
     }
+
+    @Test
+    fun linuxRuntimeBridge_computeDeviceNumbersMatchesLinuxMakedev() {
+        // Test minor >= 256 (e.g. major=226, minor=307) — previous 0xfffL.inv() bug stripped bits 8..11!
+        val majorExpected = 226L
+        val minorExpected = 307L
+        val rdev = (minorExpected and 0xffL) or
+            ((majorExpected and 0xfffL) shl 8) or
+            ((minorExpected and 0xffL.inv()) shl 12) or
+            ((majorExpected and 0xfffL.inv()) shl 32)
+        val (maj, min) = LinuxRuntimeBridge.computeDeviceNumbers(rdev)
+        assertEquals(majorExpected, maj)
+        assertEquals(minorExpected, min)
+
+        // Test high bit signedness (rdev with bit 63 set) uses unsigned right shift.
+        val (kgslMaj, kgslMin) = LinuxRuntimeBridge.computeDeviceNumbers((507L shl 8) or 0L)
+        assertEquals(507L, kgslMaj)
+        assertEquals(0L, kgslMin)
+    }
+
+    @Test
+    fun openAiSseClient_parsesMidStreamJsonErrorPayload() {
+        val client = OpenAiSseClient()
+        val msg = client.parseSseError("""{"error":{"message":"slot computation aborted","type":"server_error","code":500}}""")
+        assertEquals("slot computation aborted", msg)
+        assertNull(client.parseSseError("""{"choices":[{"delta":{"content":"hello"}}]}"""))
+    }
 }

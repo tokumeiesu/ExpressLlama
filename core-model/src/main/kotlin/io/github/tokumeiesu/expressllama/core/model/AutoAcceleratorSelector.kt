@@ -632,9 +632,9 @@ object AutoAcceleratorSelector {
         add("-m"); add(model.primaryFilePath)
         add("--host"); add(host)
         add("--port"); add(port.toString())
-        if (!fitAuto || explicitContextOverride) {
-            add("-c"); add(contextSize.toString())
-        }
+        // Always pass -c so llama-server does not default to -c 0 (= full n_ctx_train, e.g. 424,960 on Qwen4-35B-A3B).
+        // When --fit on is active, --fit-ctx stays the minimum floor while -c bounds the initial KV allocation.
+        add("-c"); add(contextSize.toString())
         add("-t"); add(threads.toString())
         if (engineCapabilities.isProbed && engineCapabilities.supportsThreadsBatch && threadsBatch > threads) {
             add("-tb"); add(threadsBatch.toString())

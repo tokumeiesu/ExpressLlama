@@ -99,4 +99,24 @@ class AgentCoreTest {
         assertEquals("Sample snippet text.", hits[0].snippet)
         assertFalse(wt.htmlToReadableText(html).contains("alert(1)"))
     }
+
+    @Test
+    fun selectToolsForMessage_sendsZeroToolsForCasualChatAndRoutesByIntent() {
+        val all = AgentToolRegistry.enabledTools(emptySet(), webEnabled = true, permissionMode = AgentPermissionMode.AUTO)
+        assertTrue(AgentToolRegistry.selectToolsForMessage("こんにちは", all, smartAutoSelect = true).isEmpty())
+        assertTrue(AgentToolRegistry.selectToolsForMessage("英語に翻訳して: Good morning", all, smartAutoSelect = true).isEmpty())
+
+        val web = AgentToolRegistry.selectToolsForMessage("今日の天気を検索して", all, smartAutoSelect = true)
+        assertTrue(web.any { it.id == "web_search" })
+        assertTrue(web.none { it.id == "generate_image" })
+
+        val linux = AgentToolRegistry.selectToolsForMessage("apt install htop を実行して", all, smartAutoSelect = true)
+        assertTrue(linux.any { it.id == "run_linux_command" })
+
+        val image = AgentToolRegistry.selectToolsForMessage("かわいい猫の画像を生成して", all, smartAutoSelect = true)
+        assertTrue(image.any { it.id == "generate_image" })
+
+        val forcedAll = AgentToolRegistry.selectToolsForMessage("こんにちは", all, smartAutoSelect = false)
+        assertEquals(all.size, forcedAll.size)
+    }
 }

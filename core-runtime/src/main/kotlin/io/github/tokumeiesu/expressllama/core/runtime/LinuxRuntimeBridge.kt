@@ -68,10 +68,8 @@ class LinuxRuntimeBridge(private val context: Context) {
         val root = rootfsDir()
         val hasShell = File(root, "bin/sh").exists() || File(root, "usr/bin/bash").exists()
         val hasDesktop = File(root, "usr/share/droiddeck/desktop/files.tsv.gz").isFile ||
-            File(root, "usr/local/bin/droiddeck-session").isFile ||
             File(root, "usr/bin/startplasma-wayland").isFile ||
-            File(root, "usr/bin/kwin_wayland").isFile ||
-            File(root, "usr/bin/gamescope").isFile
+            File(root, "usr/bin/kwin_wayland").isFile
         val version = File(root, ".version").takeIf { it.isFile }?.readText()?.trim()?.takeIf { it.isNotEmpty() }
         val detail = when {
             !prootOk -> "ネイティブ PRoot 未組込"
@@ -110,6 +108,44 @@ class LinuxRuntimeBridge(private val context: Context) {
         cmd.add(spec)
     }
 
+    /**
+     * Stages DroidDeck's desktop launcher and helper scripts (`assets/droiddeck-overlay/...`)
+     * into `filesDir/linuxfs/...`, preserving executable bits so `droiddeck-session lxqt`
+     * invokes the real KDE Plasma `droiddeck-desktop` startup script.
+     */
+    fun stageDroidDeckOverlay(force: Boolean = false) {
+        val root = rootfsDir()
+        if (!root.isDirectory) return
+        val stamp = File(root, ".expressllama-overlay-v1")
+        if (!force && stamp.isFile && File(root, "usr/local/bin/droiddeck-desktop").isFile) return
+        fun copyTree(assetPath: String) {
+            val children = runCatching { context.assets.list(assetPath) }.getOrNull().orEmpty()
+            if (children.isEmpty()) {
+                val rel = assetPath.removePrefix("droiddeck-overlay/").trimStart('/')
+                if (rel.isEmpty()) return
+                val dst = File(root, rel)
+                runCatching {
+                    dst.parentFile?.mkdirs()
+                    context.assets.open(assetPath).use { input ->
+                        dst.outputStream().use { out -> input.copyTo(out) }
+                    }
+                    val executable = rel.startsWith("usr/local/bin/") ||
+                        rel.startsWith("usr/local/libexec/") ||
+                        rel.endsWith(".desktop")
+                    Os.chmod(dst.path, if (executable) 0b111_101_101 else 0b110_100_100)
+                }
+            } else {
+                for (child in children) {
+                    copyTree("$assetPath/$child")
+                }
+            }
+        }
+        runCatching {
+            copyTree("droiddeck-overlay")
+            stamp.writeText("ok\n")
+        }
+    }
+
     /** Verbatim DroidDeck GPU render node stand-in (`/dev/kgsl-3d0` -> `/dev/dri/renderD*` + `/sys/dev/char`). */
     private fun bindGpuNode(cmd: MutableList<String>) {
         val standIn = when {
@@ -120,9 +156,7 @@ class LinuxRuntimeBridge(private val context: Context) {
 
         val kgsl = standIn == KGSL_DEVICE
         val st = runCatching { Os.stat(standIn) }.getOrNull() ?: return
-        val dev = st.st_rdev
-        val major = ((dev shr 8) and 0xfffL) or ((dev shr 32) and 0xfffL.inv())
-        val minor = (dev and 0xffL) or ((dev shr 12) and 0xffL.inv())
+        val (major, minor) = computeDeviceNumbers(st.st_rdev)
         val node = "renderD$minor"
         val base = File(guestRuntimeDir(), "drm")
         val dri = File(base, "dri")
@@ -257,7 +291,11 @@ class LinuxRuntimeBridge(private val context: Context) {
     }
 
     /** Exact DroidDeck `SessionService.addClientEnvironment` for hardware-accelerated KWin/Zink/Turnip desktop. */
-    fun buildDroidDeckGuestEnvArgs(displayDriverId: String): List<String> {
+    fun buildDroidDeckGuestEnvArgs(
+        displayDriverId: String,
+        width: Int = 1280,
+        height: Int = 720,
+    ): List<String> {
         val locale = Locale.getDefault()
         val lang = when (locale.language) {
             "ja" -> "ja_JP.UTF-8"
@@ -265,6 +303,8 @@ class LinuxRuntimeBridge(private val context: Context) {
         }
         val tz = TimeZone.getDefault().id
         val clipFile = File(context.filesDir, "session/android-clipboard").apply { parentFile?.mkdirs() }
+        val logDir = sharedLinuxDir()
+        val sessionLog = File(logDir, "session.log")
         return buildList {
             add("/usr/bin/env")
             add("-i")
@@ -279,6 +319,11 @@ class LinuxRuntimeBridge(private val context: Context) {
             add("XDG_SESSION_TYPE=wayland")
             add("WAYLAND_DISPLAY=wayland-0")
             add("DISPLAY=:0")
+            add("DD_WIDTH=${width.coerceAtLeast(320)}")
+            add("DD_HEIGHT=${height.coerceAtLeast(240)}")
+            add("DD_DEBUG_DIR=${logDir.absolutePath}")
+            add("DD_LOG=${sessionLog.absolutePath}")
+            add("DD_LAUNCH_DIR=${guestRuntimeDir().absolutePath}")
             add("QT_QPA_PLATFORM=wayland")
             add("GDK_BACKEND=wayland,x11")
             add("SDL_VIDEODRIVER=wayland")
@@ -308,12 +353,20 @@ class LinuxRuntimeBridge(private val context: Context) {
         }
     }
 
-    fun resolveDesktopStartCommand(displayDriverId: String): List<String> {
+    fun resolveDesktopStartCommand(
+        displayDriverId: String,
+        width: Int = 1280,
+        height: Int = 720,
+    ): List<String> {
         val root = rootfsDir()
-        val envPrefix = buildDroidDeckGuestEnvArgs(displayDriverId)
+        val envPrefix = buildDroidDeckGuestEnvArgs(displayDriverId, width, height)
+        // DroidDeck's SessionService.MODE_DESKTOP is "lxqt" (NOT "desktop", which execs pcmanfm!).
         val body = when {
-            File(root, "usr/local/bin/droiddeck-session").isFile ->
-                listOf("bash", "/usr/local/bin/droiddeck-session", "desktop")
+            File(root, "usr/local/bin/droiddeck-session").isFile &&
+                File(root, "usr/local/bin/droiddeck-desktop").isFile ->
+                listOf("bash", "/usr/local/bin/droiddeck-session", "lxqt")
+            File(root, "usr/local/bin/droiddeck-desktop").isFile ->
+                listOf("bash", "/usr/local/bin/droiddeck-desktop")
             File(root, "usr/bin/startplasma-wayland").isFile ->
                 listOf("dbus-run-session", "startplasma-wayland")
             File(root, "usr/bin/kwin_wayland").isFile ->
@@ -326,9 +379,15 @@ class LinuxRuntimeBridge(private val context: Context) {
         return envPrefix + body
     }
 
-    fun startDesktopProcess(displayDriverId: String, onLog: (String) -> Unit = {}): Process? {
+    fun startDesktopProcess(
+        displayDriverId: String,
+        width: Int = 1280,
+        height: Int = 720,
+        onLog: (String) -> Unit = {},
+    ): Process? {
         val status = queryStatus()
         if (!status.prootReady || !status.rootfsInstalled) return null
+        stageDroidDeckOverlay()
         enforceHardwareCompositor()
         val root = rootfsDir()
         File(root, "etc/resolv.conf").apply {
@@ -339,7 +398,7 @@ class LinuxRuntimeBridge(private val context: Context) {
         }
         val logFile = File(sharedLinuxDir(), "desktop.log")
         val cmd = buildProotCommand(
-            guestArgs = resolveDesktopStartCommand(displayDriverId),
+            guestArgs = resolveDesktopStartCommand(displayDriverId, width, height),
             cwd = "/root",
             fakeRoot = true,
             includeDesktopBinds = true,
@@ -350,7 +409,7 @@ class LinuxRuntimeBridge(private val context: Context) {
             val proc = pb.start()
             Thread {
                 runCatching {
-                    logFile.writeText("--- DroidDeck desktop start ---\n")
+                    logFile.writeText("--- DroidDeck desktop start (${width}x${height}, driver=$displayDriverId) ---\n")
                     BufferedReader(InputStreamReader(proc.inputStream)).useLines { lines ->
                         lines.forEach { line ->
                             runCatching { logFile.appendText(line + "\n") }
@@ -483,5 +542,12 @@ class LinuxRuntimeBridge(private val context: Context) {
             "/dev/dri/renderD130",
             "/dev/dri/renderD131",
         )
+
+        /** Matches Linux `major()`/`minor()` and DroidDeck `LinuxRuntime.deviceNumbers()` verbatim. */
+        fun computeDeviceNumbers(dev: Long): Pair<Long, Long> {
+            val major = ((dev ushr 8) and 0xfffL) or ((dev ushr 32) and 0xfffL.inv())
+            val minor = (dev and 0xffL) or ((dev ushr 12) and 0xffL.inv())
+            return major to minor
+        }
     }
 }

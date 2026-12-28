@@ -54,10 +54,18 @@ sealed interface StreamDelta {
 }
 
 @Serializable
+private data class SseErrorPayload(
+    val message: String? = null,
+    val type: String? = null,
+    val code: Int? = null,
+)
+
+@Serializable
 private data class SseChunk(
     val choices: List<SseChoice> = emptyList(),
     val timings: SseTimings? = null,
     val usage: SseUsage? = null,
+    val error: SseErrorPayload? = null,
 )
 
 @Serializable
@@ -295,7 +303,7 @@ class OpenAiSseClient(
                         emit(StreamDelta.Done)
                         return@use
                     }
-                    val chunk = runCatching { json.decodeFromString<SseChunk>(data) }.getOrNull() ?: continue
+                    val chunk = parseSseChunk(data) ?: continue
                     val choice = chunk.choices.firstOrNull()
                     val delta = choice?.delta
                     delta?.reasoningContent?.takeIf { it.isNotEmpty() }?.let {
@@ -335,4 +343,23 @@ class OpenAiSseClient(
             emit(StreamDelta.Done)
         }
     }.flowOn(Dispatchers.IO)
+
+    internal fun parseSseError(data: String): String? {
+        val obj = runCatching { json.parseToJsonElement(data).jsonObject }.getOrNull() ?: return null
+        val errEl = obj["error"] ?: return null
+        return when (errEl) {
+            is JsonObject -> errEl["message"]?.jsonPrimitive?.content ?: errEl.toString()
+            is JsonPrimitive -> errEl.content
+            else -> errEl.toString()
+        }.takeIf { it.isNotBlank() }
+    }
+
+    private fun parseSseChunk(data: String): SseChunk? {
+        parseSseError(data)?.let { throw IOException("llama-server stream error: $it") }
+        val chunk = runCatching { json.decodeFromString<SseChunk>(data) }.getOrNull() ?: return null
+        chunk.error?.message?.takeIf { it.isNotBlank() }?.let {
+            throw IOException("llama-server stream error: $it")
+        }
+        return chunk
+    }
 }

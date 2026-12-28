@@ -26,6 +26,7 @@ import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -61,6 +62,7 @@ import io.github.tokumeiesu.expressllama.core.runtime.LinuxRuntimeStatus
 import io.github.tokumeiesu.expressllama.core.updater.AvailableUpdate
 import io.github.tokumeiesu.expressllama.data.AppSettings
 import io.github.tokumeiesu.expressllama.data.LinuxInputMode
+import io.github.tokumeiesu.expressllama.data.SystemMetrics
 import io.github.tokumeiesu.expressllama.ui.MainViewModel
 import io.github.tokumeiesu.expressllama.ui.formatBytes
 import java.util.Locale
@@ -71,6 +73,7 @@ fun SettingsScreen(
     settings: AppSettings,
     models: List<ModelAsset>,
     hardware: HardwareProfile,
+    systemMetrics: SystemMetrics,
     installedEngines: List<InstalledEngine>,
     linuxStatus: LinuxRuntimeStatus,
     sdEngine: InstalledSdEngine?,
@@ -94,6 +97,48 @@ fun SettingsScreen(
     ) {
         item {
             Text("設定", style = MaterialTheme.typography.headlineSmall)
+        }
+
+        // Live GPU / CPU / RAM / Temperature Monitor Card
+        item {
+            ElevatedCard(shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("リアルタイムリソースモニター", style = MaterialTheme.typography.titleMedium)
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("RAM", style = MaterialTheme.typography.labelLarge)
+                        Text(
+                            if (systemMetrics.ramTotalBytes > 0L) {
+                                "${formatBytes(systemMetrics.ramUsedBytes)} / ${formatBytes(systemMetrics.ramTotalBytes)} (${systemMetrics.ramPercent}%)"
+                            } else "計測中…",
+                            style = MaterialTheme.typography.labelMedium,
+                        )
+                    }
+                    LinearProgressIndicator(progress = { systemMetrics.ramPercent / 100f }, modifier = Modifier.fillMaxWidth())
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("CPU" + if (systemMetrics.cpuSource.isNotBlank()) " (${systemMetrics.cpuSource})" else "", style = MaterialTheme.typography.labelLarge)
+                        Text(systemMetrics.cpuPercent?.let { "$it%" } ?: "取得不可", style = MaterialTheme.typography.labelMedium)
+                    }
+                    LinearProgressIndicator(progress = { (systemMetrics.cpuPercent ?: 0) / 100f }, modifier = Modifier.fillMaxWidth())
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("GPU (Adreno)", style = MaterialTheme.typography.labelLarge)
+                        Text(
+                            buildString {
+                                append(systemMetrics.gpuPercent?.let { "$it%" } ?: "取得不可")
+                                systemMetrics.gpuClockMhz?.let { append(" · $it MHz") }
+                            },
+                            style = MaterialTheme.typography.labelMedium,
+                        )
+                    }
+                    LinearProgressIndicator(progress = { (systemMetrics.gpuPercent ?: 0) / 100f }, modifier = Modifier.fillMaxWidth())
+                    systemMetrics.temperatureCelsius?.let { temp ->
+                        Text(
+                            "温度: ${"%.1f".format(Locale.US, temp)} °C",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
         }
 
         // Engine & GitHub Self-Update Card

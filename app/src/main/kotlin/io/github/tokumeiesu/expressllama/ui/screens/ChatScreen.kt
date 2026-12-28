@@ -134,12 +134,15 @@ import io.github.tokumeiesu.expressllama.core.runtime.SdModelBundle
 import io.github.tokumeiesu.expressllama.core.runtime.ServerProps
 import io.github.tokumeiesu.expressllama.core.runtime.ServerState
 import io.github.tokumeiesu.expressllama.data.AppSettings
+import io.github.tokumeiesu.expressllama.data.SystemMetrics
 import io.github.tokumeiesu.expressllama.ui.MainViewModel
 import io.github.tokumeiesu.expressllama.ui.PendingFileAttachment
 import io.github.tokumeiesu.expressllama.ui.UiChatMessage
 import io.github.tokumeiesu.expressllama.ui.components.MarkdownText
 import io.github.tokumeiesu.expressllama.ui.formatBytes
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import androidx.compose.runtime.mutableIntStateOf
 import java.io.File
 import java.text.NumberFormat
 import java.util.Locale
@@ -156,6 +159,10 @@ fun ChatScreen(
     serverProps: ServerProps?,
     activeReasoningEffort: String?,
     telemetry: RuntimeTelemetry,
+    lastServerLogLine: String,
+    systemMetrics: SystemMetrics,
+    generatingConversationIds: Set<String>,
+    activeConversationId: String?,
     engineCapabilities: EngineCapabilities,
     messages: List<UiChatMessage>,
     expandedReasoningIds: Set<String>,
@@ -191,6 +198,7 @@ fun ChatScreen(
     var showPermissionMenu by remember { mutableStateOf(false) }
     var showContextSheet by remember { mutableStateOf(false) }
     var showToolsSheet by remember { mutableStateOf(false) }
+    var showMonitorSheet by remember { mutableStateOf(false) }
     var actionTargetMsg by remember { mutableStateOf<UiChatMessage?>(null) }
     var selectingTextMsg by remember { mutableStateOf<UiChatMessage?>(null) }
     var editingMsg by remember { mutableStateOf<UiChatMessage?>(null) }
@@ -199,7 +207,8 @@ fun ChatScreen(
     val clipboard = LocalClipboardManager.current
     val listState = rememberLazyListState()
     val activeModel = models.firstOrNull { it.id == activeModelId }
-    val isGenerating = messages.any { it.isStreaming }
+    val isGenerating = (activeConversationId != null && activeConversationId in generatingConversationIds) ||
+        messages.any { it.isStreaming }
     val density = LocalDensity.current
     val imeBottomPx = WindowInsets.ime.getBottom(density)
     val scope = rememberCoroutineScope()
@@ -280,6 +289,32 @@ fun ChatScreen(
                 else -> Spacer(Modifier.height(4.dp))
             }
             Spacer(Modifier.weight(1f))
+            // Live GPU / CPU / RAM compact pill (tappable for detailed resource monitor sheet).
+            Surface(
+                onClick = { showMonitorSheet = true },
+                shape = RoundedCornerShape(18.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            ) {
+                val cpuText = systemMetrics.cpuPercent?.let { "CPU $it%" }
+                val gpuText = systemMetrics.gpuPercent?.let { "GPU $it%" }
+                val ramText = if (systemMetrics.ramTotalBytes > 0L) {
+                    "RAM ${"%.1f".format(Locale.US, systemMetrics.ramUsedBytes / (1024.0 * 1024.0 * 1024.0))}G"
+                } else null
+                val summary = listOfNotNull(cpuText, gpuText, ramText).joinToString(" · ").ifBlank { "モニター" }
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    Icon(Icons.Rounded.Memory, null, Modifier.size(14.dp), tint = MaterialTheme.colorScheme.primary)
+                    Text(
+                        text = summary,
+                        style = MaterialTheme.typography.labelSmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
             if (planSteps.isNotEmpty()) {
                 val doneCount = planSteps.count { it.status == PlanStepStatus.DONE }
                 AssistChip(
@@ -445,6 +480,7 @@ fun ChatScreen(
                     ChatBubble(
                         msg = msg,
                         reasoningExpanded = expanded,
+                        lastServerLogLine = lastServerLogLine,
                         onToggleReasoning = { viewModel.toggleReasoning(msg.id, expanded) },
                         onLongPress = { actionTargetMsg = msg },
                     )
@@ -549,7 +585,7 @@ fun ChatScreen(
         val currentEffortLabel = activeReasoningEffort?.takeIf { it.isNotBlank() } ?: "auto"
         val ctxRatio = ContextManager.usageRatio(usedContextTokens, effectiveContextLimit).coerceIn(0f, 1f)
         val dotColor = when (serverState) {
-            is ServerState.Running -> MaterialTheme.colorScheme.secondary
+            is ServerState.Running -> Color(0xFF22C55E) // Bright green dot when model is loaded
             is ServerState.Starting -> MaterialTheme.colorScheme.tertiary
             is ServerState.Failed -> MaterialTheme.colorScheme.error
             ServerState.Stopped -> MaterialTheme.colorScheme.outline
@@ -801,13 +837,23 @@ fun ChatScreen(
     if (showToolsSheet) {
         ToolsAndSkillsSheet(
             disabledToolIds = settings.disabledToolIds,
+            smartToolSelection = settings.smartToolSelection,
             skills = skills,
+            onToggleSmartToolSelection = { viewModel.toggleSmartToolSelection(it) },
             onToggleTool = { id, on -> viewModel.toggleToolEnabled(id, on) },
             onToggleSkill = { name, on -> viewModel.toggleSkillEnabled(name, on) },
             onSaveSkill = { name, desc, body -> viewModel.saveCustomSkill(name, desc, body) },
             onDeleteSkill = { name -> viewModel.deleteCustomSkill(name) },
             onImportSkillFile = { skillPicker.launch(arrayOf("text/*", "application/octet-stream")) },
             onDismiss = { showToolsSheet = false },
+        )
+    }
+
+    if (showMonitorSheet) {
+        SystemMonitorSheet(
+            metrics = systemMetrics,
+            telemetry = telemetry,
+            onDismiss = { showMonitorSheet = false },
         )
     }
 
@@ -1207,6 +1253,7 @@ private fun ComposerPill(
 private fun ChatBubble(
     msg: UiChatMessage,
     reasoningExpanded: Boolean,
+    lastServerLogLine: String,
     onToggleReasoning: () -> Unit,
     onLongPress: () -> Unit,
 ) {
@@ -1310,7 +1357,35 @@ private fun ChatBubble(
                 }
 
                 if (msg.isStreaming && msg.text.isEmpty() && !msg.isThinkingInProgress && msg.toolCalls.isEmpty()) {
-                    LoadingIndicator(modifier = Modifier.size(28.dp))
+                    var waitSec by remember(msg.id) { mutableIntStateOf(0) }
+                    LaunchedEffect(msg.id) {
+                        while (true) {
+                            delay(1000)
+                            waitSec++
+                        }
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        LoadingIndicator(modifier = Modifier.size(22.dp))
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = if (waitSec >= 2) "プロンプト処理中・応答待機中… (${waitSec}秒)" else "応答を生成中…",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            if (waitSec >= 3 && lastServerLogLine.isNotBlank()) {
+                                Text(
+                                    text = lastServerLogLine,
+                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
                 } else if (msg.isUser) {
                     Text(text = msg.text, style = MaterialTheme.typography.bodyLarge, color = contentColor)
                 } else if (msg.text.isNotEmpty()) {

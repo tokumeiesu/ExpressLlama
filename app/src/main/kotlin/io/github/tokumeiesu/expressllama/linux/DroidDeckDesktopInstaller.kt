@@ -215,7 +215,7 @@ object DroidDeckDesktopInstaller {
         onPercent: (Int) -> Unit,
     ) {
         destRoot.mkdirs()
-        val canonicalRoot = destRoot.canonicalPath
+        val normalizedRoot = destRoot.toPath().toAbsolutePath().normalize()
         val totalBytes = archive.length().coerceAtLeast(1L)
         var lastPct = -1
         FileInputStream(archive).use { fis ->
@@ -226,10 +226,12 @@ object DroidDeckDesktopInstaller {
                     while (true) {
                         val entry = tar.nextEntry ?: break
                         val cleanName = entry.name.removePrefix("./").trimStart('/')
-                        if (cleanName.isEmpty() || cleanName.contains("..")) continue
-                        val outFile = File(destRoot, cleanName)
-                        val outCanonical = runCatching { outFile.canonicalPath }.getOrNull() ?: continue
-                        if (!outCanonical.startsWith(canonicalRoot)) continue
+                        if (cleanName.isEmpty()) continue
+                        // Validate lexically so valid rootfs symlinks (e.g. bin -> /usr/bin) do not
+                        // cause subsequent archive entries under bin/* to be silently skipped.
+                        val targetPath = normalizedRoot.resolve(cleanName).normalize()
+                        if (!targetPath.startsWith(normalizedRoot) || targetPath == normalizedRoot) continue
+                        val outFile = targetPath.toFile()
 
                         when {
                             entry.isDirectory -> {

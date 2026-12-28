@@ -55,6 +55,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.LinearWavyProgressIndicator
+import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
@@ -151,6 +152,9 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
     val serverState by viewModel.serverState.collectAsState()
     val serverProps by viewModel.serverProps.collectAsState()
     val telemetry by viewModel.telemetry.collectAsState()
+    val lastServerLogLine by viewModel.lastServerLogLine.collectAsState()
+    val systemMetrics by viewModel.systemMetrics.collectAsState()
+    val generatingConversationIds by viewModel.generatingConversationIds.collectAsState()
     val messages by viewModel.messages.collectAsState()
     val expandedReasoningIds by viewModel.expandedReasoningIds.collectAsState()
     val collapsedReasoningIds by viewModel.collapsedReasoningIds.collectAsState()
@@ -223,6 +227,7 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
                 selectedTab = selectedTab,
                 conversations = conversations,
                 activeConversationId = activeConversationId,
+                generatingConversationIds = generatingConversationIds,
                 hardware = hardware,
                 installedEngines = engines,
                 onCollapse = onCollapse,
@@ -343,6 +348,10 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
                                 serverProps = serverProps,
                                 activeReasoningEffort = settings.activeModelId?.let { settings.modelOverrides[it]?.reasoningEffort },
                                 telemetry = telemetry,
+                                lastServerLogLine = lastServerLogLine,
+                                systemMetrics = systemMetrics,
+                                generatingConversationIds = generatingConversationIds,
+                                activeConversationId = activeConversationId,
                                 engineCapabilities = capabilities,
                                 messages = messages,
                                 expandedReasoningIds = expandedReasoningIds,
@@ -408,6 +417,7 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
                                 settings = settings,
                                 models = models,
                                 hardware = hardware,
+                                systemMetrics = systemMetrics,
                                 installedEngines = engines,
                                 linuxStatus = linuxStatus,
                                 sdEngine = sdEngine,
@@ -502,6 +512,7 @@ private fun ExpressLlamaSidebarContent(
     selectedTab: Int,
     conversations: List<ConversationEntity>,
     activeConversationId: String?,
+    generatingConversationIds: Set<String>,
     hardware: HardwareProfile,
     installedEngines: List<InstalledEngine>,
     onCollapse: () -> Unit,
@@ -615,6 +626,7 @@ private fun ExpressLlamaSidebarContent(
             } else {
                 items(conversations, key = { it.id }) { conv ->
                     val isCurrent = conv.id == activeConversationId && selectedTab == 0
+                    val isConvGenerating = conv.id in generatingConversationIds
                     Surface(
                         shape = RoundedCornerShape(16.dp),
                         color = if (isCurrent) {
@@ -630,6 +642,10 @@ private fun ExpressLlamaSidebarContent(
                             modifier = Modifier.padding(start = 14.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
+                            if (isConvGenerating) {
+                                LoadingIndicator(modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(8.dp))
+                            }
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
                                     text = conv.title,

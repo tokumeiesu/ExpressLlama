@@ -67,6 +67,7 @@ data class AppSettings(
     val contextSettings: ContextSettings = ContextSettings(),
     val sleepIdleSeconds: Int = 0,
     val webSearchEnabled: Boolean = true,
+    val smartToolSelection: Boolean = true,
     val agentPermissionMode: AgentPermissionMode = AgentPermissionMode.AUTO,
     val disabledToolIds: Set<String> = emptySet(),
     val disabledSkillNames: Set<String> = emptySet(),
@@ -110,6 +111,7 @@ class AppSettingsStore @Inject constructor(
         val CONTEXT_SETTINGS = stringPreferencesKey("context_settings")
         val SLEEP_IDLE_SECONDS = intPreferencesKey("sleep_idle_seconds")
         val WEB_SEARCH_ENABLED = booleanPreferencesKey("web_search_enabled")
+        val SMART_TOOL_SELECTION = booleanPreferencesKey("smart_tool_selection")
         val AGENT_PERMISSION_MODE = stringPreferencesKey("agent_permission_mode")
         val DISABLED_TOOL_IDS = stringPreferencesKey("disabled_tool_ids")
         val DISABLED_SKILL_NAMES = stringPreferencesKey("disabled_skill_names")
@@ -162,6 +164,7 @@ class AppSettingsStore @Inject constructor(
             prefs[Keys.CONTEXT_SETTINGS] = json.encodeToString(next.contextSettings)
             prefs[Keys.SLEEP_IDLE_SECONDS] = next.sleepIdleSeconds.coerceIn(0, 3600)
             prefs[Keys.WEB_SEARCH_ENABLED] = next.webSearchEnabled
+            prefs[Keys.SMART_TOOL_SELECTION] = next.smartToolSelection
             prefs[Keys.AGENT_PERMISSION_MODE] = next.agentPermissionMode.name
             prefs[Keys.DISABLED_TOOL_IDS] = json.encodeToString(next.disabledToolIds)
             prefs[Keys.DISABLED_SKILL_NAMES] = json.encodeToString(next.disabledSkillNames)
@@ -210,6 +213,7 @@ class AppSettingsStore @Inject constructor(
         contextSettings = decode(p[Keys.CONTEXT_SETTINGS], ContextSettings()),
         sleepIdleSeconds = p[Keys.SLEEP_IDLE_SECONDS] ?: 0,
         webSearchEnabled = p[Keys.WEB_SEARCH_ENABLED] ?: true,
+        smartToolSelection = p[Keys.SMART_TOOL_SELECTION] ?: true,
         agentPermissionMode = p[Keys.AGENT_PERMISSION_MODE]
             ?.let { runCatching { AgentPermissionMode.valueOf(it) }.getOrNull() }
             ?: AgentPermissionMode.AUTO,

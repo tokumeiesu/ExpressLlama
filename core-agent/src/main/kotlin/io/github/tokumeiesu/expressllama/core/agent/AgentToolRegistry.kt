@@ -261,6 +261,97 @@ object AgentToolRegistry {
         true
     }
 
+    /**
+     * Intent-based tool selector so casual chat ("こんにちは") sends 0 tool schemas (~0 extra tokens)
+     * instead of dumping ~4,000 tokens of JSON schemas into every prompt (critical for MoE GEMV prefill speed).
+     */
+    fun selectToolsForMessage(
+        userText: String,
+        enabledTools: List<AgentToolDefinition>,
+        smartAutoSelect: Boolean = true,
+        conversationUsedTools: Boolean = false,
+    ): List<AgentToolDefinition> {
+        if (!smartAutoSelect || enabledTools.isEmpty()) return enabledTools
+        val q = userText.lowercase()
+        val categories = linkedSetOf<ToolCategory>()
+
+        val hasUrl = q.contains("http://") || q.contains("https://") || q.contains("www.")
+        if (hasUrl || matchesAny(
+                q,
+                "検索", "調べて", "調べ", "最新", "ニュース", "天気", "株価", "価格", "今日", "現在",
+                "web", "search", "google", "url", "ページ", "サイト", "ダウンロード", "download", "api", "http",
+            )
+        ) {
+            categories += ToolCategory.WEB
+        }
+        if (matchesAny(
+                q,
+                "ファイル", "フォルダ", "ディレクトリ", "保存", "読み込み", "読み込", "書き込", "編集", "削除",
+                "コピー", "移動", "リネーム", "検索して", "grep", ".txt", ".md", ".kt", ".py", ".js", ".json",
+                "file", "folder", "dir", "read ", "write ", "edit ", "delete ",
+            )
+        ) {
+            categories += ToolCategory.FILES
+        }
+        if (matchesAny(
+                q,
+                "コマンド", "シェル", "ターミナル", "linux", "ubuntu", "apt", "pip", "インストール", "パッケージ",
+                "プロセス", "実行", "bash", "shell", "command", "terminal", "install", "docker", "git ",
+                "python", "node ", "curl ", "wget ", "ls ", "cat ", "mkdir", "chmod",
+            )
+        ) {
+            categories += ToolCategory.COMMAND
+            categories += ToolCategory.FILES
+        }
+        if (matchesAny(
+                q,
+                "端末", "スペック", "cpu", "gpu", "ram", "メモリ残量", "空き容量", "ストレージ", "バッテリー", "電池",
+                "温度", "ipアドレス", "モデル情報", "エンジン", "トークン", "何時", "何日", "日付", "時刻", "曜日",
+                "今日の日付", "今何時", "date", "time", "system info", "hardware",
+            )
+        ) {
+            categories += ToolCategory.SYSTEM
+        }
+        if (matchesAny(q, "計画", "タスク", "手順", "目標", "ゴール", "plan", "goal", "todo")) {
+            categories += ToolCategory.PLANNING
+        }
+        if (matchesAny(q, "記憶", "覚えて", "覚えといて", "メモ", "思い出", "remember", "memory")) {
+            categories += ToolCategory.MEMORY
+        }
+        if (matchesAny(q, "サブエージェント", "分担", "並列", "subagent", "delegate")) {
+            categories += ToolCategory.SUBAGENT
+        }
+        if (matchesAny(q, "スケジュール", "リマインド", "予約", "定期", "タイマー", "分後", "時間後", "schedule", "remind", "cron")) {
+            categories += ToolCategory.SCHEDULE
+        }
+        if (matchesAny(q, "質問して", "確認して", "選択肢", "ask me", "ask_user")) {
+            categories += ToolCategory.INTERACTION
+        }
+        if (matchesAny(q, "スキル", "skill", "mcp")) {
+            categories += ToolCategory.SKILLS
+        }
+        if (matchesAny(
+                q,
+                "画像", "イラスト", "絵を", "写真", "生成して", "描いて", "描画", "ビジュアル",
+                "image", "draw", "paint", "picture", "photo", "illustration", "diffusion", "stable diffusion",
+            )
+        ) {
+            categories += ToolCategory.MEDIA
+        }
+
+        if (categories.isEmpty()) {
+            return if (conversationUsedTools) {
+                enabledTools.filter { it.category in setOf(ToolCategory.FILES, ToolCategory.COMMAND, ToolCategory.WEB, ToolCategory.SYSTEM) }.take(8)
+            } else {
+                emptyList()
+            }
+        }
+        return enabledTools.filter { it.category in categories }
+    }
+
+    private fun matchesAny(text: String, vararg keywords: String): Boolean =
+        keywords.any { text.contains(it) }
+
     private fun tool(
         id: String,
         displayName: String,
