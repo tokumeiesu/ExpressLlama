@@ -125,6 +125,49 @@ class MemoryTieringAndCapabilitiesTest {
     }
 
     @Test
+    fun extraLibDirs_appendedForOpenClAndSkippedForCleanHexagon() {
+        val hw = sm8750p.copy(
+            extraLibDirs = listOf("/vendor/lib64"),
+            hexagonRequiresCleanEnv = true,
+        )
+        val openClModel = ModelAsset(
+            id = "ocl1",
+            displayName = "UD Model",
+            repoId = "org/ud",
+            primaryFilePath = "/models/ud.gguf",
+            totalSizeBytes = 4L * 1024 * 1024 * 1024,
+            quantLabel = "UD-Q4_K_XL",
+            quantKind = GgufQuantKind.UD_MIXED,
+        )
+        val oclCfg = AutoAcceleratorSelector.resolve(
+            hardware = hw,
+            model = openClModel,
+            engineNativeLibDir = "/data/app/engine/lib/arm64",
+            installedVariant = EngineVariant.SNAPDRAGON,
+        )
+        assertEquals(BackendType.OPENCL_ADRENO, oclCfg.backend)
+        assertEquals("/data/app/engine/lib/arm64:/vendor/lib64", oclCfg.env["LD_LIBRARY_PATH"])
+
+        val htpModel = ModelAsset(
+            id = "htp1",
+            displayName = "Q4_0 Model",
+            repoId = "org/q4",
+            primaryFilePath = "/models/q4.gguf",
+            totalSizeBytes = 2L * 1024 * 1024 * 1024,
+            quantLabel = "Q4_0",
+            quantKind = GgufQuantKind.Q4_0,
+        )
+        val htpCfg = AutoAcceleratorSelector.resolve(
+            hardware = hw,
+            model = htpModel,
+            engineNativeLibDir = "/data/app/engine/lib/arm64",
+            installedVariant = EngineVariant.SNAPDRAGON,
+        )
+        assertEquals(BackendType.HEXAGON_HTP, htpCfg.backend)
+        assertEquals("/data/app/engine/lib/arm64", htpCfg.env["LD_LIBRARY_PATH"])
+    }
+
+    @Test
     fun ggufHeaderReader_parsesExpertCountForMoeModels() {
         val buf = ByteBuffer.allocate(512).order(ByteOrder.LITTLE_ENDIAN)
         buf.putInt(0x46554747)

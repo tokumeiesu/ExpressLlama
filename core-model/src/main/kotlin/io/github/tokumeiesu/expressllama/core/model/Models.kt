@@ -457,6 +457,11 @@ data class HardwareProfile(
     val openClProbeOk: Boolean = false,
     val vulkanProbeOk: Boolean = false,
     val vulkanCoopmatDisabled: Boolean = false,
+    /** Vendor/system library dirs dynamically discovered when a plugin hits missing DT_NEEDED libraries. */
+    val extraLibDirs: List<String> = emptyList(),
+    /** True when Hexagon NPU succeeded without vendor library dirs on LD_LIBRARY_PATH (per llama.cpp#27677). */
+    val hexagonRequiresCleanEnv: Boolean = false,
+    val linkerProbeSummary: String = "",
 ) {
     val isSnapdragon: Boolean
         get() = socManufacturer.contains("qualcomm", ignoreCase = true) ||
@@ -560,6 +565,8 @@ data class ModelLaunchOverrides(
     val draftMaxTokens: Int = 0, // 0 = auto
     val maxTokens: Int = 0, // 0 = use global default
     val temperature: Float? = null, // null = use global default
+    /** Per-model reasoning/thinking effort level reported by llama-server /props (null = template default). */
+    val reasoningEffort: String? = null,
     val kvCacheTypeK: String? = null,
     val kvCacheTypeV: String? = null,
     val htpSessionCount: Int = 0, // 0 = auto

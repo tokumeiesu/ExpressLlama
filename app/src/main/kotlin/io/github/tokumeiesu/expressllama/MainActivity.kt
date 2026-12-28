@@ -146,6 +146,7 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
     val conversations by viewModel.conversations.collectAsState()
     val activeConversationId by viewModel.activeConversationId.collectAsState()
     val serverState by viewModel.serverState.collectAsState()
+    val serverProps by viewModel.serverProps.collectAsState()
     val telemetry by viewModel.telemetry.collectAsState()
     val messages by viewModel.messages.collectAsState()
     val pendingAttachment by viewModel.pendingAttachmentDataUrl.collectAsState()
@@ -314,6 +315,8 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
                                 models = models,
                                 activeModelId = settings.activeModelId,
                                 serverState = serverState,
+                                serverProps = serverProps,
+                                activeReasoningEffort = settings.activeModelId?.let { settings.modelOverrides[it]?.reasoningEffort },
                                 telemetry = telemetry,
                                 engineCapabilities = capabilities,
                                 messages = messages,

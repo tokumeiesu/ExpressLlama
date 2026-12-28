@@ -141,6 +141,7 @@ class MainViewModel @Inject constructor(
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     val serverState: StateFlow<ServerState> = processManager.state
+    val serverProps = processManager.serverProps
     val telemetry: StateFlow<RuntimeTelemetry> = processManager.telemetry
     val engineCapabilities: StateFlow<EngineCapabilities> = processManager.capabilities
     val downloads: StateFlow<List<DownloadTaskState>> = downloadManager.tasks
@@ -285,10 +286,13 @@ class MainViewModel @Inject constructor(
             _installedEngines.value = engines
             val maxBuild = engines.maxOfOrNull { it.llamaBuild } ?: 0
             val currentSettings = settingsStore.settingsFlow.first()
-            if (maxBuild > currentSettings.lastSeenEngineBuild && maxBuild > 0) {
+            val engineUpgraded = maxBuild > currentSettings.lastSeenEngineBuild && maxBuild > 0
+            val appUpgraded = BuildConfig.VERSION_CODE > currentSettings.lastSeenAppVersionCode
+            if (engineUpgraded || appUpgraded) {
                 settingsStore.update {
                     it.copy(
-                        lastSeenEngineBuild = maxBuild,
+                        lastSeenEngineBuild = if (engineUpgraded) maxBuild else it.lastSeenEngineBuild,
+                        lastSeenAppVersionCode = BuildConfig.VERSION_CODE,
                         failureHistory = emptyList(),
                     )
                 }
@@ -440,7 +444,7 @@ class MainViewModel @Inject constructor(
                     forceDisableCompanions = forceDisableCompanions,
                 )
                 EngineForegroundService.start(context, "${model.displayName} (${cfg.badgeLabel})")
-                val ok = processManager.start(engine, cfg, localPort)
+                val ok = processManager.start(engine, cfg, localPort, apiKey = currentApiKey(s))
                 if (ok) {
                     _statusMessage.value = "${model.displayName} を準備しました (${cfg.badgeLabel})"
                     return@launch
@@ -448,6 +452,19 @@ class MainViewModel @Inject constructor(
 
                 val failState = serverState.value as? ServerState.Failed
                 val kind = failState?.failureKind ?: FailureKind.UNKNOWN
+
+                // If a dynamic library was missing at execve time, re-probe once to refresh extraLibDirs without poisoning failureHistory.
+                if (kind == FailureKind.LINKER_ERROR) {
+                    if (attempt == 0) {
+                        val base = hardwareDetector.detectBaseProfile()
+                        _hardware.value = processManager.silentProbe(engine, base)
+                        if (_hardware.value.extraLibDirs.isNotEmpty()) {
+                            continue
+                        }
+                    }
+                    EngineForegroundService.stop(context)
+                    return@launch
+                }
 
                 // Never downgrade backend or poison failureHistory for file/shard/flag errors.
                 if (kind == FailureKind.MISSING_FILE_OR_SHARD || kind == FailureKind.INVALID_FLAG) {
@@ -691,10 +708,15 @@ class MainViewModel @Inject constructor(
 
             val curSettings = settings.value
             val perModel = activeModel?.id?.let { curSettings.modelOverrides[it] }
+            val props = serverProps.value
             val modelCap = maxTokensLimitFor(activeModel)
             val effectiveTemp = (perModel?.temperature ?: curSettings.temperature).toDouble()
             val effectiveMaxTokens = (perModel?.maxTokens?.takeIf { it > 0 } ?: curSettings.maxTokens)
                 .coerceIn(64, modelCap)
+            val effectiveEffort = perModel?.reasoningEffort?.takeIf { effort ->
+                val allowed = props?.selectableEffortLevels.orEmpty()
+                allowed.isEmpty() || effort.equals("auto", ignoreCase = true) || effort in allowed
+            }
 
             sseClient.streamChat(
                 port = running.port,
@@ -702,6 +724,8 @@ class MainViewModel @Inject constructor(
                 messages = history,
                 temperature = effectiveTemp,
                 maxTokens = effectiveMaxTokens,
+                reasoningEffort = effectiveEffort,
+                hasEffortLevels = props?.reasoningEffortLevels?.isNotEmpty() == true,
             )
                 .catch { e ->
                     val errText = rawContent.ifBlank { "応答エラー: ${e.message}" }
@@ -1032,6 +1056,11 @@ class MainViewModel @Inject constructor(
 
     // ---- Settings & optional manual overrides ----
 
+    fun setModelReasoningEffort(modelId: String, effort: String?) {
+        val current = settings.value.modelOverrides[modelId] ?: ModelLaunchOverrides()
+        saveModelOverride(modelId, current.copy(reasoningEffort = effort?.takeIf { it.isNotBlank() && it != "auto" }))
+    }
+
     fun saveModelOverride(modelId: String, overrides: ModelLaunchOverrides) {
         viewModelScope.launch {
             settingsStore.update { s ->
@@ -1085,10 +1114,11 @@ class MainViewModel @Inject constructor(
             appendLine("GPU: ${hw.gpuVendor} / ${hw.gpuName}")
             appendLine("RAM: total=${formatBytes(hw.totalRamBytes)} avail=${formatBytes(hw.availableRamBytes)} cores=${hw.cpuCores}")
             appendLine("Probe: HTP=${hw.hexagonProbeOk}(${hw.htpArch ?: "-"}) OpenCL=${hw.openClProbeOk} Vulkan=${hw.vulkanProbeOk} coopmatDisabled=${hw.vulkanCoopmatDisabled}")
+            appendLine("Linker: summary=${hw.linkerProbeSummary.ifBlank { "-" }} extraLibDirs=${hw.extraLibDirs.joinToString(",")} hexCleanEnv=${hw.hexagonRequiresCleanEnv}")
             val probeOut = processManager.lastProbeOutput.value
             if (probeOut.isNotBlank()) {
                 appendLine("--- --list-devices probe output ---")
-                appendLine(probeOut.take(1500))
+                appendLine(probeOut.take(2200))
             }
             appendLine("Installed Engines:")
             if (engs.isEmpty()) {
@@ -1100,6 +1130,9 @@ class MainViewModel @Inject constructor(
             }
             val caps = engineCapabilities.value
             appendLine("Engine Capabilities: probed=${caps.isProbed} (flags=${caps.supportedFlags.size}) specTypes=${caps.speculativeTypes.joinToString(",")} fit=${caps.supportsFit} moeCacheFit=${caps.supportsMoeCacheFit} lazy=${caps.supportsLazyMode} lora=${caps.supportsLora} loraScaled=${caps.supportsLoraScaled} cvec=${caps.supportsControlVector} mmproj=${caps.supportsMmproj} spec=${caps.supportsSpecType} vocoder=${caps.supportsVocoder}")
+            serverProps.value?.let { p ->
+                appendLine("Server Props: effortLevels=${p.reasoningEffortLevels.joinToString(",")} enableThinking=${p.supportsEnableThinking} tools=${p.supportsTools} vision=${p.supportsVision} slotCtx=${p.slotContextSize}")
+            }
             appendLine("Shared Models Dir: ${s.modelsDir} (allFilesAccess=${hasAllFilesAccess()})")
             appendLine("Models Found: ${_models.value.size}")
             _models.value.firstOrNull { it.id == s.activeModelId }?.let { am ->

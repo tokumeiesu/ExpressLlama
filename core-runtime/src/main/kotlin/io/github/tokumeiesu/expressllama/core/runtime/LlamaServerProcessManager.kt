@@ -9,13 +9,22 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.BufferedReader
+import java.io.File
 import java.io.InputStreamReader
 import java.util.concurrent.TimeUnit
 
 enum class FailureKind {
+    LINKER_ERROR,
     MISSING_FILE_OR_SHARD,
     INVALID_FLAG,
     COMPANION_OR_SPEC,
@@ -24,10 +33,114 @@ enum class FailureKind {
     UNKNOWN,
 }
 
+/**
+ * Generically parses Android bionic linker errors (`library "<name>" not found`) and discovers
+ * which standard vendor/system library directories provide those libraries at runtime.
+ * Avoids hardcoding specific vendor library names so future llama.cpp backends self-heal too.
+ */
+object DynamicLinkerResolver {
+    val STANDARD_VENDOR_LIB_DIRS = listOf(
+        "/vendor/lib64",
+        "/system/vendor/lib64",
+        "/odm/lib64",
+        "/vendor/lib64/egl",
+        "/system/lib64",
+    )
+
+    private val MISSING_LIB_REGEX = Regex("""library\s+"([^"]+)"\s+not found""", RegexOption.IGNORE_CASE)
+
+    fun isLinkerFailure(text: String): Boolean =
+        text.contains("CANNOT LINK EXECUTABLE", ignoreCase = true) ||
+            MISSING_LIB_REGEX.containsMatchIn(text) ||
+            text.contains("dlopen failed", ignoreCase = true)
+
+    fun parseMissingLibraries(output: String): List<String> =
+        MISSING_LIB_REGEX.findAll(output)
+            .map { it.groupValues[1].trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .toList()
+
+    fun resolveVendorDirsFor(
+        missingLibs: List<String>,
+        searchDirs: List<String> = STANDARD_VENDOR_LIB_DIRS,
+        fileExists: (String) -> Boolean = { File(it).isFile },
+    ): List<String> {
+        val found = linkedSetOf<String>()
+        for (lib in missingLibs) {
+            for (dir in searchDirs) {
+                val candidate = "${dir.trimEnd('/')}/$lib"
+                if (fileExists(candidate)) {
+                    found += dir
+                    break
+                }
+            }
+        }
+        return found.toList()
+    }
+}
+
+/**
+ * Live model/template capabilities reported by llama-server's GET /props endpoint.
+ */
+data class ServerProps(
+    val reasoningEffortLevels: List<String> = emptyList(),
+    val supportsReasoningEffort: Boolean = false,
+    val supportsEnableThinking: Boolean = false,
+    val supportsTools: Boolean = false,
+    val supportsVision: Boolean = false,
+    val supportsAudio: Boolean = false,
+    val slotContextSize: Int = 0,
+    val isSleeping: Boolean = false,
+) {
+    /** Choices offered to the user in the chat composer thinking-effort pill. */
+    val selectableEffortLevels: List<String>
+        get() = when {
+            reasoningEffortLevels.isNotEmpty() -> reasoningEffortLevels
+            supportsEnableThinking -> listOf("off", "on")
+            else -> emptyList()
+        }
+
+    companion object {
+        private val json = Json { ignoreUnknownKeys = true; isLenient = true }
+
+        fun parseJson(raw: String): ServerProps? = runCatching {
+            val root = json.parseToJsonElement(raw).jsonObject
+            val caps = root["chat_template_caps"]?.jsonObject
+            val levels = caps?.get("reasoning_effort_levels")?.jsonArray
+                ?.mapNotNull { it.jsonPrimitive.contentOrNull?.trim() }
+                ?.filter { it.isNotEmpty() }
+                .orEmpty()
+            val supportsEffort = caps?.get("supports_reasoning_effort")?.jsonPrimitive?.booleanOrNull ?: levels.isNotEmpty()
+            val supportsTools = caps?.get("supports_tools")?.jsonPrimitive?.booleanOrNull ?: false
+            val template = root["chat_template"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            val supportsEnableThinking = template.contains("enable_thinking", ignoreCase = true)
+            val modalities = root["modalities"]?.jsonObject
+            val vision = modalities?.get("vision")?.jsonPrimitive?.booleanOrNull ?: false
+            val audio = modalities?.get("audio")?.jsonPrimitive?.booleanOrNull ?: false
+            val nCtx = root["default_generation_settings"]?.jsonObject
+                ?.get("n_ctx")?.jsonPrimitive?.intOrNull ?: 0
+            val sleeping = root["is_sleeping"]?.jsonPrimitive?.booleanOrNull ?: false
+
+            ServerProps(
+                reasoningEffortLevels = levels,
+                supportsReasoningEffort = supportsEffort,
+                supportsEnableThinking = supportsEnableThinking,
+                supportsTools = supportsTools,
+                supportsVision = vision,
+                supportsAudio = audio,
+                slotContextSize = nCtx,
+                isSleeping = sleeping,
+            )
+        }.getOrNull()
+    }
+}
+
 object FailureClassifier {
     fun classify(logs: List<String>): FailureKind {
         val text = logs.joinToString("\n").lowercase()
         return when {
+            DynamicLinkerResolver.isLinkerFailure(text) -> FailureKind.LINKER_ERROR
             text.contains("failed to open") && text.contains(".gguf") ||
                 text.contains("no such file") ||
                 text.contains("missing split") ||
@@ -71,13 +184,14 @@ object FailureClassifier {
     fun extractConciseError(logs: List<String>): String? {
         val errorLines = logs.filter { line ->
             val l = line.lowercase()
-            l.contains("error") || l.contains("err ") || l.contains("failed") ||
+            l.contains("cannot link executable") || l.contains("not found") ||
+                l.contains("error") || l.contains("err ") || l.contains("failed") ||
                 l.contains("exception") || l.contains("abort") || l.contains("cannot ") ||
                 l.contains("invalid argument") || l.contains("no such file") ||
                 l.contains("0x80000414") || l.contains("vk_error") || l.contains("out of memory")
         }
-        return errorLines.lastOrNull()?.trim()?.take(220)
-            ?: logs.lastOrNull { it.isNotBlank() }?.trim()?.take(220)
+        return errorLines.lastOrNull()?.trim()?.take(240)
+            ?: logs.lastOrNull { it.isNotBlank() }?.trim()?.take(240)
     }
 }
 
@@ -120,6 +234,9 @@ class LlamaServerProcessManager(
     private val _capabilities = MutableStateFlow(EngineCapabilities.DEFAULT)
     val capabilities: StateFlow<EngineCapabilities> = _capabilities.asStateFlow()
 
+    private val _serverProps = MutableStateFlow<ServerProps?>(null)
+    val serverProps: StateFlow<ServerProps?> = _serverProps.asStateFlow()
+
     private val _lastProbeOutput = MutableStateFlow("")
     val lastProbeOutput: StateFlow<String> = _lastProbeOutput.asStateFlow()
 
@@ -142,16 +259,46 @@ class LlamaServerProcessManager(
         )
     }
 
+    internal data class ParsedDeviceProbe(
+        val linkFailed: Boolean,
+        val hasHtp: Boolean,
+        val hasOpenCl: Boolean,
+        val hasVulkan: Boolean,
+        val htpArch: String?,
+        val hexFailed: Boolean,
+    )
+
+    internal fun parseDeviceProbeOutput(out: String, fallbackArch: String?): ParsedDeviceProbe {
+        val linkFailed = DynamicLinkerResolver.isLinkerFailure(out)
+        val hasHtp = !linkFailed && (
+            Regex("""\bHTP\d+""", RegexOption.IGNORE_CASE).containsMatchIn(out) ||
+                Regex("""\bHexagon\b""", RegexOption.IGNORE_CASE).containsMatchIn(out)
+            )
+        val hasOpenCl = !linkFailed && (
+            Regex("""\bGPUOpenCL\b""").containsMatchIn(out) ||
+                Regex("""ggml_opencl:\s*device:""", RegexOption.IGNORE_CASE).containsMatchIn(out)
+            )
+        val hasVulkan = !linkFailed && Regex("""\bVulkan\d+\b""").containsMatchIn(out)
+        val arch = Regex("""Hexagon Arch version (v\d+)""", RegexOption.IGNORE_CASE)
+            .find(out)?.groupValues?.get(1) ?: fallbackArch
+        val hexFailed = out.contains("0x80000414") ||
+            out.contains("failed to open session", ignoreCase = true) ||
+            out.contains("failed to load libcdsprpc", ignoreCase = true) ||
+            out.contains("error 0x72", ignoreCase = true)
+        return ParsedDeviceProbe(linkFailed, hasHtp, hasOpenCl, hasVulkan, arch, hexFailed)
+    }
+
     /**
-     * Silently runs `--list-devices` and `--help` on the installed engine plugin APK to discover
-     * backend availability and supported CLI flags (e.g. --lora, --control-vector, --mmproj, --fit, future flags)
-     * without showing a terminal or requiring a manual benchmark button.
+     * Dual-pass silent probe:
+     * 1) Runs with clean LD_LIBRARY_PATH (engine nativeLibDir only) to preserve Hexagon FastRPC HAL fallback (llama.cpp#27677).
+     * 2) If bionic reports missing DT_NEEDED libraries (e.g. libOpenCL.so on Android 16/17), dynamically discovers
+     *    the vendor/system library directories that provide them and re-probes cleanly without hardcoding library names.
      */
     suspend fun silentProbe(engine: InstalledEngine, baseProfile: HardwareProfile): HardwareProfile =
         withContext(Dispatchers.IO) {
-            val envMap = buildMap {
-                // Avoid adding /vendor/lib64 to LD_LIBRARY_PATH (breaks Hexagon on Android per llama.cpp#27677).
-                put("LD_LIBRARY_PATH", engine.nativeLibDir)
+            fun makeEnv(extraDirs: List<String>): Map<String, String> = buildMap {
+                val dirs = (listOf(engine.nativeLibDir) + extraDirs).distinct()
+                put("LD_LIBRARY_PATH", dirs.joinToString(":"))
                 if (engine.availableHtpArches.isNotEmpty()) {
                     put("ADSP_LIBRARY_PATH", engine.nativeLibDir)
                     put("GGML_HEXAGON_LIBHTP_DIR", engine.nativeLibDir)
@@ -159,7 +306,7 @@ class LlamaServerProcessManager(
                 }
             }
 
-            fun runQuick(vararg args: String): String = runCatching {
+            fun runQuick(envMap: Map<String, String>, vararg args: String): String = runCatching {
                 val pb = ProcessBuilder(listOf(engine.serverBinary.absolutePath) + args)
                 pb.redirectErrorStream(true)
                 pb.environment().putAll(envMap)
@@ -184,12 +331,65 @@ class LlamaServerProcessManager(
             }.getOrElse { "[probe error: ${it.message}]" }
 
             runCatching {
-                val helpOut = runQuick("--help")
-                if (helpOut.isNotBlank() && !helpOut.startsWith("[probe error")) {
-                    val parsed = EngineCapabilities.parseHelpOutput(helpOut, engine.llamaBuild)
+                val cleanEnv = makeEnv(emptyList())
+                var probeOut = runQuick(cleanEnv, "--list-devices")
+                var parsedClean = parseDeviceProbeOutput(probeOut, baseProfile.htpArch)
+                var chosenEnv = cleanEnv
+                var extraLibDirs = emptyList<String>()
+                var summary = "clean"
+                val combinedLog = StringBuilder("[clean]\n").appendLine(probeOut.trim().take(1800))
+
+                var parsedFinal = parsedClean
+
+                if (parsedClean.linkFailed) {
+                    val missing = DynamicLinkerResolver.parseMissingLibraries(probeOut)
+                    val resolvedDirs = DynamicLinkerResolver.resolveVendorDirsFor(missing)
+                    val fallbackDirs = if (resolvedDirs.isNotEmpty()) {
+                        resolvedDirs
+                    } else {
+                        DynamicLinkerResolver.STANDARD_VENDOR_LIB_DIRS.filter { File(it).isDirectory }
+                    }
+                    if (fallbackDirs.isNotEmpty()) {
+                        val vendorEnv = makeEnv(fallbackDirs)
+                        val retryOut = runQuick(vendorEnv, "--list-devices")
+                        val parsedRetry = parseDeviceProbeOutput(retryOut, baseProfile.htpArch)
+                        combinedLog.appendLine("\n[vendor:${fallbackDirs.joinToString(",")}]")
+                        combinedLog.appendLine(retryOut.trim().take(1800))
+                        extraLibDirs = fallbackDirs
+                        chosenEnv = vendorEnv
+                        parsedFinal = parsedRetry
+                        summary = "missing=${missing.joinToString(",")} -> added=${fallbackDirs.joinToString(",")}"
+                    }
+                } else if (!parsedClean.hasOpenCl && baseProfile.isSnapdragon) {
+                    // Some Snapdragon builds softly skip OpenCL when vendor libOpenCL.so is unreachable.
+                    val openClDirs = DynamicLinkerResolver.resolveVendorDirsFor(listOf("libOpenCL.so"))
+                    if (openClDirs.isNotEmpty()) {
+                        val vendorEnv = makeEnv(openClDirs)
+                        val retryOut = runQuick(vendorEnv, "--list-devices")
+                        val parsedRetry = parseDeviceProbeOutput(retryOut, baseProfile.htpArch)
+                        if (parsedRetry.hasOpenCl) {
+                            combinedLog.appendLine("\n[opencl-vendor:${openClDirs.joinToString(",")}]")
+                            combinedLog.appendLine(retryOut.trim().take(1200))
+                            extraLibDirs = openClDirs
+                            parsedFinal = parsedClean.copy(
+                                hasOpenCl = true,
+                                hasHtp = parsedClean.hasHtp || parsedRetry.hasHtp,
+                                hexFailed = if (parsedClean.hasHtp) parsedClean.hexFailed else parsedRetry.hexFailed,
+                            )
+                            summary = "clean(HTP=${parsedClean.hasHtp})+vendor(OpenCL=true)"
+                        }
+                    }
+                }
+
+                _lastProbeOutput.value = combinedLog.toString().trim().take(4000)
+
+                // Run --help using the working linker environment so EngineCapabilities always populates!
+                val helpOut = runQuick(chosenEnv, "--help")
+                if (helpOut.isNotBlank() && !helpOut.startsWith("[probe error") && !DynamicLinkerResolver.isLinkerFailure(helpOut)) {
+                    val parsedHelp = EngineCapabilities.parseHelpOutput(helpOut, engine.llamaBuild)
                     val cur = _capabilities.value
-                    val mergedFlags = parsed.supportedFlags + cur.supportedFlags
-                    val mergedSpecs = (parsed.speculativeTypes + cur.speculativeTypes).distinct()
+                    val mergedFlags = parsedHelp.supportedFlags + cur.supportedFlags
+                    val mergedSpecs = (parsedHelp.speculativeTypes + cur.speculativeTypes).distinct()
                     _capabilities.value = EngineCapabilities(
                         supportedFlags = mergedFlags,
                         speculativeTypes = mergedSpecs,
@@ -198,22 +398,17 @@ class LlamaServerProcessManager(
                     )
                 }
 
-                val out = runQuick("--list-devices")
-                _lastProbeOutput.value = out.trim().take(4000)
-                val hasHtp = out.contains("HTP0", ignoreCase = true) || out.contains("Hexagon", ignoreCase = true)
-                val hasOpenCl = out.contains("GPUOpenCL", ignoreCase = true) || out.contains("OpenCL", ignoreCase = true)
-                val hasVulkan = out.contains("Vulkan0", ignoreCase = true)
-                val arch = Regex("""Hexagon Arch version (v\d+)""", RegexOption.IGNORE_CASE)
-                    .find(out)?.groupValues?.get(1) ?: baseProfile.htpArch
-                val hexFailed = out.contains("0x80000414") ||
-                    out.contains("failed to open session", ignoreCase = true) ||
-                    out.contains("failed to load libcdsprpc", ignoreCase = true)
-
+                val htpCleanOk = parsedClean.hasHtp && !parsedClean.hexFailed
+                val htpFinalOk = htpCleanOk || (parsedFinal.hasHtp && !parsedFinal.hexFailed)
                 baseProfile.copy(
-                    htpArch = arch,
-                    hexagonProbeOk = hasHtp && !hexFailed,
-                    openClProbeOk = hasOpenCl,
-                    vulkanProbeOk = hasVulkan && (baseProfile.isMaliOrNonQualcommGpu || !out.contains("VK_ERROR")),
+                    htpArch = parsedFinal.htpArch ?: parsedClean.htpArch ?: baseProfile.htpArch,
+                    hexagonProbeOk = htpFinalOk,
+                    openClProbeOk = parsedFinal.hasOpenCl,
+                    vulkanProbeOk = (parsedFinal.hasVulkan || parsedClean.hasVulkan) &&
+                        (baseProfile.isMaliOrNonQualcommGpu || !probeOut.contains("VK_ERROR")),
+                    extraLibDirs = extraLibDirs,
+                    hexagonRequiresCleanEnv = htpCleanOk && extraLibDirs.isNotEmpty(),
+                    linkerProbeSummary = summary,
                 )
             }.getOrDefault(baseProfile)
         }
@@ -222,11 +417,13 @@ class LlamaServerProcessManager(
         engine: InstalledEngine,
         config: ResolvedLaunchConfig,
         port: Int,
-        timeoutMs: Long = 90_000L,
+        apiKey: String? = null,
+        timeoutMs: Long = 120_000L,
     ): Boolean = withContext(Dispatchers.IO) {
         stop()
         logRing.clear()
         _telemetry.value = RuntimeTelemetry()
+        _serverProps.value = null
         _state.value = ServerState.Starting(config.badgeLabel, config.reasonSummary)
 
         val cmd = listOf(engine.serverBinary.absolutePath) + config.cliArgs
@@ -287,6 +484,7 @@ class LlamaServerProcessManager(
                 httpClient.newCall(Request.Builder().url(healthUrl).build()).execute().use { it.isSuccessful }
             }.getOrDefault(false)
             if (ready) {
+                _serverProps.value = fetchServerProps(port, apiKey)
                 _state.value = ServerState.Running(port, config, _telemetry.value.detectedHtpArch)
                 return@withContext true
             }
@@ -307,6 +505,19 @@ class LlamaServerProcessManager(
         false
     }
 
+    suspend fun fetchServerProps(port: Int, apiKey: String? = null): ServerProps? = withContext(Dispatchers.IO) {
+        runCatching {
+            val req = Request.Builder()
+                .url("http://127.0.0.1:$port/props")
+                .apply { if (!apiKey.isNullOrBlank()) header("Authorization", "Bearer $apiKey") }
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                ServerProps.parseJson(resp.body?.string().orEmpty())
+            }
+        }.getOrNull()
+    }
+
     fun stop() {
         process?.let { proc ->
             if (proc.isAlive) {
@@ -317,6 +528,7 @@ class LlamaServerProcessManager(
             }
         }
         process = null
+        _serverProps.value = null
         _state.value = ServerState.Stopped
     }
 

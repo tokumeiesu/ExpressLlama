@@ -83,10 +83,14 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.rounded.AttachFile
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.EditNote
+import androidx.compose.material.icons.rounded.Lightbulb
 import androidx.compose.material.icons.rounded.Menu
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -94,6 +98,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import io.github.tokumeiesu.expressllama.core.model.EngineCapabilities
+import io.github.tokumeiesu.expressllama.core.runtime.ServerProps
 import io.github.tokumeiesu.expressllama.ui.PendingFileAttachment
 import kotlinx.coroutines.launch
 
@@ -102,6 +107,8 @@ fun ChatScreen(
     models: List<ModelAsset>,
     activeModelId: String?,
     serverState: ServerState,
+    serverProps: ServerProps?,
+    activeReasoningEffort: String?,
     telemetry: RuntimeTelemetry,
     engineCapabilities: EngineCapabilities,
     messages: List<UiChatMessage>,
@@ -116,6 +123,7 @@ fun ChatScreen(
     var showModelPicker by remember { mutableStateOf(false) }
     var showAttachSheet by remember { mutableStateOf(false) }
     var showErrorSheet by remember { mutableStateOf(false) }
+    var showEffortMenu by remember { mutableStateOf(false) }
     @Suppress("DEPRECATION")
     val clipboard = LocalClipboardManager.current
     val listState = rememberLazyListState()
@@ -376,7 +384,12 @@ fun ChatScreen(
             }
         }
 
-        // Floating pill input bar matching screenshots 1 & 4 (no bottom nav bar below it).
+        val effortLevels = serverProps?.selectableEffortLevels.orEmpty()
+        val showEffortControl = activeModel != null && effortLevels.isNotEmpty()
+        val currentEffortLabel = activeReasoningEffort?.takeIf { it in effortLevels } ?: "auto"
+
+        // Floating pill input bar (keeps single-row look when no effort selector applies;
+        // switches to a crisp composer layout with + and reasoning-effort pill like screenshot 2).
         Surface(
             shape = RoundedCornerShape(30.dp),
             color = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -385,47 +398,162 @@ fun ChatScreen(
                 .fillMaxWidth()
                 .padding(horizontal = 12.dp, vertical = 10.dp),
         ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.Bottom,
-            ) {
-                IconButton(onClick = { showAttachSheet = true }) {
-                    Icon(Icons.Rounded.Add, contentDescription = "ファイルを追加")
-                }
-                TextField(
-                    value = input,
-                    onValueChange = { input = it },
-                    placeholder = { Text("ExpressLlama に相談…") },
-                    maxLines = 5,
-                    modifier = Modifier.weight(1f),
-                    colors = TextFieldDefaults.colors(
-                        focusedContainerColor = Color.Transparent,
-                        unfocusedContainerColor = Color.Transparent,
-                        focusedIndicatorColor = Color.Transparent,
-                        unfocusedIndicatorColor = Color.Transparent,
-                    ),
-                )
-                FilledIconButton(
-                    onClick = {
-                        if (isGenerating) {
-                            viewModel.stopGeneration()
-                        } else {
-                            val text = input
-                            input = ""
-                            viewModel.sendMessage(text)
-                            scope.launch {
-                                if (messages.isNotEmpty()) listState.animateScrollToItem(messages.lastIndex)
+            if (showEffortControl) {
+                Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
+                    TextField(
+                        value = input,
+                        onValueChange = { input = it },
+                        placeholder = { Text("ExpressLlama に相談…") },
+                        maxLines = 5,
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = TextFieldDefaults.colors(
+                            focusedContainerColor = Color.Transparent,
+                            unfocusedContainerColor = Color.Transparent,
+                            focusedIndicatorColor = Color.Transparent,
+                            unfocusedIndicatorColor = Color.Transparent,
+                        ),
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        IconButton(onClick = { showAttachSheet = true }) {
+                            Icon(Icons.Rounded.Add, contentDescription = "ファイルを追加")
+                        }
+                        Box {
+                            Surface(
+                                onClick = { showEffortMenu = true },
+                                shape = RoundedCornerShape(18.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.Lightbulb,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                        tint = MaterialTheme.colorScheme.primary,
+                                    )
+                                    Text(
+                                        text = if (currentEffortLabel == "auto") "思考: 自動" else currentEffortLabel,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                    )
+                                    Icon(
+                                        Icons.Rounded.KeyboardArrowDown,
+                                        contentDescription = "思考強度を選択",
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
+                            }
+                            DropdownMenu(
+                                expanded = showEffortMenu,
+                                onDismissRequest = { showEffortMenu = false },
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("auto（モデル既定）") },
+                                    trailingIcon = if (activeReasoningEffort == null) {
+                                        { Icon(Icons.Rounded.Check, null, Modifier.size(18.dp)) }
+                                    } else null,
+                                    onClick = {
+                                        activeModel?.let { viewModel.setModelReasoningEffort(it.id, null) }
+                                        showEffortMenu = false
+                                    },
+                                )
+                                effortLevels.forEach { level ->
+                                    val selected = activeReasoningEffort == level
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                text = level,
+                                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                                color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                            )
+                                        },
+                                        trailingIcon = if (selected) {
+                                            { Icon(Icons.Rounded.Check, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary) }
+                                        } else null,
+                                        onClick = {
+                                            activeModel?.let { viewModel.setModelReasoningEffort(it.id, level) }
+                                            showEffortMenu = false
+                                        },
+                                    )
+                                }
                             }
                         }
-                    },
-                    shape = if (isGenerating) RoundedCornerShape(16.dp) else CircleShape,
-                    modifier = Modifier.size(46.dp),
+                        Spacer(Modifier.weight(1f))
+                        FilledIconButton(
+                            onClick = {
+                                if (isGenerating) {
+                                    viewModel.stopGeneration()
+                                } else {
+                                    val text = input
+                                    input = ""
+                                    viewModel.sendMessage(text)
+                                    scope.launch {
+                                        if (messages.isNotEmpty()) listState.animateScrollToItem(messages.lastIndex)
+                                    }
+                                }
+                            },
+                            shape = if (isGenerating) RoundedCornerShape(16.dp) else CircleShape,
+                            modifier = Modifier.size(44.dp),
+                        ) {
+                            AnimatedContent(targetState = isGenerating, label = "sendStopEffort") { generating ->
+                                Icon(
+                                    imageVector = if (generating) Icons.Rounded.Stop else Icons.AutoMirrored.Rounded.Send,
+                                    contentDescription = if (generating) "停止" else "送信",
+                                )
+                            }
+                        }
+                    }
+                }
+            } else {
+                Row(
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.Bottom,
                 ) {
-                    AnimatedContent(targetState = isGenerating, label = "sendStop") { generating ->
-                        Icon(
-                            imageVector = if (generating) Icons.Rounded.Stop else Icons.AutoMirrored.Rounded.Send,
-                            contentDescription = if (generating) "停止" else "送信",
-                        )
+                    IconButton(onClick = { showAttachSheet = true }) {
+                        Icon(Icons.Rounded.Add, contentDescription = "ファイルを追加")
+                    }
+                    TextField(
+                        value = input,
+                        onValueChange = { input = it },
+                        placeholder = { Text("ExpressLlama に相談…") },
+                        maxLines = 5,
+                        modifier = Modifier.weight(1f),
+                        colors = TextFieldDefaults.colors(
+                            focusedContainerColor = Color.Transparent,
+                            unfocusedContainerColor = Color.Transparent,
+                            focusedIndicatorColor = Color.Transparent,
+                            unfocusedIndicatorColor = Color.Transparent,
+                        ),
+                    )
+                    FilledIconButton(
+                        onClick = {
+                            if (isGenerating) {
+                                viewModel.stopGeneration()
+                            } else {
+                                val text = input
+                                input = ""
+                                viewModel.sendMessage(text)
+                                scope.launch {
+                                    if (messages.isNotEmpty()) listState.animateScrollToItem(messages.lastIndex)
+                                }
+                            }
+                        },
+                        shape = if (isGenerating) RoundedCornerShape(16.dp) else CircleShape,
+                        modifier = Modifier.size(46.dp),
+                    ) {
+                        AnimatedContent(targetState = isGenerating, label = "sendStop") { generating ->
+                            Icon(
+                                imageVector = if (generating) Icons.Rounded.Stop else Icons.AutoMirrored.Rounded.Send,
+                                contentDescription = if (generating) "停止" else "送信",
+                            )
+                        }
                     }
                 }
             }

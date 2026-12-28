@@ -404,8 +404,15 @@ object AutoAcceleratorSelector {
         openClCacheDir: String?,
         forceAdrenoLargeBuffer: Boolean,
     ): Map<String, String> = buildMap {
-        // Deliberately do NOT append /vendor/lib64 to LD_LIBRARY_PATH (breaks Hexagon per llama.cpp#27677).
-        put("LD_LIBRARY_PATH", engineNativeLibDir)
+        // Keep LD_LIBRARY_PATH clean when Hexagon works without vendor dirs (per llama.cpp#27677),
+        // but append dynamically discovered vendor/system dirs when bionic reports missing DT_NEEDED libs (e.g. libOpenCL.so).
+        val libDirs = buildList {
+            add(engineNativeLibDir)
+            if (!(backend == BackendType.HEXAGON_HTP && hardware.hexagonRequiresCleanEnv)) {
+                hardware.extraLibDirs.forEach { d -> if (d.isNotBlank() && d != engineNativeLibDir) add(d) }
+            }
+        }.distinct()
+        put("LD_LIBRARY_PATH", libDirs.joinToString(":"))
         if (backend == BackendType.HEXAGON_HTP) {
             put("ADSP_LIBRARY_PATH", engineNativeLibDir)
             put("GGML_HEXAGON_LIBHTP_DIR", engineNativeLibDir)

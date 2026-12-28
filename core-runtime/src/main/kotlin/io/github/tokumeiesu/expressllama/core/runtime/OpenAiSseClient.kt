@@ -68,43 +68,72 @@ class OpenAiSseClient(
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
     private val mediaType = "application/json; charset=utf-8".toMediaType()
 
+    internal fun buildChatRequestJson(
+        messages: List<ChatPayloadMessage>,
+        temperature: Double,
+        maxTokens: Int,
+        reasoningEffort: String? = null,
+        hasEffortLevels: Boolean = false,
+    ): String = buildJsonObject {
+        put("stream", true)
+        put("temperature", temperature)
+        put("max_tokens", maxTokens)
+        val cleanEffort = reasoningEffort?.trim()?.lowercase().orEmpty()
+        if (cleanEffort.isNotEmpty() && cleanEffort != "auto" && cleanEffort != "default") {
+            if (hasEffortLevels) {
+                // llama-server maps "off"/"none" cleanly to enable_thinking=false without conflicting kwargs.
+                put("reasoning_effort", cleanEffort)
+            } else if (cleanEffort == "off" || cleanEffort == "none") {
+                put("chat_template_kwargs", buildJsonObject { put("enable_thinking", false) })
+            } else if (cleanEffort == "on") {
+                put("chat_template_kwargs", buildJsonObject { put("enable_thinking", true) })
+            } else {
+                put("reasoning_effort", cleanEffort)
+            }
+        }
+        put("messages", buildJsonArray {
+            for (msg in messages) {
+                add(buildJsonObject {
+                    put("role", msg.role)
+                    if (msg.imageBase64DataUrl != null) {
+                        put("content", JsonArray(listOf(
+                            buildJsonObject {
+                                put("type", "text")
+                                put("text", msg.content)
+                            },
+                            buildJsonObject {
+                                put("type", "image_url")
+                                put("image_url", buildJsonObject { put("url", msg.imageBase64DataUrl) })
+                            },
+                        )))
+                    } else {
+                        put("content", JsonPrimitive(msg.content))
+                    }
+                })
+            }
+        })
+    }.toString()
+
     fun streamChat(
         port: Int,
         apiKey: String?,
         messages: List<ChatPayloadMessage>,
         temperature: Double = 0.7,
         maxTokens: Int = 2048,
+        reasoningEffort: String? = null,
+        hasEffortLevels: Boolean = false,
     ): Flow<StreamDelta> = flow {
-        val payload = buildJsonObject {
-            put("stream", true)
-            put("temperature", temperature)
-            put("max_tokens", maxTokens)
-            put("messages", buildJsonArray {
-                for (msg in messages) {
-                    add(buildJsonObject {
-                        put("role", msg.role)
-                        if (msg.imageBase64DataUrl != null) {
-                            put("content", JsonArray(listOf(
-                                buildJsonObject {
-                                    put("type", "text")
-                                    put("text", msg.content)
-                                },
-                                buildJsonObject {
-                                    put("type", "image_url")
-                                    put("image_url", buildJsonObject { put("url", msg.imageBase64DataUrl) })
-                                },
-                            )))
-                        } else {
-                            put("content", JsonPrimitive(msg.content))
-                        }
-                    })
-                }
-            })
-        }
+        val payload = buildChatRequestJson(
+            messages = messages,
+            temperature = temperature,
+            maxTokens = maxTokens,
+            reasoningEffort = reasoningEffort,
+            hasEffortLevels = hasEffortLevels,
+        )
 
         val req = Request.Builder()
             .url("http://127.0.0.1:$port/v1/chat/completions")
-            .post(payload.toString().toRequestBody(mediaType))
+            .post(payload.toRequestBody(mediaType))
             .apply { if (!apiKey.isNullOrBlank()) header("Authorization", "Bearer $apiKey") }
             .build()
 

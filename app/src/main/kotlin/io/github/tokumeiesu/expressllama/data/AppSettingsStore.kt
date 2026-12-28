@@ -45,6 +45,7 @@ data class AppSettings(
     val temperature: Float = 0.7f,
     val maxTokens: Int = 2048,
     val lastSeenEngineBuild: Int = 0,
+    val lastSeenAppVersionCode: Int = 0,
 )
 
 @Singleton
@@ -74,6 +75,7 @@ class AppSettingsStore @Inject constructor(
         val TEMPERATURE = androidx.datastore.preferences.core.floatPreferencesKey("temperature")
         val MAX_TOKENS = androidx.datastore.preferences.core.intPreferencesKey("max_tokens")
         val LAST_SEEN_ENGINE_BUILD = androidx.datastore.preferences.core.intPreferencesKey("last_seen_engine_build")
+        val LAST_SEEN_APP_VERSION = androidx.datastore.preferences.core.intPreferencesKey("last_seen_app_version_code")
     }
 
     val settingsFlow: Flow<AppSettings> = context.expressPrefs.data.map { p -> readFrom(p) }
@@ -107,6 +109,7 @@ class AppSettingsStore @Inject constructor(
             prefs[Keys.TEMPERATURE] = next.temperature.coerceIn(0f, 2f)
             prefs[Keys.MAX_TOKENS] = next.maxTokens.coerceIn(64, 2_000_000)
             prefs[Keys.LAST_SEEN_ENGINE_BUILD] = next.lastSeenEngineBuild
+            prefs[Keys.LAST_SEEN_APP_VERSION] = next.lastSeenAppVersionCode
         }
     }
 
@@ -142,5 +145,6 @@ class AppSettingsStore @Inject constructor(
         temperature = p[Keys.TEMPERATURE] ?: 0.7f,
         maxTokens = p[Keys.MAX_TOKENS] ?: 2048,
         lastSeenEngineBuild = p[Keys.LAST_SEEN_ENGINE_BUILD] ?: 0,
+        lastSeenAppVersionCode = p[Keys.LAST_SEEN_APP_VERSION] ?: 0,
     )
 }
