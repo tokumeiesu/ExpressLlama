@@ -377,6 +377,7 @@ fun ToolsAndSkillsSheet(
 fun SystemMonitorSheet(
     metrics: SystemMetrics,
     telemetry: RuntimeTelemetry,
+    liveTokensPerSecond: Double? = null,
     onDismiss: () -> Unit,
 ) {
     ModalBottomSheet(
@@ -413,9 +414,13 @@ fun SystemMonitorSheet(
                 val max = metrics.gpuMaxClockMhz?.let { " / $it MHz" } ?: " MHz"
                 " · $cur$max"
             }.orEmpty()
+            val gpuTitle = buildString {
+                append("GPU 使用率 (Adreno)")
+                if (metrics.gpuSource.isNotBlank()) append(" (${metrics.gpuSource})")
+            }
             MonitorMetricRow(
-                title = "GPU 使用率 (Adreno)",
-                valueLabel = (metrics.gpuPercent?.let { "$it%" } ?: "取得不可") + gpuClockSuffix,
+                title = gpuTitle,
+                valueLabel = (metrics.gpuPercent?.let { "$it%" } ?: if (metrics.gpuClockMhz != null) "動作中" else "取得不可") + gpuClockSuffix,
                 ratio = (metrics.gpuPercent ?: 0) / 100f,
                 isAlert = (metrics.gpuPercent ?: 0) >= 95,
             )
@@ -441,15 +446,19 @@ fun SystemMonitorSheet(
                 }
             }
 
-            if (telemetry.tokensPerSecond != null || telemetry.promptTokensPerSecond != null) {
+            val shownDecodeTps = liveTokensPerSecond ?: telemetry.tokensPerSecond
+            if (shownDecodeTps != null || telemetry.promptTokensPerSecond != null) {
                 Surface(
                     shape = RoundedCornerShape(14.dp),
                     color = MaterialTheme.colorScheme.surfaceContainerHigh,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text("LLM 推論速度", style = MaterialTheme.typography.labelLarge)
-                        telemetry.tokensPerSecond?.let {
+                        Text(
+                            if (liveTokensPerSecond != null) "LLM 推論速度 (リアルタイム)" else "LLM 推論速度",
+                            style = MaterialTheme.typography.labelLarge,
+                        )
+                        shownDecodeTps?.let {
                             Text("生成: ${"%.1f".format(Locale.US, it)} tok/s", style = MaterialTheme.typography.bodyMedium)
                         }
                         telemetry.promptTokensPerSecond?.let {

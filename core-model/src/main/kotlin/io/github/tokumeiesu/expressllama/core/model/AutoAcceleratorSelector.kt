@@ -32,6 +32,8 @@ object AutoAcceleratorSelector {
         disableOpenClMoeGemmIq: Boolean = false,
         forceOpenClMoeGemvOnly: Boolean = false,
         disableMoeCacheFit: Boolean = false,
+        skipMmprojForMemory: Boolean = false,
+        forceIncludeMmproj: Boolean = false,
     ): ResolvedLaunchConfig {
         val failedPairs = failures
             .filter { it.modelId == model.id }
@@ -105,10 +107,21 @@ object AutoAcceleratorSelector {
             else if (explicitEnabled != null) sc.filePath in explicitEnabled
             else defaultOn
 
-        val mmprojPath = model.sidecars
-            .firstOrNull { it.kind == SidecarKind.MMPROJ && isEnabled(it, true) }
-            ?.takeIf { engineCapabilities.supportsMmproj }
-            ?.filePath
+        val mmprojDeferredForMemory = !forceIncludeMmproj && (
+            skipMmprojForMemory || (
+                explicitEnabled == null &&
+                    model.isMoe &&
+                    residentBytes > (hardware.usableLlmRamBytes * 0.65).toLong()
+                )
+            )
+        val mmprojPath = if (mmprojDeferredForMemory) {
+            null
+        } else {
+            model.sidecars
+                .firstOrNull { it.kind == SidecarKind.MMPROJ && isEnabled(it, true) }
+                ?.takeIf { engineCapabilities.supportsMmproj }
+                ?.filePath
+        }
 
         val appliedCompanions = mutableListOf<String>()
         val extraCompanionArgs = buildCompanionArgs(
@@ -160,6 +173,7 @@ object AutoAcceleratorSelector {
             disableMoeCacheFit = disableMoeCacheFit,
             threads = threads,
             threadsBatch = threadsBatch,
+            highPriorityDecode = backend != BackendType.CPU && hardware.isSnapdragon8Elite,
             batchSize = batchSize,
             ubatchSize = ubatchSize,
             slotSaveDir = slotSaveDir,
@@ -175,7 +189,8 @@ object AutoAcceleratorSelector {
         )
 
         val badge = buildBadgeLabel(backend, hardware, activeSpecTypeValue, appliedCompanions.size)
-        val reason = buildReasonSummary(backend, hardware, model, activeSpecTypeValue, appliedCompanions, lazyMode, fitAuto)
+        val reason = buildReasonSummary(backend, hardware, model, activeSpecTypeValue, appliedCompanions, lazyMode, fitAuto) +
+            if (mmprojDeferredForMemory && model.sidecars.any { it.kind == SidecarKind.MMPROJ }) " / RAM確保のためmmproj省略" else ""
 
         return ResolvedLaunchConfig(
             backend = backend,
@@ -616,6 +631,7 @@ object AutoAcceleratorSelector {
         disableMoeCacheFit: Boolean = false,
         threads: Int,
         threadsBatch: Int,
+        highPriorityDecode: Boolean = false,
         batchSize: Int,
         ubatchSize: Int,
         slotSaveDir: String?,
@@ -650,7 +666,11 @@ object AutoAcceleratorSelector {
             add("--kv-unified")
         }
         if (engineCapabilities.isProbed && engineCapabilities.supportsCtxCheckpoints) {
-            add("--ctx-checkpoints"); add("16")
+            // Keep 2 KV checkpoints (instead of 16) to avoid wasting gigabytes on MoE / tight-RAM devices.
+            add("--ctx-checkpoints"); add("2")
+        }
+        if (highPriorityDecode && engineCapabilities.supportsFlag("--prio")) {
+            add("--prio"); add("2")
         }
         if (!slotSaveDir.isNullOrBlank() && engineCapabilities.isProbed && engineCapabilities.supportsSlotSavePath) {
             add("--slot-save-path"); add(slotSaveDir)

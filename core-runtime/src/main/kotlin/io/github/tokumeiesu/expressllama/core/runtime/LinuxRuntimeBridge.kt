@@ -66,14 +66,15 @@ class LinuxRuntimeBridge(private val context: Context) {
         val prootOk = prootBinary().isFile && prootLoaderBinary().isFile
         val waylandOk = waylandLib().isFile
         val root = rootfsDir()
-        val hasShell = File(root, "bin/sh").exists() || File(root, "usr/bin/bash").exists()
+        val hasShell = (File(root, "bin/sh").exists() || File(root, "usr/bin/bash").exists()) &&
+            File(root, "usr/bin/env").exists()
         val hasDesktop = File(root, "usr/share/droiddeck/desktop/files.tsv.gz").isFile ||
-            File(root, "usr/bin/startplasma-wayland").isFile ||
-            File(root, "usr/bin/kwin_wayland").isFile
+            File(root, "usr/bin/startplasma-wayland").exists() ||
+            File(root, "usr/bin/kwin_wayland").exists()
         val version = File(root, ".version").takeIf { it.isFile }?.readText()?.trim()?.takeIf { it.isNotEmpty() }
         val detail = when {
             !prootOk -> "ネイティブ PRoot 未組込"
-            !hasShell -> "PRoot・Wayland 内蔵済（初回自動取得待ち）"
+            !hasShell -> "PRoot・Wayland 内蔵済（Ubuntu ルート修復・取得待ち）"
             hasDesktop -> "ハードウェア描画準備完了 (${version ?: "Ubuntu 26.04"})"
             else -> "Ubuntu ベース導入済 (${version ?: "base"})"
         }
@@ -246,7 +247,13 @@ class LinuxRuntimeBridge(private val context: Context) {
         val cmd = mutableListOf<String>()
         cmd.add(prootBinary().absolutePath)
         cmd.add("--kill-on-exit")
-        cmd.add("--kernel-release=6.8.0-droiddeck")
+        val hostUname = runCatching { Os.uname() }.getOrNull()
+        val kernelRel = if (hostUname != null) {
+            "\\${hostUname.sysname}\\localhost\\${hostUname.release}\\${hostUname.version}\\${hostUname.machine}\\localdomain\\-1\\"
+        } else {
+            "6.8.0-droiddeck"
+        }
+        cmd.add("--kernel-release=$kernelRel")
         if (fakeRoot) {
             cmd.add("-0")
             cmd.add("--link2symlink")
@@ -379,6 +386,47 @@ class LinuxRuntimeBridge(private val context: Context) {
         return envPrefix + body
     }
 
+    /** Matches DroidDeck `LinuxRuntime.writeAccounts()` so root & Android storage groups match uid. */
+    private fun writeAccounts() {
+        runCatching {
+            val root = rootfsDir()
+            val uid = android.os.Process.myUid()
+            val passwd = File(root, "etc/passwd")
+            passwd.parentFile?.mkdirs()
+            val pLines = buildList {
+                add("root:x:$uid:$uid:root:/root:/bin/bash")
+                add("root:x:0:0:root:/root:/bin/bash")
+                if (passwd.isFile) {
+                    passwd.readLines().forEach { line ->
+                        val f = line.split(':')
+                        if (f.size > 2 && f[0] != "root" && f[2] != "0" && f[2] != uid.toString()) add(line)
+                    }
+                }
+            }
+            passwd.writeText(pLines.joinToString("\n") + "\n")
+
+            val group = File(root, "etc/group")
+            val gLines = buildList {
+                add("root:x:$uid:")
+                add("root:x:0:")
+                val seen = mutableSetOf<String>()
+                if (group.isFile) {
+                    group.readLines().forEach { line ->
+                        val f = line.split(':')
+                        if (f.size > 2 && f[0] != "root" && f[2] != "0" && f[2] != uid.toString()) {
+                            seen += f[0]
+                            add(line)
+                        }
+                    }
+                }
+                if ("sdcard_rw" !in seen) add("sdcard_rw:x:1015:root")
+                if ("media_rw" !in seen) add("media_rw:x:1023:root")
+                if ("everybody" !in seen) add("everybody:x:9997:root")
+            }
+            group.writeText(gLines.joinToString("\n") + "\n")
+        }
+    }
+
     fun startDesktopProcess(
         displayDriverId: String,
         width: Int = 1280,
@@ -389,6 +437,7 @@ class LinuxRuntimeBridge(private val context: Context) {
         if (!status.prootReady || !status.rootfsInstalled) return null
         stageDroidDeckOverlay()
         enforceHardwareCompositor()
+        writeAccounts()
         val root = rootfsDir()
         File(root, "etc/resolv.conf").apply {
             parentFile?.mkdirs()

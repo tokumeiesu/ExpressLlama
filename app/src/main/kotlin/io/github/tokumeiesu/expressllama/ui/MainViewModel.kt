@@ -135,6 +135,7 @@ data class UiChatMessage(
     val draftAcceptancePercent: Double? = null,
     val isStreaming: Boolean = false,
     val isThinkingInProgress: Boolean = false,
+    val createdAtMs: Long = System.currentTimeMillis(),
 )
 
 enum class ExploreMode { LLM, DIFFUSION }
@@ -207,6 +208,9 @@ class MainViewModel @Inject constructor(
 
     private val _generatingConversationIds = MutableStateFlow<Set<String>>(emptySet())
     val generatingConversationIds: StateFlow<Set<String>> = _generatingConversationIds.asStateFlow()
+
+    private val _liveTokensPerSecond = MutableStateFlow<Double?>(null)
+    val liveTokensPerSecond: StateFlow<Double?> = _liveTokensPerSecond.asStateFlow()
 
     private val _activeConversationId = MutableStateFlow<String?>(null)
     val activeConversationId: StateFlow<String?> = _activeConversationId.asStateFlow()
@@ -400,6 +404,7 @@ class MainViewModel @Inject constructor(
                     toolCalls = calls,
                     tokensPerSecond = e.tokensPerSecond,
                     draftAcceptancePercent = e.draftAcceptancePercent,
+                    createdAtMs = e.createdAt,
                 )
             }
             conversationMessages[conversationId] = loaded
@@ -721,162 +726,224 @@ class MainViewModel @Inject constructor(
         )
     }
 
+    /**
+     * Frees stale app-level caches (interrupted Linux installer parts, old downloaded APKs,
+     * leftover temp files) while keeping the compiled OpenCL kernel cache intact, then hints GC
+     * so more contiguous RAM is available before loading large models.
+     */
+    private suspend fun cleanupCachesBeforeModelLoad(): Long = withContext(Dispatchers.IO) {
+        var freedBytes = 0L
+        fun sweepDir(dir: File, deleteFile: (File) -> Boolean) {
+            if (!dir.isDirectory) return
+            dir.listFiles()?.forEach { f ->
+                if (f.isFile && deleteFile(f)) {
+                    val sz = f.length()
+                    if (runCatching { f.delete() }.getOrDefault(false)) freedBytes += sz
+                } else if (f.isDirectory && f.name != "opencl-cache") {
+                    sweepDir(f, deleteFile)
+                    if (f.listFiles().isNullOrEmpty()) runCatching { f.delete() }
+                }
+            }
+        }
+        runCatching {
+            val now = System.currentTimeMillis()
+            sweepDir(File(context.cacheDir, "linux-installer")) { it.name.endsWith(".part") || now - it.lastModified() > 3600_000L }
+            sweepDir(File(context.cacheDir, "update-cache")) { it.name.endsWith(".apk") || it.name.endsWith(".part") }
+            sweepDir(context.cacheDir) { f ->
+                f.parentFile == context.cacheDir && (f.name.endsWith(".tmp") || f.name.endsWith(".part") || f.name.endsWith(".apk"))
+            }
+            sweepDir(context.noBackupFilesDir) { f ->
+                f.parentFile?.name == "proot" && now - f.lastModified() > 3600_000L
+            }
+            System.gc()
+        }
+        freedBytes
+    }
+
     fun loadModel(model: ModelAsset) {
         viewModelScope.launch {
-            val engine = pickEngineForDevice()
-            if (engine == null) {
-                _statusMessage.value = "エンジンプラグインが未インストールです。設定画面から最新エンジンを取得してください。"
-                return@launch
+            loadModelInternal(model, forceIncludeMmproj = false)
+        }
+    }
+
+    private suspend fun loadModelInternal(model: ModelAsset, forceIncludeMmproj: Boolean): Boolean {
+        val engine = pickEngineForDevice()
+        if (engine == null) {
+            _statusMessage.value = "エンジンプラグインが未インストールです。設定画面から最新エンジンを取得してください。"
+            return false
+        }
+        if (model.hasMissingShards) {
+            _statusMessage.value = "分割 GGUF が不足しています (${model.shardPaths.size}/${model.expectedShardCount})。全シャードを同じフォルダへ配置してください。"
+            return false
+        }
+        val freed = cleanupCachesBeforeModelLoad()
+        if (freed >= 1024L * 1024L) {
+            _statusMessage.value = "読込前に不要キャッシュ ${formatBytes(freed)} を自動解放しました"
+        }
+        settingsStore.update { it.copy(activeModelId = model.id) }
+        val s = settingsStore.settingsFlow.first()
+        val serverPort = pickLocalPort(s)
+        activeServerPort = serverPort
+        val apiKey = currentApiKey(s)
+        val baseOverrides = effectiveOverrides(model.id, s)
+        var currentOverrides = baseOverrides
+        val failedSet = s.failureHistory.toMutableSet()
+        var forceNoHost = false
+        var forceAdrenoLargeBuffer = false
+        var forceDisableCompanions = false
+        var disableOpenClMoeGemmIq = false
+        var forceOpenClMoeGemvOnly = false
+        var disableMoeCacheFit = false
+        var triedDisableOptional = false
+        var triedSafeMemory = false
+        var triedOpenClMoeSafe = false
+        var triedOpenClGemvOnly = false
+
+        for (attempt in 0 until 6) {
+            val cfg = AutoAcceleratorSelector.resolve(
+                hardware = _hardware.value,
+                model = model,
+                overrides = currentOverrides,
+                engineNativeLibDir = engine.nativeLibDir,
+                installedVariant = engine.variant,
+                failures = failedSet,
+                port = serverPort,
+                host = currentHost(s),
+                apiKey = apiKey,
+                engineCapabilities = engineCapabilities.value,
+                openClCacheDir = openClCacheDir(),
+                slotSaveDir = slotSaveDir.absolutePath,
+                sleepIdleSeconds = s.sleepIdleSeconds.takeIf { it > 0 },
+                speedHistory = s.speedHistory,
+                forceNoHost = forceNoHost,
+                forceAdrenoLargeBuffer = forceAdrenoLargeBuffer,
+                forceDisableCompanions = forceDisableCompanions,
+                disableOpenClMoeGemmIq = disableOpenClMoeGemmIq,
+                forceOpenClMoeGemvOnly = forceOpenClMoeGemvOnly,
+                disableMoeCacheFit = disableMoeCacheFit,
+                forceIncludeMmproj = forceIncludeMmproj,
+            )
+            EngineForegroundService.start(context, "${model.displayName} (${cfg.badgeLabel})")
+            val ok = processManager.start(engine, cfg, serverPort, apiKey = apiKey)
+            if (ok) {
+                lastLoadedModel = model
+                lastLoadedEngine = engine
+                lastLoadedConfig = cfg
+                recomputeContextEstimate()
+                _statusMessage.value = "${model.displayName} を準備しました (${cfg.badgeLabel})"
+                return true
             }
-            if (model.hasMissingShards) {
-                _statusMessage.value = "分割 GGUF が不足しています (${model.shardPaths.size}/${model.expectedShardCount})。全シャードを同じフォルダへ配置してください。"
-                return@launch
+
+            val failState = serverState.value as? ServerState.Failed
+            val kind = failState?.failureKind ?: FailureKind.UNKNOWN
+
+            if (kind == FailureKind.LINKER_ERROR) {
+                if (attempt == 0) {
+                    val base = hardwareDetector.detectBaseProfile()
+                    _hardware.value = processManager.silentProbe(engine, base, shimDir = linkerShimDir())
+                    if (_hardware.value.extraLibDirs.isNotEmpty() || _hardware.value.hexagonExtraLibDirs.isNotEmpty()) {
+                        continue
+                    }
+                }
+                EngineForegroundService.stop(context)
+                return false
             }
-            settingsStore.update { it.copy(activeModelId = model.id) }
-            val s = settingsStore.settingsFlow.first()
-            val serverPort = pickLocalPort(s)
-            activeServerPort = serverPort
-            val apiKey = currentApiKey(s)
-            val baseOverrides = effectiveOverrides(model.id, s)
-            var currentOverrides = baseOverrides
-            val failedSet = s.failureHistory.toMutableSet()
-            var forceNoHost = false
-            var forceAdrenoLargeBuffer = false
-            var forceDisableCompanions = false
-            var disableOpenClMoeGemmIq = false
-            var forceOpenClMoeGemvOnly = false
-            var disableMoeCacheFit = false
-            var triedDisableOptional = false
-            var triedSafeMemory = false
-            var triedOpenClMoeSafe = false
-            var triedOpenClGemvOnly = false
 
-            for (attempt in 0 until 6) {
-                val cfg = AutoAcceleratorSelector.resolve(
-                    hardware = _hardware.value,
-                    model = model,
-                    overrides = currentOverrides,
-                    engineNativeLibDir = engine.nativeLibDir,
-                    installedVariant = engine.variant,
-                    failures = failedSet,
-                    port = serverPort,
-                    host = currentHost(s),
-                    apiKey = apiKey,
-                    engineCapabilities = engineCapabilities.value,
-                    openClCacheDir = openClCacheDir(),
-                    slotSaveDir = slotSaveDir.absolutePath,
-                    sleepIdleSeconds = s.sleepIdleSeconds.takeIf { it > 0 },
-                    speedHistory = s.speedHistory,
-                    forceNoHost = forceNoHost,
-                    forceAdrenoLargeBuffer = forceAdrenoLargeBuffer,
-                    forceDisableCompanions = forceDisableCompanions,
-                    disableOpenClMoeGemmIq = disableOpenClMoeGemmIq,
-                    forceOpenClMoeGemvOnly = forceOpenClMoeGemvOnly,
-                    disableMoeCacheFit = disableMoeCacheFit,
-                )
-                EngineForegroundService.start(context, "${model.displayName} (${cfg.badgeLabel})")
-                val ok = processManager.start(engine, cfg, serverPort, apiKey = apiKey)
-                if (ok) {
-                    lastLoadedModel = model
-                    lastLoadedEngine = engine
-                    lastLoadedConfig = cfg
-                    recomputeContextEstimate()
-                    _statusMessage.value = "${model.displayName} を準備しました (${cfg.badgeLabel})"
-                    return@launch
-                }
+            if (kind == FailureKind.MISSING_FILE_OR_SHARD || kind == FailureKind.INVALID_FLAG) {
+                EngineForegroundService.stop(context)
+                return false
+            }
 
-                val failState = serverState.value as? ServerState.Failed
-                val kind = failState?.failureKind ?: FailureKind.UNKNOWN
-
-                // If a dynamic library was missing at execve time, re-probe once to refresh extraLibDirs without poisoning failureHistory.
-                if (kind == FailureKind.LINKER_ERROR) {
-                    if (attempt == 0) {
-                        val base = hardwareDetector.detectBaseProfile()
-                        _hardware.value = processManager.silentProbe(engine, base, shimDir = linkerShimDir())
-                        if (_hardware.value.extraLibDirs.isNotEmpty() || _hardware.value.hexagonExtraLibDirs.isNotEmpty()) {
-                            continue
-                        }
-                    }
-                    EngineForegroundService.stop(context)
-                    return@launch
-                }
-
-                // Never downgrade backend or poison failureHistory for file/shard/flag errors.
-                if (kind == FailureKind.MISSING_FILE_OR_SHARD || kind == FailureKind.INVALID_FLAG) {
-                    EngineForegroundService.stop(context)
-                    return@launch
-                }
-
-                // 1) Try disabling optional companions / speculative decoding while staying on the same GPU/NPU.
-                if ((kind == FailureKind.COMPANION_OR_SPEC || kind == FailureKind.UNKNOWN) && !triedDisableOptional) {
-                    val hasOptional = cfg.appliedCompanions.isNotEmpty() || cfg.speculative != SpeculativeMode.NONE
-                    if (hasOptional) {
-                        triedDisableOptional = true
-                        forceDisableCompanions = true
-                        currentOverrides = currentOverrides.copy(
-                            speculative = SpeculativeMode.NONE,
-                            speculativeTypeId = "none",
-                        )
-                        continue
-                    }
-                }
-
-                // 1b) Recover from OpenCL MoE prefill kernel / sub-buffer crashes (e.g. mul_mat_id.cpp status -30)
-                // while staying on Adreno OpenCL before ever falling back to Hexagon/CPU.
-                val logs = failState?.lastLogs.orEmpty()
-                if (cfg.backend == BackendType.OPENCL_ADRENO &&
-                    (FailureClassifier.isOpenClMoeKernelCrash(logs) || (kind == FailureKind.BACKEND_ERROR && model.isMoe))
-                ) {
-                    if (!triedOpenClMoeSafe && cfg.env["GGML_OPENCL_MOE_GEMM_IQ"] != "0") {
-                        triedOpenClMoeSafe = true
-                        disableOpenClMoeGemmIq = true
-                        continue
-                    }
-                    if (!triedOpenClGemvOnly) {
-                        triedOpenClGemvOnly = true
-                        disableOpenClMoeGemmIq = true
-                        forceOpenClMoeGemvOnly = true
-                        disableMoeCacheFit = true
-                        continue
-                    }
-                }
-
-                // 2) Try safer memory settings on the same accelerator before falling back to CPU/other backend.
-                if (kind == FailureKind.MEMORY_OR_MMAP && !triedSafeMemory && cfg.backend != BackendType.CPU) {
-                    triedSafeMemory = true
-                    if (cfg.backend == BackendType.OPENCL_ADRENO) forceAdrenoLargeBuffer = true
-                    if (cfg.backend == BackendType.HEXAGON_HTP) forceNoHost = true
-                    if (cfg.loadMode == io.github.tokumeiesu.expressllama.core.model.LoadMode.MMAP && !model.hasPerLayerEmbeddingsOrEngram) {
-                        currentOverrides = currentOverrides.copy(loadMode = io.github.tokumeiesu.expressllama.core.model.LoadMode.NONE)
-                    }
+            if ((kind == FailureKind.COMPANION_OR_SPEC || kind == FailureKind.UNKNOWN) && !triedDisableOptional) {
+                val hasOptional = cfg.appliedCompanions.isNotEmpty() || cfg.speculative != SpeculativeMode.NONE
+                if (hasOptional) {
+                    triedDisableOptional = true
+                    forceDisableCompanions = true
+                    currentOverrides = currentOverrides.copy(
+                        speculative = SpeculativeMode.NONE,
+                        speculativeTypeId = "none",
+                    )
                     continue
                 }
+            }
 
-                // 3) Respect explicit manual backend override instead of silently dropping to CPU.
-                if (baseOverrides.backend != BackendType.AUTO) {
-                    EngineForegroundService.stop(context)
-                    return@launch
+            val logs = failState?.lastLogs.orEmpty()
+            if (cfg.backend == BackendType.OPENCL_ADRENO &&
+                (FailureClassifier.isOpenClMoeKernelCrash(logs) || (kind == FailureKind.BACKEND_ERROR && model.isMoe))
+            ) {
+                if (!triedOpenClMoeSafe && cfg.env["GGML_OPENCL_MOE_GEMM_IQ"] != "0") {
+                    triedOpenClMoeSafe = true
+                    disableOpenClMoeGemmIq = true
+                    continue
                 }
-
-                // 4) Record failure only for genuine backend/unresolved runtime failures.
-                if (kind == FailureKind.BACKEND_ERROR || kind == FailureKind.UNKNOWN) {
-                    failedSet += AccelerationFailureRecord(
-                        modelId = model.id,
-                        backend = cfg.backend,
-                        speculative = cfg.speculative,
-                        reason = failState?.conciseError?.take(80) ?: kind.name.lowercase(),
-                    )
-                    settingsStore.update { it.copy(failureHistory = failedSet.toList()) }
-                } else {
-                    EngineForegroundService.stop(context)
-                    return@launch
-                }
-                if (cfg.backend == BackendType.CPU) {
-                    EngineForegroundService.stop(context)
-                    return@launch
+                if (!triedOpenClGemvOnly) {
+                    triedOpenClGemvOnly = true
+                    disableOpenClMoeGemmIq = true
+                    forceOpenClMoeGemvOnly = true
+                    disableMoeCacheFit = true
+                    continue
                 }
             }
-            EngineForegroundService.stop(context)
+
+            if (kind == FailureKind.MEMORY_OR_MMAP && !triedSafeMemory && cfg.backend != BackendType.CPU) {
+                triedSafeMemory = true
+                if (cfg.backend == BackendType.OPENCL_ADRENO) forceAdrenoLargeBuffer = true
+                if (cfg.backend == BackendType.HEXAGON_HTP) forceNoHost = true
+                if (cfg.loadMode == io.github.tokumeiesu.expressllama.core.model.LoadMode.MMAP && !model.hasPerLayerEmbeddingsOrEngram) {
+                    currentOverrides = currentOverrides.copy(loadMode = io.github.tokumeiesu.expressllama.core.model.LoadMode.NONE)
+                }
+                continue
+            }
+
+            if (baseOverrides.backend != BackendType.AUTO) {
+                EngineForegroundService.stop(context)
+                return false
+            }
+
+            if (kind == FailureKind.BACKEND_ERROR || kind == FailureKind.UNKNOWN) {
+                failedSet += AccelerationFailureRecord(
+                    modelId = model.id,
+                    backend = cfg.backend,
+                    speculative = cfg.speculative,
+                    reason = failState?.conciseError?.take(80) ?: kind.name.lowercase(),
+                )
+                settingsStore.update { it.copy(failureHistory = failedSet.toList()) }
+            } else {
+                EngineForegroundService.stop(context)
+                return false
+            }
+            if (cfg.backend == BackendType.CPU) {
+                EngineForegroundService.stop(context)
+                return false
+            }
+        }
+        EngineForegroundService.stop(context)
+        return false
+    }
+
+    fun deleteLocalModel(model: ModelAsset) {
+        viewModelScope.launch(Dispatchers.IO) {
+            if (settings.value.activeModelId == model.id && serverState.value is ServerState.Running) {
+                stopServer()
+            }
+            val paths = (listOf(model.primaryFilePath) + model.shardPaths + model.sidecars.map { it.filePath }).distinct()
+            paths.forEach { p -> runCatching { File(p).delete() } }
+            val parent = File(model.primaryFilePath).parentFile
+            if (parent != null && parent.absolutePath != settings.value.modelsDir && parent.listFiles().isNullOrEmpty()) {
+                runCatching { parent.delete() }
+            }
+            scanModels()
+            _statusMessage.value = "モデルを削除しました: ${model.displayName}"
+        }
+    }
+
+    fun deleteSdModel(bundle: SdModelBundle) {
+        viewModelScope.launch(Dispatchers.IO) {
+            listOfNotNull(bundle.primaryPath, bundle.vaePath, bundle.llmPath, bundle.clipLPath, bundle.t5xxlPath)
+                .distinct()
+                .forEach { p -> runCatching { File(p).delete() } }
+            refreshSdModels()
+            _statusMessage.value = "Diffusion モデルを削除しました: ${bundle.name}"
         }
     }
 
@@ -982,15 +1049,18 @@ class MainViewModel @Inject constructor(
         val trimmed = userText.trim()
         val files = _pendingFileAttachments.value
         if (trimmed.isEmpty() && _pendingAttachmentDataUrl.value == null && files.isEmpty()) return
-        val running = serverState.value as? ServerState.Running
-        if (running == null) {
-            _statusMessage.value = "先にモデルを選択してください"
-            return
-        }
 
         val attached = _pendingAttachmentDataUrl.value
         _pendingAttachmentDataUrl.value = null
         _pendingFileAttachments.value = emptyList()
+
+        val activeModel = _models.value.firstOrNull { it.id == settings.value.activeModelId }
+            ?: _models.value.firstOrNull()
+        val running = serverState.value as? ServerState.Running
+        if (running == null && activeModel == null) {
+            _statusMessage.value = "モデルが見つかりません。「モデル検索」からダウンロードしてください。"
+            return
+        }
 
         val combinedText = buildString {
             if (files.isNotEmpty()) {
@@ -1009,15 +1079,14 @@ class MainViewModel @Inject constructor(
             }
         }
 
-        val activeModel = _models.value.firstOrNull { it.id == settings.value.activeModelId }
         val now = System.currentTimeMillis()
         val convId = _activeConversationId.value ?: UUID.randomUUID().toString().also {
             _activeConversationId.value = it
         }
         val isNewConversation = (conversationMessages[convId] ?: _messages.value).isEmpty()
 
-        val userMsg = UiChatMessage(isUser = true, text = combinedText, imageDataUrl = attached)
-        val assistantMsg = UiChatMessage(isUser = false, text = "", isStreaming = true)
+        val userMsg = UiChatMessage(isUser = true, text = combinedText, imageDataUrl = attached, createdAtMs = now)
+        val assistantMsg = UiChatMessage(isUser = false, text = "", isStreaming = true, createdAtMs = now + 1)
         updateConversationMessages(convId) { it + userMsg + assistantMsg }
 
         val historySnapshot = (conversationMessages[convId] ?: _messages.value).dropLast(1)
@@ -1033,6 +1102,22 @@ class MainViewModel @Inject constructor(
         _generatingConversationIds.update { it + convId }
         val job = viewModelScope.launch {
           try {
+            // Auto-load the model currently shown in the composer if the server is not yet running
+            // (or reload with mmproj if an image was attached while mmproj was deferred for RAM).
+            if (serverState.value !is ServerState.Running && activeModel != null) {
+                _statusMessage.value = "${activeModel.displayName} を自動読み込み中…"
+                val loadedOk = loadModelInternal(activeModel, forceIncludeMmproj = attached != null)
+                if (!loadedOk) {
+                    val failMsg = (serverState.value as? ServerState.Failed)?.message ?: "モデルの自動読み込みに失敗しました"
+                    updateConversationMessages(convId) { list ->
+                        list.map { if (it.id == assistantMsg.id) it.copy(text = "応答エラー: $failMsg", isStreaming = false) else it }
+                    }
+                    return@launch
+                }
+            } else if (attached != null && activeModel?.hasMmproj == true && lastLoadedConfig?.mmprojPath == null) {
+                _statusMessage.value = "画像認識のため mmproj を読み込んでいます…"
+                loadModelInternal(activeModel, forceIncludeMmproj = true)
+            }
             if (isNewConversation) {
                 val title = trimmed.ifBlank { files.firstOrNull()?.fileName ?: "画像チャット" }.take(32)
                 chatDao.upsertConversation(
@@ -1106,6 +1191,8 @@ class MainViewModel @Inject constructor(
                 var stepToolCalls: List<AgentToolCall> = emptyList()
                 var stepFailed: String? = null
                 var contextOverflow: ContextOverflowException? = null
+                var firstOutputAtMs = 0L
+                var serverPredictedTps: Double? = null
 
                 sseClient.streamChat(
                     port = activeRunning.port,
@@ -1126,10 +1213,17 @@ class MainViewModel @Inject constructor(
                     }
                     .collect { delta ->
                         when (delta) {
-                            is StreamDelta.Content -> stepRawContent += delta.text
-                            is StreamDelta.Reasoning -> stepExternalReasoning += delta.text
+                            is StreamDelta.Content -> {
+                                if (firstOutputAtMs == 0L) firstOutputAtMs = System.currentTimeMillis()
+                                stepRawContent += delta.text
+                            }
+                            is StreamDelta.Reasoning -> {
+                                if (firstOutputAtMs == 0L) firstOutputAtMs = System.currentTimeMillis()
+                                stepExternalReasoning += delta.text
+                            }
                             is StreamDelta.ToolCalls -> stepToolCalls = delta.calls
                             is StreamDelta.Speed -> {
+                                serverPredictedTps = delta.tokensPerSecond ?: serverPredictedTps
                                 tps = delta.tokensPerSecond ?: tps
                                 promptTps = delta.promptTokensPerSecond ?: promptTps
                                 accept = delta.draftAcceptance ?: accept
@@ -1141,6 +1235,16 @@ class MainViewModel @Inject constructor(
                                 }
                             }
                             StreamDelta.Done -> Unit
+                        }
+                        // Compute real-time tok/s during both thinking and generation!
+                        if (firstOutputAtMs > 0L) {
+                            val elapsedSec = ((System.currentTimeMillis() - firstOutputAtMs).coerceAtLeast(150L)) / 1000.0
+                            val estTokens = ContextManager.estimateTokens(stepRawContent + stepExternalReasoning)
+                            val liveTps = serverPredictedTps ?: (estTokens / elapsedSec).takeIf { estTokens >= 2 && it > 0.0 }
+                            if (liveTps != null) {
+                                tps = liveTps
+                                _liveTokensPerSecond.value = liveTps
+                            }
                         }
                         val parsed = ReasoningParser.split(stepRawContent, stepExternalReasoning)
                         val displayVisible = if (accumulatedVisible.isNotEmpty() && parsed.visibleText.isNotEmpty()) {
@@ -1337,6 +1441,7 @@ class MainViewModel @Inject constructor(
             if (activeGenerations[convId] == coroutineContext[Job]) {
                 activeGenerations.remove(convId)
                 _generatingConversationIds.update { it - convId }
+                if (activeGenerations.isEmpty()) _liveTokensPerSecond.value = null
             }
           }
         }
@@ -1407,7 +1512,11 @@ class MainViewModel @Inject constructor(
         appendLine("- 権限モード: ${settings.value.agentPermissionMode.displayLabel}")
         appendLine("- ワークスペース: ${workspaceDir.absolutePath}")
         appendLine("- Linux環境: ${_linuxStatus.value.statusDetail}")
-        appendLine("- diffusion.cpp 画像生成: ${if (_sdEngine.value != null && _sdModels.value.isNotEmpty()) "利用可能 (${_sdModels.value.size}モデル)" else "未導入"}")
+        appendLine("- diffusion.cpp 画像生成: ${when {
+            _sdEngine.value != null && _sdModels.value.isNotEmpty() -> "利用可能 (${_sdModels.value.size}モデル)"
+            _sdEngine.value != null -> "エンジン内蔵済 (${_sdEngine.value!!.versionTag} / モデル未配置)"
+            else -> "未内蔵"
+        }}")
         val enabledSkills = _skills.value.filter { it.enabled }
         if (enabledSkills.isNotEmpty()) {
             appendLine("- 利用可能スキル（必要時は read_skill で手順を参照）: ${enabledSkills.joinToString(", ") { "${it.name}(${it.description.take(40)})" }}")

@@ -120,10 +120,13 @@ fun SettingsScreen(
                     }
                     LinearProgressIndicator(progress = { (systemMetrics.cpuPercent ?: 0) / 100f }, modifier = Modifier.fillMaxWidth())
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text("GPU (Adreno)", style = MaterialTheme.typography.labelLarge)
+                        Text(
+                            "GPU (Adreno)" + if (systemMetrics.gpuSource.isNotBlank()) " (${systemMetrics.gpuSource})" else "",
+                            style = MaterialTheme.typography.labelLarge,
+                        )
                         Text(
                             buildString {
-                                append(systemMetrics.gpuPercent?.let { "$it%" } ?: "取得不可")
+                                append(systemMetrics.gpuPercent?.let { "$it%" } ?: if (systemMetrics.gpuClockMhz != null) "動作中" else "取得不可")
                                 systemMetrics.gpuClockMhz?.let { append(" · $it MHz") }
                             },
                             style = MaterialTheme.typography.labelMedium,

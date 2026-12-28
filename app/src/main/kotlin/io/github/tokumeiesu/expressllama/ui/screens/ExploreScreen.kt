@@ -61,6 +61,7 @@ import io.github.tokumeiesu.expressllama.core.model.HardwareProfile
 import io.github.tokumeiesu.expressllama.core.model.RamFitLevel
 import io.github.tokumeiesu.expressllama.core.model.SidecarKind
 import io.github.tokumeiesu.expressllama.core.model.StoragePaths
+import io.github.tokumeiesu.expressllama.data.DownloadTaskState
 import io.github.tokumeiesu.expressllama.ui.ExploreMode
 import io.github.tokumeiesu.expressllama.ui.ExploreSheetState
 import io.github.tokumeiesu.expressllama.ui.MainViewModel
@@ -77,6 +78,7 @@ fun ExploreScreen(
     hardware: HardwareProfile,
     engineCapabilities: EngineCapabilities,
     modelsDir: String,
+    downloads: List<DownloadTaskState>,
     exploreSheet: ExploreSheetState?,
     viewModel: MainViewModel,
 ) {
@@ -140,6 +142,45 @@ fun ExploreScreen(
                             onClick = { viewModel.selectHfFeatureFilter(feat.id) },
                             label = { Text(feat.displayName) },
                         )
+                    }
+                }
+            }
+        }
+
+        if (downloads.isNotEmpty()) {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+            ) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                        Text("ダウンロード (${downloads.size})", style = MaterialTheme.typography.labelLarge, modifier = Modifier.weight(1f))
+                        if (downloads.any { it.status.name == "COMPLETED" || it.status.name == "FAILED" }) {
+                            Text(
+                                "完了分を消去",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.clickable { viewModel.clearFinishedDownloads() },
+                            )
+                        }
+                    }
+                    downloads.take(4).forEach { dl ->
+                        val pct = (dl.progress * 100f).toInt().coerceIn(0, 100)
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                dl.title,
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text(
+                                if (dl.status.name == "COMPLETED") "完了" else "$pct%",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.secondary,
+                            )
+                        }
                     }
                 }
             }

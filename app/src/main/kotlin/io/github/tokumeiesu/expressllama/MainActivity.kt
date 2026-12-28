@@ -152,6 +152,7 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
     val serverState by viewModel.serverState.collectAsState()
     val serverProps by viewModel.serverProps.collectAsState()
     val telemetry by viewModel.telemetry.collectAsState()
+    val liveTokensPerSecond by viewModel.liveTokensPerSecond.collectAsState()
     val lastServerLogLine by viewModel.lastServerLogLine.collectAsState()
     val systemMetrics by viewModel.systemMetrics.collectAsState()
     val generatingConversationIds by viewModel.generatingConversationIds.collectAsState()
@@ -293,7 +294,6 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
                             Text(
                                 text = when (selectedTab) {
                                     1 -> "モデル検索"
-                                    2 -> "ライブラリ"
                                     3 -> "Linux デスクトップ"
                                     else -> "設定"
                                 },
@@ -348,6 +348,7 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
                                 serverProps = serverProps,
                                 activeReasoningEffort = settings.activeModelId?.let { settings.modelOverrides[it]?.reasoningEffort },
                                 telemetry = telemetry,
+                                liveTokensPerSecond = liveTokensPerSecond,
                                 lastServerLogLine = lastServerLogLine,
                                 systemMetrics = systemMetrics,
                                 generatingConversationIds = generatingConversationIds,
@@ -393,17 +394,9 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
                                 hardware = hardware,
                                 engineCapabilities = capabilities,
                                 modelsDir = settings.modelsDir,
+                                downloads = downloads,
                                 exploreSheet = exploreSheet,
                                 viewModel = viewModel,
-                            )
-                            2 -> LibraryScreen(
-                                models = models,
-                                sdModels = sdModels,
-                                downloads = downloads,
-                                settings = settings,
-                                engineCapabilities = capabilities,
-                                viewModel = viewModel,
-                                onLoaded = { selectedTab = 0 },
                             )
                             3 -> LinuxDesktopScreen(
                                 linuxStatus = linuxStatus,
@@ -524,10 +517,11 @@ private fun ExpressLlamaSidebarContent(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = 12.dp, vertical = 10.dp),
+            .padding(start = 12.dp, end = 12.dp, top = 2.dp, bottom = 10.dp),
     ) {
+        // Pinned compact header raised up one notch (Gemini-style).
         Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 0.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(
@@ -543,79 +537,72 @@ private fun ExpressLlamaSidebarContent(
                 fontWeight = FontWeight.SemiBold,
                 modifier = Modifier.weight(1f),
             )
-            IconButton(onClick = onCollapse) {
+            IconButton(onClick = onCollapse, modifier = Modifier.size(36.dp)) {
                 Icon(Icons.AutoMirrored.Rounded.MenuOpen, contentDescription = "サイドバーを閉じる")
             }
         }
 
-        Spacer(Modifier.height(8.dp))
-
-        Surface(
-            onClick = onNewChat,
-            shape = RoundedCornerShape(24.dp),
-            color = MaterialTheme.colorScheme.primaryContainer,
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(Icons.Rounded.EditNote, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimaryContainer)
-                Spacer(Modifier.width(12.dp))
-                Text(
-                    text = "チャットを新規作成",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer,
-                )
-            }
-        }
-
-        Spacer(Modifier.height(10.dp))
-
-        NavigationDrawerItem(
-            label = { Text("チャット") },
-            selected = selectedTab == 0,
-            onClick = { onSelectTab(0) },
-            icon = { Icon(Icons.Rounded.ChatBubbleOutline, null) },
-            colors = NavigationDrawerItemDefaults.colors(),
-        )
-        NavigationDrawerItem(
-            label = { Text("モデル検索") },
-            selected = selectedTab == 1,
-            onClick = { onSelectTab(1) },
-            icon = { Icon(Icons.Rounded.AutoAwesome, null) },
-            colors = NavigationDrawerItemDefaults.colors(),
-        )
-        NavigationDrawerItem(
-            label = { Text("ライブラリ") },
-            selected = selectedTab == 2,
-            onClick = { onSelectTab(2) },
-            icon = { Icon(Icons.Rounded.Folder, null) },
-            colors = NavigationDrawerItemDefaults.colors(),
-        )
-        NavigationDrawerItem(
-            label = { Text("Linux") },
-            selected = selectedTab == 3,
-            onClick = { onSelectTab(3) },
-            icon = { Icon(Icons.Rounded.DesktopWindows, null) },
-            colors = NavigationDrawerItemDefaults.colors(),
-        )
-
-        HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp))
-
-        Text(
-            text = "会話履歴",
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp),
-        )
-
+        // Everything below the header scrolls together like Google Gemini (new chat, nav, divider, history).
         LazyColumn(
             modifier = Modifier.weight(1f).fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
+            item(key = "nav_new_chat") {
+                Spacer(Modifier.height(6.dp))
+                Surface(
+                    onClick = onNewChat,
+                    shape = RoundedCornerShape(24.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(Icons.Rounded.EditNote, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimaryContainer)
+                        Spacer(Modifier.width(12.dp))
+                        Text(
+                            text = "チャットを新規作成",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        )
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+            }
+
+            item(key = "nav_explore") {
+                NavigationDrawerItem(
+                    label = { Text("モデル検索") },
+                    selected = selectedTab == 1,
+                    onClick = { onSelectTab(1) },
+                    icon = { Icon(Icons.Rounded.AutoAwesome, null) },
+                    colors = NavigationDrawerItemDefaults.colors(),
+                )
+            }
+
+            item(key = "nav_linux") {
+                NavigationDrawerItem(
+                    label = { Text("Linux") },
+                    selected = selectedTab == 3,
+                    onClick = { onSelectTab(3) },
+                    icon = { Icon(Icons.Rounded.DesktopWindows, null) },
+                    colors = NavigationDrawerItemDefaults.colors(),
+                )
+            }
+
+            item(key = "history_header") {
+                HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp))
+                Text(
+                    text = "会話履歴",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp),
+                )
+            }
+
             if (conversations.isEmpty()) {
-                item {
+                item(key = "history_empty") {
                     Text(
                         text = "履歴はまだありません",
                         style = MaterialTheme.typography.bodySmall,

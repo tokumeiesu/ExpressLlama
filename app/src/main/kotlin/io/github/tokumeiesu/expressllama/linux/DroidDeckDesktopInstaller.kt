@@ -67,9 +67,12 @@ object DroidDeckDesktopInstaller {
             val runtimeSpec = fetchRuntimeCatalog()
                 ?: throw IOException("DroidDeck Linux カタログの取得に失敗しました")
 
-            val hasRootfs = File(rootDir, "bin/sh").exists() || File(rootDir, "usr/bin/bash").exists()
+            val hasRootfs = (File(rootDir, "bin/sh").exists() || File(rootDir, "usr/bin/bash").exists()) &&
+                File(rootDir, "usr/bin/env").exists() &&
+                File(rootDir, "usr/local/bin/droiddeck-session").exists()
             val installedVer = File(rootDir, VERSION_FILE).takeIf { it.isFile }?.readText()?.trim()
 
+            // Force clean re-extraction if a previous build left a partial rootfs (e.g. missing /usr/bin/env).
             if (!hasRootfs || installedVer != runtimeSpec.tag) {
                 val archiveFile = File(cacheDir, "${runtimeSpec.tag}.tar.zst")
                 downloadAndVerify(
@@ -115,7 +118,8 @@ object DroidDeckDesktopInstaller {
 
             if (installDesktopPack) {
                 val packInfo = readDesktopPackInfo(rootDir)
-                val desktopAlreadyPresent = File(rootDir, "usr/share/droiddeck/desktop/files.tsv.gz").isFile
+                val desktopAlreadyPresent = File(rootDir, "usr/share/droiddeck/desktop/files.tsv.gz").isFile &&
+                    File(rootDir, "usr/bin/startplasma-wayland").exists()
                 if (packInfo != null && !desktopAlreadyPresent) {
                     val packFile = File(cacheDir, "${packInfo.tag}-desktop.tar.zst")
                     downloadAndVerify(
@@ -218,6 +222,9 @@ object DroidDeckDesktopInstaller {
         val normalizedRoot = destRoot.toPath().toAbsolutePath().normalize()
         val totalBytes = archive.length().coerceAtLeast(1L)
         var lastPct = -1
+        // Verbatim DroidDeck LinuxRuntimeInstaller.extract(): defer ALL symlinks until after regular
+        // files and hard links finish so symlinked parent directories never shadow or redirect writes.
+        val deferredLinks = LinkedHashMap<File, String>()
         FileInputStream(archive).use { fis ->
             val counting = CountingInputStream(BufferedInputStream(fis, 128 * 1024))
             ZstdInputStream(counting).use { zstd ->
@@ -227,8 +234,6 @@ object DroidDeckDesktopInstaller {
                         val entry = tar.nextEntry ?: break
                         val cleanName = entry.name.removePrefix("./").trimStart('/')
                         if (cleanName.isEmpty()) continue
-                        // Validate lexically so valid rootfs symlinks (e.g. bin -> /usr/bin) do not
-                        // cause subsequent archive entries under bin/* to be silently skipped.
                         val targetPath = normalizedRoot.resolve(cleanName).normalize()
                         if (!targetPath.startsWith(normalizedRoot) || targetPath == normalizedRoot) continue
                         val outFile = targetPath.toFile()
@@ -239,32 +244,53 @@ object DroidDeckDesktopInstaller {
                                 if (entry.mode != 0) runCatching { Os.chmod(outFile.path, entry.mode and 0xFFF) }
                             }
                             entry.isSymbolicLink -> {
-                                outFile.parentFile?.mkdirs()
-                                runCatching {
-                                    if (outFile.exists() || isSymlink(outFile)) outFile.delete()
-                                    Os.symlink(entry.linkName, outFile.path)
-                                }
+                                deferredLinks.remove(outFile)
+                                deferredLinks[outFile] = entry.linkName
                             }
                             entry.isLink -> {
-                                val linkTarget = File(destRoot, entry.linkName.removePrefix("./").trimStart('/'))
+                                val linkClean = entry.linkName.removePrefix("./").trimStart('/')
+                                val linkPath = normalizedRoot.resolve(linkClean).normalize()
+                                if (!linkPath.startsWith(normalizedRoot)) continue
+                                val linkTarget = linkPath.toFile()
+                                deferredLinks.remove(outFile)
                                 outFile.parentFile?.mkdirs()
+                                val part = File(outFile.parentFile, ".dd-part-${Integer.toHexString(outFile.name.hashCode())}")
+                                part.delete()
                                 runCatching {
-                                    if (outFile.exists()) outFile.delete()
-                                    Os.link(linkTarget.path, outFile.path)
+                                    Os.link(linkTarget.path, part.path)
+                                }.onFailure {
+                                    if (linkTarget.isFile) {
+                                        runCatching {
+                                            java.nio.file.Files.copy(
+                                                linkTarget.toPath(),
+                                                part.toPath(),
+                                                java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                                            )
+                                        }
+                                    }
+                                }
+                                if (java.nio.file.Files.exists(part.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                                    atomicPlace(part, outFile)
                                 }
                             }
                             entry.isFile -> {
+                                deferredLinks.remove(outFile)
                                 outFile.parentFile?.mkdirs()
-                                FileOutputStream(outFile).use { fos ->
+                                val part = File(outFile.parentFile, ".dd-part-${Integer.toHexString(outFile.name.hashCode())}")
+                                FileOutputStream(part).use { fos ->
                                     while (true) {
                                         val n = tar.read(buf)
                                         if (n <= 0) break
                                         fos.write(buf, 0, n)
                                     }
                                 }
-                                if (entry.mode != 0) {
-                                    runCatching { Os.chmod(outFile.path, entry.mode and 0xFFF) }
+                                if ((entry.mode and 0b001_001_001) != 0) {
+                                    part.setExecutable(true, false)
                                 }
+                                if (entry.mode != 0) {
+                                    runCatching { Os.chmod(part.path, entry.mode and 0xFFF) }
+                                }
+                                atomicPlace(part, outFile)
                             }
                         }
                         val pct = ((counting.bytesRead * 100L) / totalBytes).toInt().coerceIn(0, 100)
@@ -275,6 +301,37 @@ object DroidDeckDesktopInstaller {
                     }
                 }
             }
+        }
+        // Second pass: create deferred symlinks exactly like DroidDeck's LinuxRuntimeInstaller.
+        for ((linkFile, linkTarget) in deferredLinks) {
+            runCatching {
+                linkFile.parentFile?.mkdirs()
+                val part = File(linkFile.parentFile, ".dd-part-${Integer.toHexString(linkFile.name.hashCode())}")
+                java.nio.file.Files.deleteIfExists(part.toPath())
+                Os.symlink(linkTarget, part.path)
+                atomicPlace(part, linkFile)
+            }
+        }
+    }
+
+    private fun atomicPlace(part: File, dest: File) {
+        val dstPath = dest.toPath()
+        if (java.nio.file.Files.isDirectory(dstPath, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            runCatching { java.nio.file.Files.delete(dstPath) }
+        }
+        try {
+            java.nio.file.Files.move(
+                part.toPath(),
+                dstPath,
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+            )
+        } catch (_: Exception) {
+            java.nio.file.Files.move(
+                part.toPath(),
+                dstPath,
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+            )
         }
     }
 

@@ -117,4 +117,45 @@ class ContextAndOptimizationTest {
         assertEquals(BackendType.OPENCL_ADRENO, cfg.backend)
         assertEquals("0", cfg.env["GGML_OPENCL_MOE_GEMM_IQ"])
     }
+
+    @Test
+    fun autoAccelerator_defersMmprojOnTightRamMoeUnlessForcedAndUses2Checkpoints() {
+        val model = ModelAsset(
+            id = "qwen4-tight",
+            displayName = "Qwen4-35B-A3B-AD-IQ2_XXS",
+            repoId = "org/qwen4",
+            primaryFilePath = "/models/qwen4.gguf",
+            totalSizeBytes = 21L * 1024 * 1024 * 1024,
+            lazyDiskBytes = 10L * 1024 * 1024 * 1024, // ~11 GiB resident on ~14.8 GB device
+            quantLabel = "AD-IQ2_XXS",
+            quantKind = GgufQuantKind.I_QUANT,
+            isMoe = true,
+            expertCount = 256,
+            sidecars = listOf(
+                SidecarAsset(SidecarKind.MMPROJ, "/models/mmproj-BF16.gguf", "mmproj-BF16.gguf", 1_500_000_000L),
+            ),
+        )
+        val caps = EngineCapabilities.parseHelpOutput("--ctx-checkpoints --mmproj --fit --load-mode --lazy-mode", 13733)
+
+        val textCfg = AutoAcceleratorSelector.resolve(
+            hardware = sm8750p,
+            model = model,
+            engineNativeLibDir = "/lib",
+            installedVariant = EngineVariant.SNAPDRAGON,
+            engineCapabilities = caps,
+        )
+        assertNull(textCfg.mmprojPath)
+        assertTrue(textCfg.cliArgs.contains("--ctx-checkpoints") && textCfg.cliArgs.contains("2"))
+        assertTrue(textCfg.reasonSummary.contains("mmproj省略"))
+
+        val visionCfg = AutoAcceleratorSelector.resolve(
+            hardware = sm8750p,
+            model = model,
+            engineNativeLibDir = "/lib",
+            installedVariant = EngineVariant.SNAPDRAGON,
+            engineCapabilities = caps,
+            forceIncludeMmproj = true,
+        )
+        assertEquals("/models/mmproj-BF16.gguf", visionCfg.mmprojPath)
+    }
 }

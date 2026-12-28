@@ -64,6 +64,9 @@ import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Lightbulb
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Menu
+import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.MicOff
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Security
@@ -145,6 +148,20 @@ import kotlinx.coroutines.launch
 import androidx.compose.runtime.mutableIntStateOf
 import java.io.File
 import java.text.NumberFormat
+import android.Manifest
+import android.app.Activity
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Bundle
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.ContextCompat
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 
 private fun formatTokenCount(n: Int): String = NumberFormat.getNumberInstance(Locale.US).format(n)
@@ -159,6 +176,7 @@ fun ChatScreen(
     serverProps: ServerProps?,
     activeReasoningEffort: String?,
     telemetry: RuntimeTelemetry,
+    liveTokensPerSecond: Double?,
     lastServerLogLine: String,
     systemMetrics: SystemMetrics,
     generatingConversationIds: Set<String>,
@@ -203,6 +221,76 @@ fun ChatScreen(
     var selectingTextMsg by remember { mutableStateOf<UiChatMessage?>(null) }
     var editingMsg by remember { mutableStateOf<UiChatMessage?>(null) }
     var editDraft by remember { mutableStateOf("") }
+    var isListeningVoice by remember { mutableStateOf(false) }
+    val ctx = LocalContext.current
+    val speechRecognizer = remember(ctx) {
+        if (SpeechRecognizer.isRecognitionAvailable(ctx)) {
+            runCatching { SpeechRecognizer.createSpeechRecognizer(ctx) }.getOrNull()
+        } else null
+    }
+    val voiceIntentLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
+        isListeningVoice = false
+        if (res.resultCode == Activity.RESULT_OK) {
+            val spoken = res.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull().orEmpty()
+            if (spoken.isNotBlank()) input = if (input.isBlank()) spoken else "$input $spoken"
+        }
+    }
+    fun startVoiceRecognition() {
+        val sr = speechRecognizer
+        if (sr == null) {
+            runCatching {
+                val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ja-JP")
+                    putExtra(RecognizerIntent.EXTRA_PROMPT, "話してください…")
+                }
+                voiceIntentLauncher.launch(intent)
+            }.onFailure { viewModel.notify("音声入力が利用できません") }
+            return
+        }
+        val baseInput = input
+        sr.setRecognitionListener(object : RecognitionListener {
+            override fun onReadyForSpeech(params: Bundle?) { isListeningVoice = true }
+            override fun onBeginningOfSpeech() {}
+            override fun onRmsChanged(rmsdB: Float) {}
+            override fun onBufferReceived(buffer: ByteArray?) {}
+            override fun onEndOfSpeech() {}
+            override fun onError(error: Int) {
+                isListeningVoice = false
+                if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY || error == SpeechRecognizer.ERROR_CLIENT) {
+                    runCatching { sr.cancel() }
+                }
+            }
+            override fun onResults(results: Bundle?) {
+                isListeningVoice = false
+                val spoken = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
+                if (spoken.isNotBlank()) input = if (baseInput.isBlank()) spoken else "$baseInput $spoken"
+            }
+            override fun onPartialResults(partialResults: Bundle?) {
+                val partial = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
+                if (partial.isNotBlank()) input = if (baseInput.isBlank()) partial else "$baseInput $partial"
+            }
+            override fun onEvent(eventType: Int, params: Bundle?) {}
+        })
+        runCatching {
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ja-JP")
+                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            }
+            sr.startListening(intent)
+        }.onFailure {
+            isListeningVoice = false
+            viewModel.notify("音声入力の開始に失敗しました")
+        }
+    }
+    val micPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) startVoiceRecognition()
+        else viewModel.notify("音声入力にはマイク権限が必要です")
+    }
+    DisposableEffect(speechRecognizer) {
+        onDispose { runCatching { speechRecognizer?.destroy() } }
+    }
     @Suppress("DEPRECATION")
     val clipboard = LocalClipboardManager.current
     val listState = rememberLazyListState()
@@ -275,8 +363,9 @@ fun ChatScreen(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
-                            telemetry.tokensPerSecond?.let { tps ->
-                                val accept = telemetry.draftAcceptancePercent?.let { " · ${it.toInt()}%" }.orEmpty()
+                            val shownTps = liveTokensPerSecond ?: telemetry.tokensPerSecond
+                            shownTps?.let { tps ->
+                                val accept = if (liveTokensPerSecond == null) telemetry.draftAcceptancePercent?.let { " · ${it.toInt()}%" }.orEmpty() else ""
                                 Text(
                                     text = "${"%.1f".format(tps)} tok/s$accept",
                                     style = MaterialTheme.typography.labelSmall,
@@ -296,11 +385,17 @@ fun ChatScreen(
                 color = MaterialTheme.colorScheme.surfaceContainerHigh,
             ) {
                 val cpuText = systemMetrics.cpuPercent?.let { "CPU $it%" }
-                val gpuText = systemMetrics.gpuPercent?.let { "GPU $it%" }
+                val gpuText = when {
+                    systemMetrics.gpuPercent != null && systemMetrics.gpuSource == "gpu-clk" -> "GPU ${systemMetrics.gpuPercent}%(clk)"
+                    systemMetrics.gpuPercent != null -> "GPU ${systemMetrics.gpuPercent}%"
+                    systemMetrics.gpuClockMhz != null -> "GPU ${systemMetrics.gpuClockMhz}MHz"
+                    else -> null
+                }
                 val ramText = if (systemMetrics.ramTotalBytes > 0L) {
                     "RAM ${"%.1f".format(Locale.US, systemMetrics.ramUsedBytes / (1024.0 * 1024.0 * 1024.0))}G"
                 } else null
-                val summary = listOfNotNull(cpuText, gpuText, ramText).joinToString(" · ").ifBlank { "モニター" }
+                val tpsText = if (isGenerating) (liveTokensPerSecond ?: telemetry.tokensPerSecond)?.let { "${"%.1f".format(Locale.US, it)} tok/s" } else null
+                val summary = listOfNotNull(tpsText, cpuText, gpuText, ramText).joinToString(" · ").ifBlank { "モニター" }
                 Row(
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -481,6 +576,27 @@ fun ChatScreen(
                         msg = msg,
                         reasoningExpanded = expanded,
                         lastServerLogLine = lastServerLogLine,
+                        liveTokensPerSecond = if (msg.isStreaming) liveTokensPerSecond else null,
+                        menuExpanded = actionTargetMsg?.id == msg.id,
+                        onDismissMenu = { actionTargetMsg = null },
+                        onCopy = {
+                            clipboard.setText(AnnotatedString(msg.text))
+                            viewModel.notify("コピーしました")
+                            actionTargetMsg = null
+                        },
+                        onSelectText = {
+                            selectingTextMsg = msg
+                            actionTargetMsg = null
+                        },
+                        onEdit = {
+                            editDraft = msg.text
+                            editingMsg = msg
+                            actionTargetMsg = null
+                        },
+                        onRerun = {
+                            viewModel.rerunMessage(msg.id)
+                            actionTargetMsg = null
+                        },
                         onToggleReasoning = { viewModel.toggleReasoning(msg.id, expanded) },
                         onLongPress = { actionTargetMsg = msg },
                     )
@@ -787,6 +903,37 @@ fun ChatScreen(
                         }
                     }
 
+                    // 7b. Voice input microphone button
+                    Surface(
+                        onClick = {
+                            if (isListeningVoice) {
+                                runCatching { speechRecognizer?.stopListening() }
+                                isListeningVoice = false
+                            } else {
+                                val hasMic = ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) ==
+                                    PackageManager.PERMISSION_GRANTED
+                                if (hasMic) startVoiceRecognition()
+                                else micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                            }
+                        },
+                        shape = CircleShape,
+                        color = if (isListeningVoice) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.surfaceContainer,
+                        border = BorderStroke(
+                            1.dp,
+                            if (isListeningVoice) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
+                        ),
+                        modifier = Modifier.size(34.dp),
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = if (isListeningVoice) Icons.Rounded.MicOff else Icons.Rounded.Mic,
+                                contentDescription = if (isListeningVoice) "音声入力停止" else "音声入力",
+                                modifier = Modifier.size(18.dp),
+                                tint = if (isListeningVoice) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+
                     // 8. [↑] / [■] Send / Stop circular button pinned on right
                     FilledIconButton(
                         onClick = {
@@ -853,6 +1000,7 @@ fun ChatScreen(
         SystemMonitorSheet(
             metrics = systemMetrics,
             telemetry = telemetry,
+            liveTokensPerSecond = liveTokensPerSecond,
             onDismiss = { showMonitorSheet = false },
         )
     }
@@ -927,74 +1075,11 @@ fun ChatScreen(
                                     )
                                 }
                                 if (selected) Icon(Icons.Rounded.Check, null, tint = MaterialTheme.colorScheme.primary)
+                                IconButton(onClick = { viewModel.deleteSdModel(m) }) {
+                                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "削除", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
                             }
                         }
-                    }
-                }
-            }
-        }
-    }
-
-    actionTargetMsg?.let { target ->
-        ModalBottomSheet(
-            onDismissRequest = { actionTargetMsg = null },
-            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp)
-                    .navigationBarsPadding()
-                    .padding(bottom = 24.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text("メッセージ操作", style = MaterialTheme.typography.titleMedium)
-                OutlinedButton(
-                    onClick = {
-                        clipboard.setText(AnnotatedString(target.text))
-                        viewModel.notify("コピーしました")
-                        actionTargetMsg = null
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Icon(Icons.Rounded.ContentCopy, null, Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text("コピー")
-                }
-                OutlinedButton(
-                    onClick = {
-                        selectingTextMsg = target
-                        actionTargetMsg = null
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Icon(Icons.Rounded.SelectAll, null, Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text("テキストを選択")
-                }
-                if (target.isUser) {
-                    OutlinedButton(
-                        onClick = {
-                            editDraft = target.text
-                            editingMsg = target
-                            actionTargetMsg = null
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Icon(Icons.Rounded.Edit, null, Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text("編集して再実行")
-                    }
-                    Button(
-                        onClick = {
-                            viewModel.rerunMessage(target.id)
-                            actionTargetMsg = null
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Icon(Icons.Rounded.Refresh, null, Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text("再実行")
                     }
                 }
             }
@@ -1175,6 +1260,9 @@ fun ChatScreen(
                                         color = MaterialTheme.colorScheme.secondary,
                                     )
                                 }
+                                IconButton(onClick = { viewModel.deleteLocalModel(model) }) {
+                                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "削除", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
                             }
                         }
                     }
@@ -1254,153 +1342,248 @@ private fun ChatBubble(
     msg: UiChatMessage,
     reasoningExpanded: Boolean,
     lastServerLogLine: String,
+    liveTokensPerSecond: Double?,
+    menuExpanded: Boolean,
+    onDismissMenu: () -> Unit,
+    onCopy: () -> Unit,
+    onSelectText: () -> Unit,
+    onEdit: () -> Unit,
+    onRerun: () -> Unit,
     onToggleReasoning: () -> Unit,
     onLongPress: () -> Unit,
 ) {
     val contentColor = if (msg.isUser) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
-    Row(
+    val timestampLabel = remember(msg.createdAtMs) {
+        runCatching {
+            SimpleDateFormat("M月d日, H:mm", Locale.JAPAN).format(Date(msg.createdAtMs))
+        }.getOrDefault("")
+    }
+
+    Box(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = if (msg.isUser) Arrangement.End else Arrangement.Start,
+        contentAlignment = if (msg.isUser) Alignment.CenterEnd else Alignment.CenterStart,
     ) {
-        Surface(
-            shape = if (msg.isUser) {
-                RoundedCornerShape(24.dp, 24.dp, 6.dp, 24.dp)
-            } else {
-                RoundedCornerShape(24.dp, 24.dp, 24.dp, 6.dp)
-            },
-            color = if (msg.isUser) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
-            modifier = Modifier
-                .widthIn(max = 350.dp)
-                .clip(
-                    if (msg.isUser) RoundedCornerShape(24.dp, 24.dp, 6.dp, 24.dp)
-                    else RoundedCornerShape(24.dp, 24.dp, 24.dp, 6.dp),
+        if (msg.isUser) {
+            Box {
+                Surface(
+                    shape = RoundedCornerShape(22.dp, 22.dp, 6.dp, 22.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    modifier = Modifier
+                        .widthIn(max = 520.dp)
+                        .clip(RoundedCornerShape(22.dp, 22.dp, 6.dp, 22.dp))
+                        .combinedClickable(onClick = {}, onLongClick = onLongPress),
+                ) {
+                    Text(
+                        text = msg.text,
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = contentColor,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                    )
+                }
+                MessageContextMenu(
+                    expanded = menuExpanded,
+                    isUser = true,
+                    timestampLabel = timestampLabel,
+                    onDismiss = onDismissMenu,
+                    onCopy = onCopy,
+                    onSelectText = onSelectText,
+                    onEdit = onEdit,
+                    onRerun = onRerun,
                 )
-                .combinedClickable(onClick = {}, onLongClick = onLongPress),
-        ) {
-            Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
-                if (!msg.isUser && (msg.reasoning.isNotBlank() || msg.isThinkingInProgress)) {
-                    Row(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable(onClick = onToggleReasoning)
-                            .padding(bottom = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        if (msg.isThinkingInProgress) {
-                            LoadingIndicator(modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(6.dp))
-                        }
-                        Text(
-                            text = when {
-                                msg.isThinkingInProgress -> "思考中…"
-                                reasoningExpanded -> "思考を隠す"
-                                else -> "思考を表示"
-                            },
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.primary,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        Icon(
-                            if (reasoningExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                            null,
-                            Modifier.size(16.dp),
-                            tint = MaterialTheme.colorScheme.primary,
-                        )
-                    }
-                    AnimatedVisibility(visible = reasoningExpanded && msg.reasoning.isNotBlank()) {
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = MaterialTheme.colorScheme.surfaceContainer,
-                            modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
-                        ) {
-                            Text(
-                                text = msg.reasoning,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(10.dp),
-                            )
-                        }
-                    }
-                }
-
-                // Inline tool call execution cards.
-                if (!msg.isUser && msg.toolCalls.isNotEmpty()) {
-                    Column(
-                        modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        msg.toolCalls.forEach { tc ->
-                            ToolCallCard(tc)
-                        }
-                    }
-                }
-
-                // Embedded image generated by diffusion.cpp plugin.
-                if (!msg.generatedImagePath.isNullOrBlank()) {
-                    val bitmap = remember(msg.generatedImagePath) {
-                        runCatching {
-                            val f = File(msg.generatedImagePath)
-                            if (f.isFile) BitmapFactory.decodeFile(f.absolutePath)?.asImageBitmap() else null
-                        }.getOrNull()
-                    }
-                    if (bitmap != null) {
-                        Image(
-                            bitmap = bitmap,
-                            contentDescription = "生成画像",
-                            contentScale = ContentScale.FillWidth,
+            }
+        } else {
+            // Full-width assistant response directly on canvas (matching screenshot 2 ChatGPT style).
+            Box(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .combinedClickable(onClick = {}, onLongClick = onLongPress)
+                        .padding(horizontal = 4.dp, vertical = 6.dp),
+                ) {
+                    if (msg.reasoning.isNotBlank() || msg.isThinkingInProgress) {
+                        Row(
                             modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(bottom = 8.dp)
-                                .clip(RoundedCornerShape(14.dp)),
-                        )
-                    }
-                }
-
-                if (msg.isStreaming && msg.text.isEmpty() && !msg.isThinkingInProgress && msg.toolCalls.isEmpty()) {
-                    var waitSec by remember(msg.id) { mutableIntStateOf(0) }
-                    LaunchedEffect(msg.id) {
-                        while (true) {
-                            delay(1000)
-                            waitSec++
-                        }
-                    }
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        LoadingIndicator(modifier = Modifier.size(22.dp))
-                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable(onClick = onToggleReasoning)
+                                .padding(bottom = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (msg.isThinkingInProgress) {
+                                LoadingIndicator(modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                            }
+                            val liveSuffix = if (msg.isThinkingInProgress && liveTokensPerSecond != null) {
+                                " · ${"%.1f".format(Locale.US, liveTokensPerSecond)} tok/s"
+                            } else ""
                             Text(
-                                text = if (waitSec >= 2) "プロンプト処理中・応答待機中… (${waitSec}秒)" else "応答を生成中…",
+                                text = when {
+                                    msg.isThinkingInProgress -> "思考中…$liveSuffix"
+                                    reasoningExpanded -> "思考を隠す"
+                                    else -> "思考を表示"
+                                },
                                 style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                color = MaterialTheme.colorScheme.primary,
+                                fontWeight = FontWeight.SemiBold,
                             )
-                            if (waitSec >= 3 && lastServerLogLine.isNotBlank()) {
+                            Icon(
+                                if (reasoningExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                null,
+                                Modifier.size(16.dp),
+                                tint = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                        AnimatedVisibility(visible = reasoningExpanded && msg.reasoning.isNotBlank()) {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainer,
+                                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                            ) {
                                 Text(
-                                    text = lastServerLogLine,
-                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
+                                    text = msg.reasoning,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(12.dp),
                                 )
                             }
                         }
                     }
-                } else if (msg.isUser) {
-                    Text(text = msg.text, style = MaterialTheme.typography.bodyLarge, color = contentColor)
-                } else if (msg.text.isNotEmpty()) {
-                    MarkdownText(markdown = msg.text, textColor = contentColor)
+
+                    if (msg.toolCalls.isNotEmpty()) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            msg.toolCalls.forEach { tc -> ToolCallCard(tc) }
+                        }
+                    }
+
+                    if (!msg.generatedImagePath.isNullOrBlank()) {
+                        val bitmap = remember(msg.generatedImagePath) {
+                            runCatching {
+                                val f = File(msg.generatedImagePath)
+                                if (f.isFile) BitmapFactory.decodeFile(f.absolutePath)?.asImageBitmap() else null
+                            }.getOrNull()
+                        }
+                        if (bitmap != null) {
+                            Image(
+                                bitmap = bitmap,
+                                contentDescription = "生成画像",
+                                contentScale = ContentScale.FillWidth,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(bottom = 8.dp)
+                                    .clip(RoundedCornerShape(14.dp)),
+                            )
+                        }
+                    }
+
+                    if (msg.isStreaming && msg.text.isEmpty() && !msg.isThinkingInProgress && msg.toolCalls.isEmpty()) {
+                        var waitSec by remember(msg.id) { mutableIntStateOf(0) }
+                        LaunchedEffect(msg.id) {
+                            while (true) {
+                                delay(1000)
+                                waitSec++
+                            }
+                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            LoadingIndicator(modifier = Modifier.size(22.dp))
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = if (waitSec >= 2) "プロンプト処理中・応答待機中… (${waitSec}秒)" else "応答を生成中…",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                if (waitSec >= 3 && lastServerLogLine.isNotBlank()) {
+                                    Text(
+                                        text = lastServerLogLine,
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                    } else if (msg.text.isNotEmpty()) {
+                        MarkdownText(markdown = msg.text, textColor = contentColor)
+                    }
+
+                    val shownTps = if (msg.isStreaming) liveTokensPerSecond else msg.tokensPerSecond
+                    if (shownTps != null) {
+                        Spacer(Modifier.height(6.dp))
+                        val accept = if (!msg.isStreaming) msg.draftAcceptancePercent?.let { " · 採用 ${it.toInt()}%" }.orEmpty() else ""
+                        Text(
+                            text = "${"%.1f".format(Locale.US, shownTps)} tok/s$accept",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
-                if (!msg.isUser && msg.tokensPerSecond != null && !msg.isStreaming) {
-                    Spacer(Modifier.height(4.dp))
-                    val accept = msg.draftAcceptancePercent?.let { " · 採用 ${it.toInt()}%" }.orEmpty()
-                    Text(
-                        text = "${"%.1f".format(msg.tokensPerSecond)} tok/s$accept",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
+                MessageContextMenu(
+                    expanded = menuExpanded,
+                    isUser = false,
+                    timestampLabel = timestampLabel,
+                    onDismiss = onDismissMenu,
+                    onCopy = onCopy,
+                    onSelectText = onSelectText,
+                    onEdit = onEdit,
+                    onRerun = onRerun,
+                )
             }
+        }
+    }
+}
+
+@Composable
+private fun MessageContextMenu(
+    expanded: Boolean,
+    isUser: Boolean,
+    timestampLabel: String,
+    onDismiss: () -> Unit,
+    onCopy: () -> Unit,
+    onSelectText: () -> Unit,
+    onEdit: () -> Unit,
+    onRerun: () -> Unit,
+) {
+    DropdownMenu(
+        expanded = expanded,
+        onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(18.dp),
+    ) {
+        if (timestampLabel.isNotBlank()) {
+            Text(
+                text = timestampLabel,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+            )
+            HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp))
+        }
+        DropdownMenuItem(
+            leadingIcon = { Icon(Icons.Rounded.ContentCopy, null, Modifier.size(18.dp)) },
+            text = { Text("コピー") },
+            onClick = onCopy,
+        )
+        DropdownMenuItem(
+            leadingIcon = { Icon(Icons.Rounded.SelectAll, null, Modifier.size(18.dp)) },
+            text = { Text("テキストを選択") },
+            onClick = onSelectText,
+        )
+        if (isUser) {
+            DropdownMenuItem(
+                leadingIcon = { Icon(Icons.Rounded.Edit, null, Modifier.size(18.dp)) },
+                text = { Text("メッセージを編集") },
+                onClick = onEdit,
+            )
+            DropdownMenuItem(
+                leadingIcon = { Icon(Icons.Rounded.Refresh, null, Modifier.size(18.dp)) },
+                text = { Text("再実行") },
+                onClick = onRerun,
+            )
         }
     }
 }
