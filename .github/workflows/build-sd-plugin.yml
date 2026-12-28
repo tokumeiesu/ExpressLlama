@@ -1,18 +1,10 @@
 name: Build Diffusion Engine Plugin (stable-diffusion.cpp)
 
 on:
-  schedule:
-    - cron: "0 5 * * *"
-  push:
-    branches: [main]
-    paths:
-      - "engine-plugin-sd/**"
-      - "scripts/build_sd_plugin.sh"
-      - ".github/workflows/build-sd-plugin.yml"
   workflow_dispatch:
     inputs:
       sd_ref:
-        description: "leejet/stable-diffusion.cpp branch or tag"
+        description: "Legacy standalone SD plugin ref (diffusion.cpp is now embedded inside :app)"
         required: false
         default: "master"
         type: string

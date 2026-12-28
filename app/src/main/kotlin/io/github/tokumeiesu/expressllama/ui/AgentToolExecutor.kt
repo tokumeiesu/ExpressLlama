@@ -479,8 +479,8 @@ class AgentToolExecutor(
             appendLine("- ${e.variant.id}: ${e.llamaTag} (build=${e.llamaBuild}, backends=${e.backends.joinToString(",")}, htp=${e.availableHtpArches.joinToString(",")})")
         }
         val linux = linuxBridge.queryStatus()
-        appendLine("Linux Plugin (DroidDeck GPL-3.0): plugin=${linux.pluginInstalled} proot=${linux.prootReady} rootfs=${linux.rootfsInstalled}")
-        appendLine("Diffusion Plugin (stable-diffusion.cpp MIT): ${host.sdEngine?.versionTag ?: "未導入"} (models=${host.sdModels.size})")
+        appendLine("Embedded Linux (DroidDeck GPL-3.0): proot=${linux.prootReady} wayland=${linux.waylandReady} rootfs=${linux.rootfsInstalled} desktop=${linux.desktopInstalled}")
+        appendLine("Embedded Diffusion (stable-diffusion.cpp MIT): ${host.sdEngine?.versionTag ?: "未内蔵"} (models=${host.sdModels.size})")
     }.trim()
 
     private fun buildModelInfo(host: AgentHostCallbacks): String {

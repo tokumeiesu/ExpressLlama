@@ -346,4 +346,32 @@ class LinkerAndPropsTest {
         )
         assertTrue(reqOffFallback.contains("\"enable_thinking\":false"))
     }
+
+    @Test
+    fun failureClassifier_recognizesOpenClMoeMulMatIdCrash() {
+        val crashLogs = listOf(
+            "0.08.023.648 E ggml_opencl: status error -30 at /__w/llama.cpp/llama.cpp/ggml/src/ggml-opencl/ops/mul_mat_id.cpp:666",
+            "/__w/llama.cpp/llama.cpp/ggml/src/ggml-opencl/ops/mul_mat_id.cpp:666: GGML_ASSERT(0) failed",
+            "2: 0x6fbd92bc94 ggml_abort",
+            "4: 0x6fc4b6d4c8 _Z18ggml_cl_mul_mat_idP12ggml_backendPK11ggml_tensorS3_PS1_",
+        )
+        assertEquals(FailureKind.BACKEND_ERROR, FailureClassifier.classify(crashLogs))
+        assertTrue(FailureClassifier.isOpenClMoeKernelCrash(crashLogs))
+    }
+
+    @Test
+    fun diffusionCapabilities_parsesLatestFlags() {
+        val caps = DiffusionCapabilities.parseHelpOutput(
+            helpText = "--diffusion-fa --vae-tiling --mmap --offload-to-cpu --clip-on-cpu",
+            backends = setOf("vulkan", "cpu"),
+            hardwareVulkanOk = true,
+        )
+        assertTrue(caps.isProbed)
+        assertTrue(caps.supportsDiffusionFa)
+        assertTrue(caps.supportsVaeTiling)
+        assertTrue(caps.supportsMmap)
+        assertTrue(caps.supportsOffloadToCpu)
+        assertTrue(caps.supportsVulkanBackend)
+        assertTrue(caps.displaySummary().contains("Vulkan"))
+    }
 }

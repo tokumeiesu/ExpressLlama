@@ -1,17 +1,10 @@
 name: Build Linux Runtime Plugin (GPL-3.0)
 
 on:
-  schedule:
-    - cron: "0 4 * * 1"
-  push:
-    branches: [main]
-    paths:
-      - "engine-plugin-linux/**"
-      - ".github/workflows/build-linux-plugin.yml"
   workflow_dispatch:
     inputs:
       plugin_tag:
-        description: "Plugin version tag (e.g. 0.1.0)"
+        description: "Legacy standalone plugin tag (Linux is now embedded inside :app)"
         required: false
         default: "0.1.0"
         type: string

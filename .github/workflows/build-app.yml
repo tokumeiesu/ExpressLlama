@@ -12,7 +12,100 @@ permissions:
   contents: write
 
 jobs:
+  build-native-linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore cached embedded Linux binaries
+        id: cache-linux
+        uses: actions/cache@v4
+        with:
+          path: dist/linux-jnilibs
+          key: embedded-linux-${{ hashFiles('app/src/main/cpp/droiddeck/**', 'third_party/droiddeck-proot/**', 'scripts/build_embedded_linux.sh', 'app/src/main/jniLibs/arm64-v8a/libffi.so') }}
+
+      - uses: android-actions/setup-android@v4
+        if: steps.cache-linux.outputs.cache-hit != 'true'
+        with:
+          log-accepted-android-sdk-licenses: false
+
+      - name: Build DroidDeck PRoot & Wayland compositor
+        if: steps.cache-linux.outputs.cache-hit != 'true'
+        run: |
+          sdkmanager "ndk;29.0.14206865"
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends ninja-build cmake gawk patch make curl git
+          chmod +x scripts/build_embedded_linux.sh
+          ANDROID_NDK="${ANDROID_HOME}/ndk/29.0.14206865" ./scripts/build_embedded_linux.sh dist/linux-jnilibs
+
+      - name: Upload embedded Linux native libs
+        uses: actions/upload-artifact@v4
+        with:
+          name: embedded-linux-jnilibs
+          path: dist/linux-jnilibs/*.so
+
+  build-native-sd:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read pinned stable-diffusion.cpp commit
+        id: sd-ver
+        run: |
+          source third_party/stable-diffusion.env
+          echo "sd_repo=$SD_REPO" >> "$GITHUB_OUTPUT"
+          echo "sd_commit=$SD_COMMIT" >> "$GITHUB_OUTPUT"
+
+      - name: Restore cached embedded diffusion.cpp binary
+        id: cache-sd
+        uses: actions/cache@v4
+        with:
+          path: |
+            dist/sd-jnilibs
+            dist/sd-assets
+          key: embedded-sd-${{ steps.sd-ver.outputs.sd_commit }}-${{ hashFiles('scripts/build_embedded_sd.sh') }}
+
+      - uses: android-actions/setup-android@v4
+        if: steps.cache-sd.outputs.cache-hit != 'true'
+        with:
+          log-accepted-android-sdk-licenses: false
+
+      - name: Install NDK r29 and LunarG Vulkan SDK
+        if: steps.cache-sd.outputs.cache-hit != 'true'
+        run: |
+          sdkmanager "ndk;29.0.14206865"
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends ninja-build cmake libvulkan-dev wget
+          wget -qO - https://packages.lunarg.com/lunarg-signing-key-pub.asc | sudo tee /etc/apt/trusted.gpg.d/lunarg.asc >/dev/null
+          sudo wget -qO /etc/apt/sources.list.d/lunarg-vulkan-noble.list https://packages.lunarg.com/vulkan/lunarg-vulkan-noble.list
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends vulkan-sdk
+          echo "ANDROID_NDK=${ANDROID_HOME}/ndk/29.0.14206865" >> "$GITHUB_ENV"
+          echo "VULKAN_GLSLC_EXECUTABLE=$(command -v glslc)" >> "$GITHUB_ENV"
+
+      - name: Checkout leejet/stable-diffusion.cpp (pinned)
+        if: steps.cache-sd.outputs.cache-hit != 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: leejet/stable-diffusion.cpp
+          ref: ${{ steps.sd-ver.outputs.sd_commit }}
+          path: sd-cpp-src
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Cross-compile stripped static sd-cli directly for app APK
+        if: steps.cache-sd.outputs.cache-hit != 'true'
+        run: |
+          chmod +x scripts/build_embedded_sd.sh
+          ./scripts/build_embedded_sd.sh sd-cpp-src dist/sd-jnilibs dist/sd-assets/sd-engine-meta.json
+
+      - name: Upload embedded diffusion.cpp artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: embedded-sd-native
+          path: |
+            dist/sd-jnilibs/*
+            dist/sd-assets/*
+
   build-and-test:
+    needs: [build-native-linux, build-native-sd]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -25,6 +118,20 @@ jobs:
       - uses: android-actions/setup-android@v4
         with:
           log-accepted-android-sdk-licenses: false
+
+      - name: Download embedded Linux & diffusion.cpp native binaries
+        uses: actions/download-artifact@v4
+        with:
+          path: dist/native-in
+
+      - name: Stage embedded native libraries and metadata into app
+        run: |
+          mkdir -p app/src/main/jniLibs/arm64-v8a app/src/main/assets
+          cp -f dist/native-in/embedded-linux-jnilibs/*.so app/src/main/jniLibs/arm64-v8a/
+          cp -f dist/native-in/embedded-sd-native/sd-jnilibs/*.so app/src/main/jniLibs/arm64-v8a/
+          cp -f dist/native-in/embedded-sd-native/sd-assets/sd-engine-meta.json app/src/main/assets/
+          chmod 0755 app/src/main/jniLibs/arm64-v8a/*.so
+          ls -lh app/src/main/jniLibs/arm64-v8a/ app/src/main/assets/sd-engine-meta.json
 
       - name: Restore signing keystore (optional secret)
         env:
@@ -46,7 +153,7 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/app-v* ]]; then
             GRADLE_PROPS+=("-PappVersionName=${GITHUB_REF_NAME#app-v}")
           fi
-          ./gradlew :core-model:test :core-hf:test :core-agent:test :core-runtime:testDebugUnitTest :app:assembleRelease :engine-plugin-linux:assembleRelease :engine-plugin-sd:assembleRelease "${GRADLE_PROPS[@]}" --no-daemon
+          ./gradlew :core-model:test :core-hf:test :core-agent:test :core-runtime:testDebugUnitTest :app:assembleRelease "${GRADLE_PROPS[@]}" --no-daemon
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
@@ -77,7 +184,7 @@ jobs:
             --manifest dist/manifest.json --kind app --apk "dist/${APK_NAME}" \
             --version-name "$VERSION" --version-code "${GITHUB_RUN_NUMBER}" \
             --download-url "$URL" --signer-sha256 "$SIGNER_SHA" --channel stable \
-            --notes "ExpressLlama ${VERSION}"
+            --notes "ExpressLlama ${VERSION} (DroidDeck Linux + stable-diffusion.cpp 完全内蔵)"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "dist/${APK_NAME}" "dist/manifest.json" --clobber
           else

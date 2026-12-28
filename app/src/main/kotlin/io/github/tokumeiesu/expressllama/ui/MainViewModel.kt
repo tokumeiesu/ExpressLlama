@@ -88,17 +88,19 @@ import io.github.tokumeiesu.expressllama.core.model.ContextManager
 import io.github.tokumeiesu.expressllama.core.model.SpeedBenchmarkRecord
 import io.github.tokumeiesu.expressllama.core.model.StoragePaths
 import io.github.tokumeiesu.expressllama.core.runtime.ContextOverflowException
+import io.github.tokumeiesu.expressllama.core.runtime.DiffusionCapabilities
 import io.github.tokumeiesu.expressllama.core.runtime.DiffusionRunner
+import io.github.tokumeiesu.expressllama.core.runtime.FailureClassifier
 import io.github.tokumeiesu.expressllama.core.runtime.InstalledSdEngine
-import io.github.tokumeiesu.expressllama.core.runtime.LINUX_PLUGIN_PACKAGE
 import io.github.tokumeiesu.expressllama.core.runtime.LinuxRuntimeBridge
 import io.github.tokumeiesu.expressllama.core.runtime.LinuxRuntimeStatus
-import io.github.tokumeiesu.expressllama.core.runtime.SD_PLUGIN_PACKAGE
 import io.github.tokumeiesu.expressllama.core.runtime.SdEngineLocator
 import io.github.tokumeiesu.expressllama.core.runtime.SdGenerationParams
 import io.github.tokumeiesu.expressllama.core.runtime.SdGenerationResult
 import io.github.tokumeiesu.expressllama.core.runtime.SdModelBundle
 import io.github.tokumeiesu.expressllama.core.runtime.SdModelScanner
+import io.github.tokumeiesu.expressllama.linux.DroidDeckDesktopInstaller
+import io.github.tokumeiesu.expressllama.linux.LinuxInstallProgress
 import io.github.tokumeiesu.expressllama.data.AgentScheduleWorker
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.serialization.encodeToString
@@ -247,6 +249,12 @@ class MainViewModel @Inject constructor(
 
     private val _sdEngine = MutableStateFlow<InstalledSdEngine?>(null)
     val sdEngine: StateFlow<InstalledSdEngine?> = _sdEngine.asStateFlow()
+
+    private val _diffusionCapabilities = MutableStateFlow(DiffusionCapabilities.DEFAULT)
+    val diffusionCapabilities: StateFlow<DiffusionCapabilities> = _diffusionCapabilities.asStateFlow()
+
+    private val _linuxInstallProgress = MutableStateFlow(LinuxInstallProgress("未導入"))
+    val linuxInstallProgress: StateFlow<LinuxInstallProgress> = _linuxInstallProgress.asStateFlow()
 
     private val _sdModels = MutableStateFlow<List<SdModelBundle>>(emptyList())
     val sdModels: StateFlow<List<SdModelBundle>> = _sdModels.asStateFlow()
@@ -416,7 +424,11 @@ class MainViewModel @Inject constructor(
     private fun refreshAgentEnvironment() {
         viewModelScope.launch(Dispatchers.IO) {
             _linuxStatus.value = linuxBridge.queryStatus()
-            _sdEngine.value = SdEngineLocator.find(context)
+            val sd = SdEngineLocator.find(context)
+            _sdEngine.value = sd
+            if (sd != null) {
+                _diffusionCapabilities.value = diffusionRunner.probeCapabilities(sd, _hardware.value)
+            }
             val dirs = listOf(
                 StoragePaths.DEFAULT_SD_MODELS_DIR,
                 settings.value.modelsDir,
@@ -439,20 +451,36 @@ class MainViewModel @Inject constructor(
         refreshAgentEnvironment()
     }
 
-    fun installLinuxRootfs() {
+    fun installEmbeddedLinuxDesktop(includeDesktopPack: Boolean = true) {
+        if (_linuxInstallProgress.value.isRunning) return
         viewModelScope.launch(Dispatchers.IO) {
-            val msg = linuxBridge.triggerRootfsInstall()
-            _statusMessage.value = msg
+            val result = DroidDeckDesktopInstaller.installRuntimeAndDesktop(
+                context = context,
+                installDesktopPack = includeDesktopPack,
+                onProgress = { _linuxInstallProgress.value = it },
+            )
+            result.onSuccess { msg ->
+                _statusMessage.value = msg
+            }.onFailure { e ->
+                _statusMessage.value = "Linux 導入エラー: ${e.message}"
+            }
             _linuxStatus.value = linuxBridge.queryStatus()
         }
     }
 
-    fun launchLinuxDesktop() {
-        viewModelScope.launch(Dispatchers.IO) {
-            val msg = linuxBridge.launchDesktop()
-            _statusMessage.value = msg
-        }
+    fun linuxGuestRuntimeDir(): File = linuxBridge.guestRuntimeDir()
+
+    fun startLinuxDesktopProcess(onLog: (String) -> Unit): Process? = linuxBridge.startDesktopProcess(onLog)
+
+    fun isLinuxSoftwareCompositor(): Boolean = linuxBridge.isSoftwareCompositorForced()
+
+    fun setLinuxSoftwareCompositor(enabled: Boolean) {
+        linuxBridge.setSoftwareCompositorForced(enabled)
+        _statusMessage.value = if (enabled) "Linux 描画をソフトウェアモードに設定しました" else "Linux 描画を OpenGL/GPU モードに設定しました"
     }
+
+    suspend fun runEmbeddedLinuxCommand(command: String, timeoutSeconds: Int = 90) =
+        linuxBridge.runLinuxCommand(command = command, cwd = "/root", timeoutSeconds = timeoutSeconds)
 
     fun setMaxOutputTokens(value: Int) {
         val activeModel = _models.value.firstOrNull { it.id == settings.value.activeModelId }
@@ -634,10 +662,15 @@ class MainViewModel @Inject constructor(
             var forceNoHost = false
             var forceAdrenoLargeBuffer = false
             var forceDisableCompanions = false
+            var disableOpenClMoeGemmIq = false
+            var forceOpenClMoeGemvOnly = false
+            var disableMoeCacheFit = false
             var triedDisableOptional = false
             var triedSafeMemory = false
+            var triedOpenClMoeSafe = false
+            var triedOpenClGemvOnly = false
 
-            for (attempt in 0 until 4) {
+            for (attempt in 0 until 6) {
                 val cfg = AutoAcceleratorSelector.resolve(
                     hardware = _hardware.value,
                     model = model,
@@ -656,6 +689,9 @@ class MainViewModel @Inject constructor(
                     forceNoHost = forceNoHost,
                     forceAdrenoLargeBuffer = forceAdrenoLargeBuffer,
                     forceDisableCompanions = forceDisableCompanions,
+                    disableOpenClMoeGemmIq = disableOpenClMoeGemmIq,
+                    forceOpenClMoeGemvOnly = forceOpenClMoeGemvOnly,
+                    disableMoeCacheFit = disableMoeCacheFit,
                 )
                 EngineForegroundService.start(context, "${model.displayName} (${cfg.badgeLabel})")
                 val ok = processManager.start(engine, cfg, localPort, apiKey = currentApiKey(s))
@@ -700,6 +736,26 @@ class MainViewModel @Inject constructor(
                             speculative = SpeculativeMode.NONE,
                             speculativeTypeId = "none",
                         )
+                        continue
+                    }
+                }
+
+                // 1b) Recover from OpenCL MoE prefill kernel / sub-buffer crashes (e.g. mul_mat_id.cpp status -30)
+                // while staying on Adreno OpenCL before ever falling back to Hexagon/CPU.
+                val logs = failState?.lastLogs.orEmpty()
+                if (cfg.backend == BackendType.OPENCL_ADRENO &&
+                    (FailureClassifier.isOpenClMoeKernelCrash(logs) || (kind == FailureKind.BACKEND_ERROR && model.isMoe))
+                ) {
+                    if (!triedOpenClMoeSafe && cfg.env["GGML_OPENCL_MOE_GEMM_IQ"] != "0") {
+                        triedOpenClMoeSafe = true
+                        disableOpenClMoeGemmIq = true
+                        continue
+                    }
+                    if (!triedOpenClGemvOnly) {
+                        triedOpenClGemvOnly = true
+                        disableOpenClMoeGemmIq = true
+                        forceOpenClMoeGemvOnly = true
+                        disableMoeCacheFit = true
                         continue
                     }
                 }
@@ -1394,7 +1450,7 @@ class MainViewModel @Inject constructor(
         onProgress: (String) -> Unit,
     ): SdGenerationResult {
         val sdEng = SdEngineLocator.find(context).also { _sdEngine.value = it }
-            ?: return SdGenerationResult(ok = false, error = "diffusion.cpp プラグイン (io.github.tokumeiesu.expressllama.engine.sd) が未インストールです。")
+            ?: return SdGenerationResult(ok = false, error = "内蔵 diffusion.cpp エンジン (libsd_cli.so) が見つかりません。CI ビルド版 APK をご利用ください。")
         val dirs = listOf(
             StoragePaths.DEFAULT_SD_MODELS_DIR,
             settings.value.modelsDir,
@@ -1430,6 +1486,7 @@ class MainViewModel @Inject constructor(
                 rawParams = params,
                 hardware = _hardware.value,
                 outputDir = generatedImagesDir,
+                capabilities = _diffusionCapabilities.value,
                 onProgress = { line ->
                     _agentSwapBanner.value = "画像生成中: $line"
                     onProgress(line)
@@ -1656,7 +1713,7 @@ class MainViewModel @Inject constructor(
             settingsStore.update { it.copy(failureHistory = emptyList(), speedHistory = emptyList()) }
             refreshEnvironmentAndProbe()
             _models.value.firstOrNull { it.id == settings.value.activeModelId }?.let { loadModel(it) }
-            _statusMessage.value = "最速バックエンドと最新 llama.cpp 最適化を再検出しています…"
+            _statusMessage.value = "最速バックエンドと最新 llama.cpp / diffusion.cpp 最適化を再検出しています…"
         }
     }
 
@@ -1941,55 +1998,24 @@ class MainViewModel @Inject constructor(
         }
     }
 
-    private fun installedPackageVersionCode(pkg: String): Int = runCatching {
-        context.packageManager.getPackageInfo(pkg, 0).longVersionCode.toInt()
-    }.getOrDefault(0)
-
     fun checkForUpdates(silent: Boolean = false) {
         viewModelScope.launch {
             val repo = settings.value.githubRepo.trim().ifBlank { BuildConfig.DEFAULT_GITHUB_REPO }
             val preferredVariant = _hardware.value.preferredEngineVariant
             val installedBuild = pluginLocator.find(preferredVariant)?.llamaBuild ?: 0
-            val installedLinux = installedPackageVersionCode(LINUX_PLUGIN_PACKAGE)
-            val installedSd = installedPackageVersionCode(SD_PLUGIN_PACKAGE)
             val urls = listOf(
                 "https://github.com/$repo/releases/download/app-latest/manifest.json",
                 "https://github.com/$repo/releases/download/engine-${preferredVariant.id}-latest/manifest.json",
-                "https://github.com/$repo/releases/download/engine-linux-latest/manifest.json",
-                "https://github.com/$repo/releases/download/engine-sd-latest/manifest.json",
             )
             val updates = updater.fetchUpdates(
                 manifestUrls = urls,
                 currentAppVersionCode = BuildConfig.VERSION_CODE,
                 preferredVariant = preferredVariant,
                 installedEngineBuild = installedBuild,
-                installedLinuxBuild = installedLinux,
-                installedSdBuild = installedSd,
             )
             _availableUpdates.value = updates
             if (!silent) {
-                _statusMessage.value = if (updates.isEmpty()) "すべて最新バージョンです" else "${updates.size}件の更新・導入可能プラグインがあります"
-            }
-        }
-    }
-
-    fun installOrUpdatePlugin(variant: String) {
-        viewModelScope.launch {
-            val repo = settings.value.githubRepo.trim().ifBlank { BuildConfig.DEFAULT_GITHUB_REPO }
-            val url = "https://github.com/$repo/releases/download/engine-$variant-latest/manifest.json"
-            val updates = updater.fetchUpdates(
-                manifestUrls = listOf(url),
-                currentAppVersionCode = Int.MAX_VALUE,
-                preferredVariant = _hardware.value.preferredEngineVariant,
-                installedEngineBuild = Int.MAX_VALUE,
-                installedLinuxBuild = if (variant == "linux") 0 else -1,
-                installedSdBuild = if (variant == "sd") 0 else -1,
-            )
-            val target = updates.firstOrNull { it is AvailableUpdate.EngineUpdate && it.entry.variant == variant }
-            if (target != null) {
-                startUpdate(target)
-            } else {
-                _statusMessage.value = "$variant プラグインの最新リリースがまだ公開されていません。GitHub Actions でビルド後に自動導入できます。"
+                _statusMessage.value = if (updates.isEmpty()) "すべて最新バージョンです" else "${updates.size}件の更新が利用可能です"
             }
         }
     }
@@ -2114,6 +2140,10 @@ class MainViewModel @Inject constructor(
             }
             val caps = engineCapabilities.value
             appendLine("Engine Capabilities: probed=${caps.isProbed} (flags=${caps.supportedFlags.size}) specTypes=${caps.speculativeTypes.joinToString(",")} fit=${caps.supportsFit} moeCacheFit=${caps.supportsMoeCacheFit} lazy=${caps.supportsLazyMode} lora=${caps.supportsLora} loraScaled=${caps.supportsLoraScaled} cvec=${caps.supportsControlVector} mmproj=${caps.supportsMmproj} spec=${caps.supportsSpecType} vocoder=${caps.supportsVocoder}")
+            val sdCaps = _diffusionCapabilities.value
+            appendLine("Diffusion (Embedded): engine=${_sdEngine.value?.versionTag ?: "none"} probed=${sdCaps.isProbed} (flags=${sdCaps.supportedFlags.size}) vulkan=${sdCaps.supportsVulkanBackend} fa=${sdCaps.supportsDiffusionFa || sdCaps.supportsFlashAttn} models=${_sdModels.value.size}")
+            val linux = _linuxStatus.value
+            appendLine("Linux (Embedded DroidDeck): proot=${linux.prootReady} wayland=${linux.waylandReady} rootfs=${linux.rootfsInstalled} desktop=${linux.desktopInstalled} detail=${linux.statusDetail}")
             serverProps.value?.let { p ->
                 appendLine("Server Props: effortLevels=${p.reasoningEffortLevels.joinToString(",")} enableThinking=${p.supportsEnableThinking} tools=${p.supportsTools} vision=${p.supportsVision} slotCtx=${p.slotContextSize}")
             }

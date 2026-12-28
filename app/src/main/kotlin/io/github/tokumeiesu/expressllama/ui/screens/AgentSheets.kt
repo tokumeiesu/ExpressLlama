@@ -147,7 +147,29 @@ fun ContextControlSheet(
                 }
             }
 
-            Text("コンテキスト上限（開始前・途中いつでも変更可）", style = MaterialTheme.typography.labelLarge)
+            val ctxMax = maxOf(currentLimit, modelMaxContext.takeIf { it > 0 } ?: 131072).coerceAtLeast(2048)
+            var ctxSlider by remember(contextSettings.selectedContextSize, currentLimit, ctxMax) {
+                mutableFloatStateOf(
+                    (if (contextSettings.selectedContextSize > 0) contextSettings.selectedContextSize else currentLimit)
+                        .coerceIn(2048, ctxMax)
+                        .toFloat(),
+                )
+            }
+            val snappedCtx = ((ctxSlider / 1024f).roundToInt() * 1024).coerceIn(2048, ctxMax)
+
+            Text(
+                "コンテキスト上限: ${if (contextSettings.selectedContextSize == 0) "自動 (${fmtNum(currentLimit)})" else fmtNum(snappedCtx)} / ${fmtNum(ctxMax)}",
+                style = MaterialTheme.typography.labelLarge,
+            )
+            Slider(
+                value = ctxSlider.coerceIn(2048f, ctxMax.toFloat()),
+                onValueChange = { ctxSlider = it },
+                onValueChangeFinished = {
+                    val target = ((ctxSlider / 1024f).roundToInt() * 1024).coerceIn(2048, ctxMax)
+                    onSelectContextSize(target)
+                },
+                valueRange = 2048f..ctxMax.toFloat(),
+            )
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 FilterChip(
                     selected = contextSettings.selectedContextSize == 0,

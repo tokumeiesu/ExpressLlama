@@ -29,6 +29,9 @@ object AutoAcceleratorSelector {
         forceNoHost: Boolean = false,
         forceAdrenoLargeBuffer: Boolean = false,
         forceDisableCompanions: Boolean = false,
+        disableOpenClMoeGemmIq: Boolean = false,
+        forceOpenClMoeGemvOnly: Boolean = false,
+        disableMoeCacheFit: Boolean = false,
     ): ResolvedLaunchConfig {
         val failedPairs = failures
             .filter { it.modelId == model.id }
@@ -133,6 +136,8 @@ object AutoAcceleratorSelector {
             deviceArg = deviceArg,
             openClCacheDir = openClCacheDir,
             forceAdrenoLargeBuffer = forceAdrenoLargeBuffer,
+            disableOpenClMoeGemmIq = disableOpenClMoeGemmIq,
+            forceOpenClMoeGemvOnly = forceOpenClMoeGemvOnly,
         )
         val cliArgs = buildCliArgs(
             model = model,
@@ -152,6 +157,7 @@ object AutoAcceleratorSelector {
             fitTargetMiB = fitTargetMiB,
             fitCtxSize = if (hardware.totalRamBytes >= 10L * GIB) 8192 else 4096,
             forceNoHost = forceNoHost,
+            disableMoeCacheFit = disableMoeCacheFit,
             threads = threads,
             threadsBatch = threadsBatch,
             batchSize = batchSize,
@@ -448,6 +454,11 @@ object AutoAcceleratorSelector {
         }
     }
 
+    private fun isIqQuantModel(model: ModelAsset): Boolean =
+        model.quantKind == GgufQuantKind.I_QUANT ||
+            model.quantLabel.contains("IQ", ignoreCase = true) ||
+            Regex("""(?:^|[-_])iq[1-4]""", RegexOption.IGNORE_CASE).containsMatchIn(model.displayName)
+
     private fun buildEnv(
         backend: BackendType,
         engineNativeLibDir: String,
@@ -456,6 +467,8 @@ object AutoAcceleratorSelector {
         deviceArg: String?,
         openClCacheDir: String?,
         forceAdrenoLargeBuffer: Boolean,
+        disableOpenClMoeGemmIq: Boolean = false,
+        forceOpenClMoeGemvOnly: Boolean = false,
     ): Map<String, String> = buildMap {
         // Keep LD_LIBRARY_PATH clean when Hexagon works without vendor dirs (per llama.cpp#27677),
         // prefer shim/clean dirs for Hexagon when recorded, and use dynamically resolved dirs
@@ -488,6 +501,15 @@ object AutoAcceleratorSelector {
             }
             if (forceAdrenoLargeBuffer || model.estimatedResidentBytes > 3L * GIB) {
                 put("GGML_OPENCL_ADRENO_USE_LARGE_BUFFER", "1")
+            }
+            // Work around upstream llama.cpp ggml-opencl bug in moe_router_reoerder()/ggml_cl_moe_gemm_iq_aos():
+            // moe_router_reoerder computes ne02 = nb21 / nb[0] (n_expert_used) while ggml_cl_moe_gemm_iq_aos
+            // creates a clCreateSubBuffer sized for src0->ne[2] (e.g. 256 experts), crashing with CL_INVALID_VALUE (-30).
+            if (disableOpenClMoeGemmIq || (model.isMoe && isIqQuantModel(model))) {
+                put("GGML_OPENCL_MOE_GEMM_IQ", "0")
+            }
+            if (forceOpenClMoeGemvOnly) {
+                put("GGML_OPENCL_MOE_GEMV_MAX_TOK", "1")
             }
         }
         if (backend == BackendType.VULKAN && hardware.vulkanCoopmatDisabled) {
@@ -591,6 +613,7 @@ object AutoAcceleratorSelector {
         fitTargetMiB: Int?,
         fitCtxSize: Int = 8192,
         forceNoHost: Boolean,
+        disableMoeCacheFit: Boolean = false,
         threads: Int,
         threadsBatch: Int,
         batchSize: Int,
@@ -655,7 +678,7 @@ object AutoAcceleratorSelector {
         } else {
             add("-ngl"); add(if (backend == BackendType.CPU) "0" else "99")
         }
-        if (model.isMoe && backend != BackendType.CPU && engineCapabilities.isProbed && engineCapabilities.supportsMoeCacheFit) {
+        if (!disableMoeCacheFit && model.isMoe && backend != BackendType.CPU && engineCapabilities.isProbed && engineCapabilities.supportsMoeCacheFit) {
             add("--moe-cache-fit")
         }
         if (forceNoHost && backend == BackendType.HEXAGON_HTP && engineCapabilities.supportsNoHost) {

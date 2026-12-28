@@ -94,4 +94,27 @@ class ContextAndOptimizationTest {
         assertTrue(cfg.cliArgs.contains("--sleep-idle-seconds"))
         assertTrue(cfg.cliArgs.contains("--spec-type") && cfg.cliArgs.contains("ngram-mod"))
     }
+
+    @Test
+    fun autoAccelerator_disablesBrokenOpenClMoeIqGemmPathForIqQuantMoe() {
+        val model = ModelAsset(
+            id = "qwen4-iq2",
+            displayName = "Qwen4-35B-A3B-Uncensored-AD-IQ2_XXS-00001-of-00002",
+            repoId = "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
+            primaryFilePath = "/models/qwen4.gguf",
+            totalSizeBytes = 21L * 1024 * 1024 * 1024,
+            quantLabel = "AD-IQ2_XXS",
+            quantKind = GgufQuantKind.UD_MIXED,
+            isMoe = true,
+            expertCount = 256,
+        )
+        val cfg = AutoAcceleratorSelector.resolve(
+            hardware = sm8750p,
+            model = model,
+            engineNativeLibDir = "/lib",
+            installedVariant = EngineVariant.SNAPDRAGON,
+        )
+        assertEquals(BackendType.OPENCL_ADRENO, cfg.backend)
+        assertEquals("0", cfg.env["GGML_OPENCL_MOE_GEMM_IQ"])
+    }
 }

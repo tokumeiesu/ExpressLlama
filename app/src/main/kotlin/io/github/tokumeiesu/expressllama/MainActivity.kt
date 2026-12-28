@@ -40,6 +40,7 @@ import androidx.compose.material.icons.automirrored.rounded.MenuOpen
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.DesktopWindows
 import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Menu
@@ -89,6 +90,7 @@ import io.github.tokumeiesu.expressllama.ui.MainViewModel
 import io.github.tokumeiesu.expressllama.ui.screens.ChatScreen
 import io.github.tokumeiesu.expressllama.ui.screens.ExploreScreen
 import io.github.tokumeiesu.expressllama.ui.screens.LibraryScreen
+import io.github.tokumeiesu.expressllama.ui.screens.LinuxDesktopScreen
 import io.github.tokumeiesu.expressllama.ui.screens.SettingsScreen
 import io.github.tokumeiesu.expressllama.ui.theme.ExpressLlamaTheme
 import kotlinx.coroutines.launch
@@ -158,7 +160,9 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
     val planSteps by viewModel.currentPlan.collectAsState()
     val skills by viewModel.skills.collectAsState()
     val linuxStatus by viewModel.linuxStatus.collectAsState()
+    val linuxInstallProgress by viewModel.linuxInstallProgress.collectAsState()
     val sdEngine by viewModel.sdEngine.collectAsState()
+    val diffusionCapabilities by viewModel.diffusionCapabilities.collectAsState()
     val sdModels by viewModel.sdModels.collectAsState()
     val selectedSdModelPath by viewModel.selectedSdModelPath.collectAsState()
     val exploreMode by viewModel.exploreMode.collectAsState()
@@ -282,6 +286,7 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
                                 text = when (selectedTab) {
                                     1 -> "モデル検索"
                                     2 -> "ライブラリ"
+                                    3 -> "Linux デスクトップ"
                                     else -> "設定"
                                 },
                                 style = MaterialTheme.typography.titleMedium,
@@ -346,6 +351,7 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
                                 skills = skills,
                                 linuxStatus = linuxStatus,
                                 sdEngine = sdEngine,
+                                diffusionCapabilities = diffusionCapabilities,
                                 sdModels = sdModels,
                                 selectedSdModelPath = selectedSdModelPath,
                                 pendingApproval = pendingApproval,
@@ -387,6 +393,11 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
                                 viewModel = viewModel,
                                 onLoaded = { selectedTab = 0 },
                             )
+                            3 -> LinuxDesktopScreen(
+                                linuxStatus = linuxStatus,
+                                installProgress = linuxInstallProgress,
+                                viewModel = viewModel,
+                            )
                             else -> SettingsScreen(
                                 settings = settings,
                                 models = models,
@@ -395,6 +406,7 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
                                 linuxStatus = linuxStatus,
                                 sdEngine = sdEngine,
                                 engineCapabilities = capabilities,
+                                diffusionCapabilities = diffusionCapabilities,
                                 updates = updates,
                                 viewModel = viewModel,
                             )
@@ -564,6 +576,13 @@ private fun ExpressLlamaSidebarContent(
             icon = { Icon(Icons.Rounded.Folder, null) },
             colors = NavigationDrawerItemDefaults.colors(),
         )
+        NavigationDrawerItem(
+            label = { Text("Linux") },
+            selected = selectedTab == 3,
+            onClick = { onSelectTab(3) },
+            icon = { Icon(Icons.Rounded.DesktopWindows, null) },
+            colors = NavigationDrawerItemDefaults.colors(),
+        )
 
         HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp))
 
@@ -663,11 +682,11 @@ private fun ExpressLlamaSidebarContent(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            IconButton(onClick = { onSelectTab(3) }) {
+            IconButton(onClick = { onSelectTab(4) }) {
                 Icon(
                     Icons.Rounded.Settings,
                     contentDescription = "設定",
-                    tint = if (selectedTab == 3) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    tint = if (selectedTab == 4) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
         }

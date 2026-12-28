@@ -65,6 +65,14 @@ android {
             assets.srcDirs("src/main/assets")
         }
     }
+
+    packaging {
+        jniLibs {
+            // Keep executables (libproot.so, libproot-loader.so, libsd_cli.so) extracted to nativeLibraryDir
+            // so Android 10+ (targetSdk 36) permits execve() while compressing them inside the APK.
+            useLegacyPackaging = true
+        }
+    }
 }
 
 kotlin {
@@ -113,4 +121,6 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.okhttp)
+    implementation(libs.commons.compress)
+    implementation("com.github.luben:zstd-jni:1.5.7-4@aar")
 }

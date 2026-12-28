@@ -317,3 +317,29 @@ jobs:
               --notes "Rolling manifest pointing to the newest Vulkan engine plugin APK (Mali / Immortalis / Adreno / Tensor)." \
               --prerelease
           fi
+
+  sync-diffusion-cpp:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check latest leejet/stable-diffusion.cpp commit (same schedule as llama.cpp)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          source third_party/stable-diffusion.env
+          LATEST="$(gh api repos/leejet/stable-diffusion.cpp/commits/master --jq '.sha')"
+          if [[ -z "$LATEST" || "$LATEST" == "$SD_COMMIT" ]]; then
+            echo "stable-diffusion.cpp already up to date ($SD_COMMIT)"
+            exit 0
+          fi
+          echo "Updating stable-diffusion.cpp: $SD_COMMIT -> $LATEST"
+          cat > third_party/stable-diffusion.env <<EOF
+          SD_REPO="https://github.com/leejet/stable-diffusion.cpp.git"
+          SD_COMMIT="${LATEST}"
+          EOF
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add third_party/stable-diffusion.env
+          git commit -m "chore: bump embedded stable-diffusion.cpp to ${LATEST:0:7}"
+          git push origin main

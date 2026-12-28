@@ -53,6 +53,7 @@ import io.github.tokumeiesu.expressllama.core.model.EngineCapabilities
 import io.github.tokumeiesu.expressllama.core.model.HardwareProfile
 import io.github.tokumeiesu.expressllama.core.model.ModelAsset
 import io.github.tokumeiesu.expressllama.core.model.ModelLaunchOverrides
+import io.github.tokumeiesu.expressllama.core.runtime.DiffusionCapabilities
 import io.github.tokumeiesu.expressllama.core.runtime.InstalledEngine
 import io.github.tokumeiesu.expressllama.core.runtime.InstalledSdEngine
 import io.github.tokumeiesu.expressllama.core.runtime.LinuxRuntimeStatus
@@ -72,6 +73,7 @@ fun SettingsScreen(
     linuxStatus: LinuxRuntimeStatus,
     sdEngine: InstalledSdEngine?,
     engineCapabilities: EngineCapabilities,
+    diffusionCapabilities: DiffusionCapabilities,
     updates: List<AvailableUpdate>,
     viewModel: MainViewModel,
 ) {
@@ -124,7 +126,7 @@ fun SettingsScreen(
                         onClick = { viewModel.reoptimizeSpeed() },
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Text("最速バックエンド・最新 llama.cpp 最適化を再検出")
+                        Text("最速バックエンド・最新 llama.cpp と diffusion.cpp 最適化を再検出")
                     }
                     if (settings.speedHistory.isNotEmpty()) {
                         Text(
@@ -142,7 +144,14 @@ fun SettingsScreen(
                             if (engineCapabilities.supportsMoeCacheFit) add("MoEキャッシュ")
                         }.joinToString(" / ")
                         Text(
-                            "エンジン検出機能: ${engineCapabilities.displaySummary()}${if (memCaps.isNotBlank()) " · $memCaps" else ""} (${engineCapabilities.supportedFlags.size} flags)",
+                            "llama.cpp 検出機能: ${engineCapabilities.displaySummary()}${if (memCaps.isNotBlank()) " · $memCaps" else ""} (${engineCapabilities.supportedFlags.size} flags)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    if (sdEngine != null) {
+                        Text(
+                            "diffusion.cpp 検出機能: ${diffusionCapabilities.displaySummary()} (${sdEngine.versionTag} / ${diffusionCapabilities.supportedFlags.size} flags)",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -338,39 +347,31 @@ fun SettingsScreen(
             }
         }
 
-        // DroidDeck Linux Desktop & diffusion.cpp automatic plugins
+        // Embedded DroidDeck Linux Desktop & diffusion.cpp runtime status
         item {
             ElevatedCard(shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Linux デスクトップ・画像生成プラグイン（全自動）", style = MaterialTheme.typography.titleMedium)
+                    Text("内蔵ランタイム（Linux・diffusion.cpp）", style = MaterialTheme.typography.titleMedium)
                     Text(
-                        "DroidDeck Linux (GPL-3.0 別APK): ${if (linuxStatus.pluginInstalled) "導入済み" else "未導入"} / Ubuntu rootfs: ${if (linuxStatus.rootfsInstalled) "準備完了" else "未展開"}",
+                        "DroidDeck Linux デスクトップ（GPL-3.0 内蔵）: ${linuxStatus.statusDetail}",
                         style = MaterialTheme.typography.labelLarge,
                         color = MaterialTheme.colorScheme.secondary,
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (!linuxStatus.pluginInstalled) {
-                            Button(onClick = { viewModel.installOrUpdatePlugin("linux") }, modifier = Modifier.weight(1f)) {
-                                Text("Linux プラグイン自動導入")
-                            }
-                        } else if (!linuxStatus.rootfsInstalled) {
-                            Button(onClick = { viewModel.installLinuxRootfs() }, modifier = Modifier.weight(1f)) {
-                                Text("Ubuntu rootfs 自動展開")
-                            }
-                        } else {
-                            Button(onClick = { viewModel.launchLinuxDesktop() }, modifier = Modifier.weight(1f)) {
-                                Text("Linux デスクトップを起動")
-                            }
-                        }
-                    }
                     Text(
-                        "diffusion.cpp (MIT 別APK): ${sdEngine?.versionTag ?: "未導入"}",
+                        "サイドバーの「Linux」から Ubuntu 26.04 LTS デスクトップの導入・起動・ARM64 アプリ追加ができます。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        "diffusion.cpp（MIT 内蔵）: ${sdEngine?.let { "${it.versionTag} · ${diffusionCapabilities.displaySummary()}" } ?: "CI リリース版で自動内蔵"}",
                         style = MaterialTheme.typography.labelLarge,
                         color = MaterialTheme.colorScheme.secondary,
                     )
-                    Button(onClick = { viewModel.installOrUpdatePlugin("sd") }, modifier = Modifier.fillMaxWidth()) {
-                        Text(if (sdEngine == null) "最新版 diffusion.cpp を自動導入" else "diffusion.cpp を更新確認")
-                    }
+                    Text(
+                        "diffusion.cpp は本体アプリに完全内蔵されており、llama.cpp と同じ更新周期（1日2回）で最新コミットを自動追従します。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
             }
         }

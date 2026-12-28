@@ -126,6 +126,7 @@ import io.github.tokumeiesu.expressllama.core.model.ContextManager
 import io.github.tokumeiesu.expressllama.core.model.EngineCapabilities
 import io.github.tokumeiesu.expressllama.core.model.ModelAsset
 import io.github.tokumeiesu.expressllama.core.model.StoragePaths
+import io.github.tokumeiesu.expressllama.core.runtime.DiffusionCapabilities
 import io.github.tokumeiesu.expressllama.core.runtime.InstalledSdEngine
 import io.github.tokumeiesu.expressllama.core.runtime.LinuxRuntimeStatus
 import io.github.tokumeiesu.expressllama.core.runtime.RuntimeTelemetry
@@ -166,6 +167,7 @@ fun ChatScreen(
     skills: List<AgentSkill>,
     linuxStatus: LinuxRuntimeStatus,
     sdEngine: InstalledSdEngine?,
+    diffusionCapabilities: DiffusionCapabilities,
     sdModels: List<SdModelBundle>,
     selectedSdModelPath: String?,
     pendingApproval: AgentPendingApproval?,
@@ -810,6 +812,9 @@ fun ChatScreen(
     }
 
     if (showSdModelPicker) {
+        LaunchedEffect(Unit) {
+            viewModel.refreshSdModels()
+        }
         ModalBottomSheet(
             onDismissRequest = { showSdModelPicker = false },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
@@ -821,71 +826,64 @@ fun ChatScreen(
                     .navigationBarsPadding()
                     .imePadding()
                     .padding(bottom = 28.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Text("Diffusion モデルを選択", style = MaterialTheme.typography.titleLarge)
-                Text(
-                    "保存先: ${StoragePaths.DEFAULT_SD_MODELS_DIR}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                if (sdEngine == null) {
-                    ElevatedCard(modifier = Modifier.fillMaxWidth()) {
-                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text("diffusion.cpp エンジンが未導入です", style = MaterialTheme.typography.titleSmall)
-                            Text("llama.cpp と同じ仕組みで最新版の stable-diffusion.cpp プラグインを自動導入できます。", style = MaterialTheme.typography.bodySmall)
-                            Button(
-                                onClick = {
-                                    viewModel.installOrUpdatePlugin("sd")
-                                    showSdModelPicker = false
-                                },
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Icon(Icons.Rounded.Download, null, Modifier.size(18.dp))
-                                Spacer(Modifier.width(8.dp))
-                                Text("最新版 diffusion.cpp を自動導入")
-                            }
-                        }
-                    }
-                }
+                Spacer(Modifier.height(12.dp))
                 if (sdModels.isEmpty()) {
                     Text(
-                        "Diffusion 重みがまだありません。Hugging Face から取得して Download/ExpressLlama/sd に配置できます。",
+                        "保存済み Diffusion モデルがまだありません。「モデル検索」の Diffusion タブからダウンロードできます（保存先: ${StoragePaths.DEFAULT_SD_MODELS_DIR}）。",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    Spacer(Modifier.height(12.dp))
+                    Button(
+                        onClick = {
+                            showSdModelPicker = false
+                            onNavigateExploreDiffusion()
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Icon(Icons.Rounded.Download, null, Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("モデル検索で Diffusion モデルを探す")
+                    }
                 } else {
+                    val backendBadge = if (sdEngine != null) diffusionCapabilities.displaySummary() else "内蔵準備中"
                     sdModels.forEach { m ->
                         val selected = m.primaryPath == selectedSdModelPath
                         ElevatedCard(
-                            modifier = Modifier.fillMaxWidth().clickable {
-                                viewModel.selectSdModel(m.primaryPath)
-                                viewModel.notify("画像生成モデルを選択しました: ${m.name}")
-                                showSdModelPicker = false
-                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 5.dp)
+                                .clickable {
+                                    viewModel.selectSdModel(m.primaryPath)
+                                    viewModel.notify("画像生成モデルを選択しました: ${m.name}")
+                                    showSdModelPicker = false
+                                },
                         ) {
                             Row(modifier = Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Icon(Icons.Rounded.Palette, null, tint = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
+                                Icon(
+                                    Icons.Rounded.Palette,
+                                    null,
+                                    tint = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
                                 Spacer(Modifier.width(12.dp))
                                 Column(modifier = Modifier.weight(1f)) {
-                                    Text(m.name, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    Text(formatBytes(m.sizeBytes), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Text(m.name, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(
+                                        buildString {
+                                            append(formatBytes(m.sizeBytes))
+                                            append(if (m.isStandaloneDiffusion) " · Standalone" else " · Checkpoint")
+                                            append(" · $backendBadge")
+                                        },
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.secondary,
+                                    )
                                 }
                                 if (selected) Icon(Icons.Rounded.Check, null, tint = MaterialTheme.colorScheme.primary)
                             }
                         }
                     }
-                }
-                Button(
-                    onClick = {
-                        showSdModelPicker = false
-                        onNavigateExploreDiffusion()
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Icon(Icons.Rounded.Download, null, Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text("Hugging Face で Diffusion モデルを探す")
                 }
             }
         }

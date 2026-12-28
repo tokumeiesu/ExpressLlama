@@ -244,6 +244,20 @@ object FailureClassifier {
                 text.contains("speculative") && (text.contains("fail") || text.contains("error") || text.contains("not compatible")) ||
                 text.contains("mmproj") && (text.contains("fail") || text.contains("error")) ||
                 text.contains("control vector") && text.contains("fail") -> FailureKind.COMPANION_OR_SPEC
+            // OpenCL kernel/sub-buffer errors (e.g. status error -30 / CL_INVALID_VALUE in mul_mat_id.cpp)
+            // must be classified as BACKEND_ERROR before memory heuristics so MoE OpenCL recovery runs.
+            text.contains("ggml_opencl: status error") ||
+                text.contains("ggml_cl_mul_mat_id") ||
+                text.contains("mul_mat_id.cpp") ||
+                text.contains("cl_invalid_value") ||
+                text.contains("0x80000414") ||
+                text.contains("ggml-hex:") && text.contains("failed") ||
+                text.contains("vk_error") ||
+                text.contains("opencl") && (text.contains("error") || text.contains("fail") || text.contains("not available")) ||
+                text.contains("clcreate") ||
+                text.contains("device not found") ||
+                text.contains("invalid device") ||
+                text.contains("open session") && text.contains("fail") -> FailureKind.BACKEND_ERROR
             text.contains("out of memory") ||
                 text.contains("failed to allocate") ||
                 text.contains("bad_alloc") ||
@@ -254,16 +268,16 @@ object FailureClassifier {
                 text.contains("mmap") && text.contains("fail") ||
                 text.contains("failed to create_context") ||
                 text.contains("ggml_assert") && text.contains("buf") -> FailureKind.MEMORY_OR_MMAP
-            text.contains("0x80000414") ||
-                text.contains("ggml-hex:") && text.contains("failed") ||
-                text.contains("vk_error") ||
-                text.contains("opencl") && (text.contains("error") || text.contains("fail") || text.contains("not available")) ||
-                text.contains("clcreate") ||
-                text.contains("device not found") ||
-                text.contains("invalid device") ||
-                text.contains("open session") && text.contains("fail") -> FailureKind.BACKEND_ERROR
             else -> FailureKind.UNKNOWN
         }
+    }
+
+    fun isOpenClMoeKernelCrash(logs: List<String>): Boolean {
+        val text = logs.joinToString("\n").lowercase()
+        return text.contains("mul_mat_id") ||
+            text.contains("ggml_cl_mul_mat_id") ||
+            text.contains("ggml_opencl: status error -30") ||
+            text.contains("cl_invalid_value")
     }
 
     fun extractConciseError(logs: List<String>): String? {

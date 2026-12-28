@@ -1,17 +1,64 @@
 package io.github.tokumeiesu.expressllama.core.runtime
 
 import android.content.Context
-import android.content.pm.PackageManager
 import io.github.tokumeiesu.expressllama.core.model.HardwareProfile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
-const val SD_PLUGIN_PACKAGE = "io.github.tokumeiesu.expressllama.engine.sd"
+data class DiffusionCapabilities(
+    val isProbed: Boolean = false,
+    val supportedFlags: Set<String> = emptySet(),
+    val supportsDiffusionFa: Boolean = false,
+    val supportsFlashAttn: Boolean = false,
+    val supportsVaeTiling: Boolean = false,
+    val supportsVaeConvDirect: Boolean = false,
+    val supportsDiffusionConvDirect: Boolean = false,
+    val supportsMmap: Boolean = false,
+    val supportsClipOnCpu: Boolean = false,
+    val supportsVaeOnCpu: Boolean = false,
+    val supportsOffloadToCpu: Boolean = false,
+    val supportsVulkanBackend: Boolean = false,
+) {
+    fun displaySummary(): String = buildList {
+        if (supportsVulkanBackend) add("Vulkan")
+        if (supportsDiffusionFa || supportsFlashAttn) add("FlashAttn")
+        if (supportsVaeTiling) add("VAEタイル")
+        if (supportsMmap) add("mmap")
+        if (supportsOffloadToCpu) add("CPUオフロード")
+    }.ifEmpty { listOf("CPU") }.joinToString(" / ")
+
+    companion object {
+        val DEFAULT = DiffusionCapabilities()
+        private val FLAG_REGEX = Regex("""(?<![A-Za-z0-9])(--[a-z][a-z0-9-]*|-[a-zA-Z]{1,3})(?=[\s,=/\]]|$)""")
+
+        fun parseHelpOutput(helpText: String, backends: Set<String>, hardwareVulkanOk: Boolean): DiffusionCapabilities {
+            val flags = FLAG_REGEX.findAll(helpText).map { it.groupValues[1].lowercase() }.toSet()
+            return DiffusionCapabilities(
+                isProbed = flags.isNotEmpty(),
+                supportedFlags = flags,
+                supportsDiffusionFa = "--diffusion-fa" in flags,
+                supportsFlashAttn = "--flash-attn" in flags,
+                supportsVaeTiling = "--vae-tiling" in flags,
+                supportsVaeConvDirect = "--vae-conv-direct" in flags,
+                supportsDiffusionConvDirect = "--diffusion-conv-direct" in flags,
+                supportsMmap = "--mmap" in flags,
+                supportsClipOnCpu = "--clip-on-cpu" in flags,
+                supportsVaeOnCpu = "--vae-on-cpu" in flags,
+                supportsOffloadToCpu = "--offload-to-cpu" in flags,
+                supportsVulkanBackend = ("vulkan" in backends) && hardwareVulkanOk,
+            )
+        }
+    }
+}
 
 data class InstalledSdEngine(
     val packageName: String,
@@ -20,6 +67,7 @@ data class InstalledSdEngine(
     val nativeLibDir: String,
     val cliBinary: File,
     val serverBinary: File?,
+    val isEmbedded: Boolean = true,
 )
 
 data class SdModelBundle(
@@ -56,21 +104,36 @@ data class SdGenerationResult(
     val modelName: String? = null,
 )
 
+/**
+ * Locates the embedded `stable-diffusion.cpp` engine (`libsd_cli.so`) directly inside
+ * the main app's `nativeLibraryDir` — no separate APK required.
+ */
 object SdEngineLocator {
+    private val json = Json { ignoreUnknownKeys = true; isLenient = true }
+
     fun find(context: Context): InstalledSdEngine? = runCatching {
-        val pm = context.packageManager
-        val info = pm.getApplicationInfo(SD_PLUGIN_PACKAGE, PackageManager.GET_META_DATA)
-        val pkgInfo = pm.getPackageInfo(SD_PLUGIN_PACKAGE, 0)
-        val libDir = info.nativeLibraryDir ?: return@runCatching null
+        val libDir = context.applicationInfo.nativeLibraryDir ?: return@runCatching null
         val cli = File(libDir, "libsd_cli.so")
         if (!cli.exists()) return@runCatching null
         val server = File(libDir, "libsd_server.so").takeIf { it.exists() }
-        val meta = info.metaData
-        val tag = meta?.getString("io.github.tokumeiesu.expressllama.sd.tag") ?: pkgInfo.versionName ?: "unknown"
-        val backends = meta?.getString("io.github.tokumeiesu.expressllama.sd.backends")
-            ?.split(',')?.map { it.trim().lowercase() }?.filter { it.isNotEmpty() }?.toSet()
-            ?: setOf("cpu")
-        InstalledSdEngine(SD_PLUGIN_PACKAGE, tag, backends, libDir, cli, server)
+        var tag = "embedded"
+        var backends = setOf("vulkan", "cpu")
+        runCatching {
+            val raw = context.assets.open("sd-engine-meta.json").bufferedReader().use { it.readText() }
+            val obj = json.parseToJsonElement(raw).jsonObject
+            obj["versionTag"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }?.let { tag = it }
+            obj["backends"]?.jsonArray?.mapNotNull { it.jsonPrimitive.content.trim().lowercase().takeIf(String::isNotEmpty) }
+                ?.toSet()?.takeIf { it.isNotEmpty() }?.let { backends = it }
+        }
+        InstalledSdEngine(
+            packageName = context.packageName,
+            versionTag = tag,
+            backends = backends,
+            nativeLibDir = libDir,
+            cliBinary = cli,
+            serverBinary = server,
+            isEmbedded = true,
+        )
     }.getOrNull()
 }
 
@@ -160,6 +223,7 @@ object SdParameterSelector {
         outputPath: String,
         threads: Int,
         lowRam: Boolean,
+        capabilities: DiffusionCapabilities = DiffusionCapabilities.DEFAULT,
     ): List<String> = buildList {
         if (model.isStandaloneDiffusion) {
             add("--diffusion-model"); add(model.primaryPath)
@@ -184,18 +248,61 @@ object SdParameterSelector {
             add("-s"); add(params.seed.toString())
         }
         add("-t"); add(threads.coerceIn(2, 8).toString())
-        if (lowRam) add("--vae-tiling")
+        if (capabilities.supportsDiffusionFa) add("--diffusion-fa")
+        else if (capabilities.supportsFlashAttn) add("--flash-attn")
+        if (lowRam) {
+            if (!capabilities.isProbed || capabilities.supportsVaeTiling) add("--vae-tiling")
+            if (capabilities.supportsMmap) add("--mmap")
+            if (capabilities.supportsOffloadToCpu) add("--offload-to-cpu")
+        }
         add("-o"); add(outputPath)
     }
 }
 
 class DiffusionRunner {
+    suspend fun probeCapabilities(
+        engine: InstalledSdEngine,
+        hardware: HardwareProfile,
+    ): DiffusionCapabilities = withContext(Dispatchers.IO) {
+        runCatching {
+            val pb = ProcessBuilder(listOf(engine.cliBinary.absolutePath, "--help")).apply {
+                redirectErrorStream(true)
+                val libDirs = buildList {
+                    add(engine.nativeLibDir)
+                    hardware.extraLibDirs.forEach { if (it.isNotBlank() && it != engine.nativeLibDir) add(it) }
+                }.distinct()
+                environment()["LD_LIBRARY_PATH"] = libDirs.joinToString(":")
+            }
+            val proc = pb.start()
+            val out = StringBuilder()
+            val reader = Thread {
+                runCatching {
+                    BufferedReader(InputStreamReader(proc.inputStream)).useLines { lines ->
+                        lines.forEach { if (out.length < 128_000) out.appendLine(it) }
+                    }
+                }
+            }.apply { isDaemon = true; start() }
+            if (!proc.waitFor(8, TimeUnit.SECONDS)) proc.destroyForcibly()
+            reader.join(500)
+            DiffusionCapabilities.parseHelpOutput(
+                helpText = out.toString(),
+                backends = engine.backends,
+                hardwareVulkanOk = hardware.vulkanProbeOk || hardware.supportsVulkan,
+            )
+        }.getOrDefault(
+            DiffusionCapabilities(
+                supportsVulkanBackend = ("vulkan" in engine.backends) && hardware.supportsVulkan,
+            ),
+        )
+    }
+
     suspend fun generate(
         engine: InstalledSdEngine,
         model: SdModelBundle,
         rawParams: SdGenerationParams,
         hardware: HardwareProfile,
         outputDir: File,
+        capabilities: DiffusionCapabilities = DiffusionCapabilities.DEFAULT,
         onProgress: (String) -> Unit = {},
     ): SdGenerationResult = withContext(Dispatchers.IO) {
         val startMs = System.currentTimeMillis()
@@ -209,6 +316,7 @@ class DiffusionRunner {
             outputPath = outFile.absolutePath,
             threads = if (hardware.isSnapdragon8Elite) 6 else (hardware.cpuCores - 2).coerceIn(2, 6),
             lowRam = lowRam,
+            capabilities = capabilities,
         )
         val libDirs = buildList {
             add(engine.nativeLibDir)
