@@ -107,6 +107,23 @@ data class ModelDownloadPlan(
 }
 
 @Serializable
+data class DiffusionModelBundle(
+    val label: String,
+    val primaryFile: HfFileEntry,
+    val isStandalone: Boolean,
+)
+
+@Serializable
+data class DiffusionDownloadPlan(
+    val repoId: String,
+    val bundle: DiffusionModelBundle,
+    val companions: List<ResolvedSidecar>,
+) {
+    val totalDefaultDownloadBytes: Long
+        get() = bundle.primaryFile.sizeBytes + companions.filter { it.selectedByDefault }.sumOf { it.file.sizeBytes }
+}
+
+@Serializable
 data class SidecarIndex(
     val schema: Int = 3,
     val updatedAt: String = "",
@@ -299,6 +316,162 @@ class HuggingFaceClient(
                 )
             }
             .sortedBy { it.sizeBytes }
+    }
+
+    private fun isDiffusionCompanionName(path: String): Boolean {
+        val lower = path.lowercase()
+        val fileName = lower.substringAfterLast('/')
+        return fileName.contains("vae") ||
+            fileName == "ae.safetensors" || fileName == "ae.sft" ||
+            fileName.contains("taesd") ||
+            fileName.contains("clip_l") || fileName.contains("clip_g") ||
+            fileName.contains("t5xxl") || fileName.contains("umt5") ||
+            fileName.contains("text_encoder") || lower.contains("text_encoder/") ||
+            lower.contains("/vae/") || lower.contains("/lora/") ||
+            fileName.contains("lora") || fileName.contains("controlnet") ||
+            fileName.contains("ip-adapter") || fileName.contains("adapter") ||
+            fileName.contains("mmproj") || fileName.contains("upscal")
+    }
+
+    private fun isStandaloneDiffusion(repoId: String, fileName: String): Boolean {
+        val h = "$repoId $fileName".lowercase()
+        return h.contains("flux") || h.contains("sd3") || h.contains("qwen-image") ||
+            h.contains("z-image") || h.contains("z_image") || h.contains("wan") ||
+            h.contains("chroma") || h.contains("hidream") || h.contains("lumina")
+    }
+
+    fun groupDiffusionBundles(repoId: String, files: List<HfFileEntry>): List<DiffusionModelBundle> {
+        val candidates = files.filter { !isDiffusionCompanionName(it.path) }
+            .ifEmpty { files }
+            .filter { it.sizeBytes >= 100L * 1024 * 1024 || files.size <= 3 }
+            .ifEmpty { files }
+        return candidates
+            .sortedWith(compareBy({ it.path.count { ch -> ch == '/' } }, { it.sizeBytes }))
+            .map { f ->
+                val name = f.path.substringAfterLast('/')
+                val label = StoragePaths.detectQuantLabel(name)
+                    .ifBlank { name.substringBeforeLast('.').take(28) }
+                DiffusionModelBundle(
+                    label = label,
+                    primaryFile = f,
+                    isStandalone = isStandaloneDiffusion(repoId, name),
+                )
+            }
+    }
+
+    fun resolveDiffusionDownloadPlan(
+        repoId: String,
+        bundle: DiffusionModelBundle,
+        allFiles: List<HfFileEntry>,
+    ): DiffusionDownloadPlan {
+        val companions = mutableListOf<ResolvedSidecar>()
+        val otherFiles = allFiles.filter { it.path != bundle.primaryFile.path }
+        val standalone = bundle.isStandalone
+        val repoLower = repoId.lowercase()
+
+        fun pickCompact(list: List<HfFileEntry>): HfFileEntry? =
+            pickByPreferredPatterns(list, listOf("Q4_K_M", "Q4_0", "Q5", "Q8_0", "fp8", "bf16", "fp16"))
+                ?: list.minByOrNull { it.sizeBytes }
+
+        // 1. VAE / Autoencoder
+        val vaes = otherFiles.filter {
+            val l = it.path.lowercase(); val fn = l.substringAfterLast('/')
+            fn.contains("vae") || fn == "ae.safetensors" || fn == "ae.sft" || l.contains("/vae/")
+        }
+        pickCompact(vaes)?.let { f ->
+            companions += ResolvedSidecar(
+                kind = SidecarKind.OTHER_COMPANION,
+                repoId = repoId,
+                file = f,
+                selectedByDefault = standalone || f.path.substringAfterLast('/').lowercase().startsWith("ae."),
+                reason = if (standalone) "画像デコードに必須の VAE" else "同一リポジトリの VAE（色再現向上）",
+                cliFlag = "--vae",
+                label = "VAE (画像エンコーダ/デコーダ)",
+            )
+        }
+
+        // 2. T5 / UMT5 / Qwen / LLM text encoder
+        val textEncoders = otherFiles.filter {
+            val l = it.path.lowercase(); val fn = l.substringAfterLast('/')
+            fn.contains("t5xxl") || fn.contains("umt5") || fn.contains("text_encoder") ||
+                (fn.contains("qwen") && standalone && !fn.contains("qwen-image")) ||
+                l.contains("/text_encoder")
+        }.filterNot { it.path in companions.map { c -> c.file.path } }
+        pickCompact(textEncoders)?.let { f ->
+            val fn = f.path.substringAfterLast('/')
+            val isLlm = fn.contains("qwen", ignoreCase = true) || fn.contains("gemma", ignoreCase = true)
+            companions += ResolvedSidecar(
+                kind = SidecarKind.OTHER_COMPANION,
+                repoId = repoId,
+                file = f,
+                selectedByDefault = standalone,
+                reason = if (standalone) "プロンプト理解に必須のテキストエンコーダ" else "同一リポジトリのテキストエンコーダ",
+                cliFlag = if (isLlm) "--llm" else "--t5xxl",
+                label = if (isLlm) "LLM テキストエンコーダ" else "T5 テキストエンコーダ",
+            )
+        }
+
+        // 3. CLIP-L
+        val clipLs = otherFiles.filter { it.path.lowercase().contains("clip_l") }
+        pickCompact(clipLs)?.let { f ->
+            companions += ResolvedSidecar(
+                kind = SidecarKind.OTHER_COMPANION,
+                repoId = repoId,
+                file = f,
+                selectedByDefault = standalone,
+                reason = "FLUX / SD3 用の必須 CLIP-L エンコーダ",
+                cliFlag = "--clip_l",
+                label = "CLIP-L エンコーダ",
+            )
+        }
+
+        // 4. CLIP-G
+        val clipGs = otherFiles.filter { it.path.lowercase().contains("clip_g") }
+        pickCompact(clipGs)?.let { f ->
+            val needG = repoLower.contains("sd3") || repoLower.contains("sdxl")
+            companions += ResolvedSidecar(
+                kind = SidecarKind.OTHER_COMPANION,
+                repoId = repoId,
+                file = f,
+                selectedByDefault = standalone && needG,
+                reason = "SD3 / SDXL 用の CLIP-G エンコーダ",
+                cliFlag = "--clip_g",
+                label = "CLIP-G エンコーダ",
+            )
+        }
+
+        // 5. Optional LoRAs / ControlNet / Adapters / TAESD
+        val usedPaths = companions.map { it.file.path }.toSet()
+        otherFiles.filter { it.path !in usedPaths }.forEach { f ->
+            val l = f.path.lowercase()
+            val fn = f.path.substringAfterLast('/')
+            when {
+                l.contains("lora") || l.contains("adapter") || l.contains("hyper") || l.contains("lightning") -> {
+                    companions += ResolvedSidecar(
+                        kind = SidecarKind.LORA_ADAPTER,
+                        repoId = repoId,
+                        file = f,
+                        selectedByDefault = false,
+                        reason = "同一リポジトリの LoRA / 高速化アダプタ（任意）",
+                        cliFlag = "--lora-model-dir",
+                        label = "LoRA / アダプタ",
+                    )
+                }
+                l.contains("controlnet") || l.contains("taesd") -> {
+                    companions += ResolvedSidecar(
+                        kind = SidecarKind.OTHER_COMPANION,
+                        repoId = repoId,
+                        file = f,
+                        selectedByDefault = false,
+                        reason = if (l.contains("taesd")) "高速プレビュー用 TAESD（任意）" else "ControlNet モデル（任意）",
+                        cliFlag = if (l.contains("taesd")) "--taesd" else "--control-net",
+                        label = if (l.contains("taesd")) "TAESD" else "ControlNet ($fn)",
+                    )
+                }
+            }
+        }
+
+        return DiffusionDownloadPlan(repoId = repoId, bundle = bundle, companions = companions)
     }
 
     /**

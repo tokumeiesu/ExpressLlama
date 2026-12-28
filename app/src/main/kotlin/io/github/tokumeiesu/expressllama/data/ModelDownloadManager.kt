@@ -258,6 +258,25 @@ class ModelDownloadManager @Inject constructor(
         return null
     }
 
+    fun enqueueDiffusionPlan(
+        plan: io.github.tokumeiesu.expressllama.core.hf.DiffusionDownloadPlan,
+        selectedCompanions: List<ResolvedSidecar>,
+        sdModelsRootDir: String = StoragePaths.DEFAULT_SD_MODELS_DIR,
+        hfToken: String,
+        wifiOnly: Boolean = false,
+        onBatchCompleted: () -> Unit,
+    ): String? {
+        val allEntries = listOf(plan.bundle.primaryFile) + selectedCompanions.map { it.file }
+        return enqueueDiffusionFiles(
+            repoId = plan.repoId,
+            files = allEntries,
+            sdModelsRootDir = sdModelsRootDir,
+            hfToken = hfToken,
+            wifiOnly = wifiOnly,
+            onBatchCompleted = onBatchCompleted,
+        )
+    }
+
     fun pauseTask(taskId: String) {
         activeJobs.remove(taskId)?.cancel()
         updateTask(taskId) {

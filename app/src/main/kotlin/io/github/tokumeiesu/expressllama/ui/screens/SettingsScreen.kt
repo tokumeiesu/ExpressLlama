@@ -53,12 +53,14 @@ import io.github.tokumeiesu.expressllama.core.model.EngineCapabilities
 import io.github.tokumeiesu.expressllama.core.model.HardwareProfile
 import io.github.tokumeiesu.expressllama.core.model.ModelAsset
 import io.github.tokumeiesu.expressllama.core.model.ModelLaunchOverrides
+import io.github.tokumeiesu.expressllama.core.model.StoragePaths
 import io.github.tokumeiesu.expressllama.core.runtime.DiffusionCapabilities
 import io.github.tokumeiesu.expressllama.core.runtime.InstalledEngine
 import io.github.tokumeiesu.expressllama.core.runtime.InstalledSdEngine
 import io.github.tokumeiesu.expressllama.core.runtime.LinuxRuntimeStatus
 import io.github.tokumeiesu.expressllama.core.updater.AvailableUpdate
 import io.github.tokumeiesu.expressllama.data.AppSettings
+import io.github.tokumeiesu.expressllama.data.LinuxInputMode
 import io.github.tokumeiesu.expressllama.ui.MainViewModel
 import io.github.tokumeiesu.expressllama.ui.formatBytes
 import java.util.Locale
@@ -358,10 +360,20 @@ fun SettingsScreen(
                         color = MaterialTheme.colorScheme.secondary,
                     )
                     Text(
-                        "サイドバーの「Linux」から Ubuntu 26.04 LTS デスクトップの導入・起動・ARM64 アプリ追加ができます。",
+                        "サイドバーの「Linux」を開くと即座に DroidDeck ハードウェア描画デスクトップが起動します。共有フォルダ: ${StoragePaths.DEFAULT_LINUX_DIR}",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    Text("Linux 操作モード（マウス接続は常時自動対応）", style = MaterialTheme.typography.labelMedium)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        LinuxInputMode.entries.forEach { mode ->
+                            FilterChip(
+                                selected = settings.linuxInputMode == mode,
+                                onClick = { viewModel.setLinuxInputMode(mode) },
+                                label = { Text(mode.label) },
+                            )
+                        }
+                    }
                     Text(
                         "diffusion.cpp（MIT 内蔵）: ${sdEngine?.let { "${it.versionTag} · ${diffusionCapabilities.displaySummary()}" } ?: "CI リリース版で自動内蔵"}",
                         style = MaterialTheme.typography.labelLarge,

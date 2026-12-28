@@ -224,42 +224,78 @@ fun ExploreScreen(
                     )
 
                     exploreSheet.isDiffusion -> {
-                        Text(
-                            "重み・VAE・テキストエンコーダーを選択 (.safetensors / .gguf)",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.primary,
-                        )
+                        Text("メインモデル / 量子化を選択", style = MaterialTheme.typography.labelLarge)
                         Spacer(Modifier.height(6.dp))
-                        if (exploreSheet.diffusionFiles.isEmpty()) {
+                        if (exploreSheet.diffusionBundles.isEmpty()) {
                             Text("対応ファイルが見つかりませんでした。", style = MaterialTheme.typography.bodyMedium)
                         } else {
-                            exploreSheet.diffusionFiles.forEach { f ->
-                                val checked = f.downloadUrl in exploreSheet.selectedDiffusionUrls
-                                Row(
-                                    modifier = Modifier.fillMaxWidth().clickable { viewModel.toggleExploreDiffusionFile(f.downloadUrl) }.padding(vertical = 4.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Checkbox(checked = checked, onCheckedChange = { viewModel.toggleExploreDiffusionFile(f.downloadUrl) })
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(f.path.substringAfterLast('/'), style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                        Text(formatBytes(f.sizeBytes), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                    }
+                            Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                exploreSheet.diffusionBundles.forEach { bundle ->
+                                    FilterChip(
+                                        selected = exploreSheet.selectedDiffusionBundle?.primaryFile?.path == bundle.primaryFile.path,
+                                        onClick = { viewModel.selectExploreDiffusionBundle(bundle) },
+                                        label = { Text("${bundle.label} (${formatBytes(bundle.primaryFile.sizeBytes)})") },
+                                    )
                                 }
                             }
-                        }
-                        Spacer(Modifier.height(16.dp))
-                        val totalBytes = exploreSheet.diffusionFiles
-                            .filter { it.downloadUrl in exploreSheet.selectedDiffusionUrls }
-                            .sumOf { it.sizeBytes }
-                        Button(
-                            onClick = { viewModel.startSelectedDownload() },
-                            enabled = exploreSheet.selectedDiffusionUrls.isNotEmpty(),
-                            shape = RoundedCornerShape(24.dp),
-                            modifier = Modifier.fillMaxWidth().height(52.dp),
-                        ) {
-                            Icon(Icons.Rounded.Download, null, Modifier.size(18.dp))
-                            Spacer(Modifier.width(8.dp))
-                            Text("Diffusion モデルをダウンロード (${formatBytes(totalBytes)})")
+                            exploreSheet.selectedDiffusionBundle?.let { bundle ->
+                                val fit = hardware.estimateRamFit(bundle.primaryFile.sizeBytes)
+                                Spacer(Modifier.height(6.dp))
+                                Text(
+                                    text = when (fit) {
+                                        RamFitLevel.COMFORTABLE -> "この端末で余裕を持って動作します"
+                                        RamFitLevel.RECOMMENDED -> "この端末で快適〜推奨サイズです"
+                                        RamFitLevel.TIGHT -> "メモリ上限付近です（解像度自動制限あり）"
+                                        RamFitLevel.EXCEEDS -> "この端末のメモリを超える可能性があります"
+                                    },
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (fit == RamFitLevel.EXCEEDS) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.secondary,
+                                )
+                            }
+
+                            Spacer(Modifier.height(14.dp))
+                            HorizontalDivider()
+                            Spacer(Modifier.height(10.dp))
+
+                            Text("自動検出された同時ダウンロード・アダプタ", style = MaterialTheme.typography.labelLarge)
+                            Spacer(Modifier.height(6.dp))
+
+                            val dPlan = exploreSheet.diffusionPlan
+                            if (dPlan == null || dPlan.companions.isEmpty()) {
+                                Text(
+                                    "追加の VAE・テキストエンコーダ・アダプタは見つかりませんでした。",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            } else {
+                                dPlan.companions.forEach { sc ->
+                                    CompanionDownloadRow(
+                                        sc = sc,
+                                        checked = sc.file.downloadUrl in exploreSheet.selectedSidecarPaths,
+                                        supported = true,
+                                        onToggle = { viewModel.toggleExploreSidecar(sc) },
+                                    )
+                                }
+                            }
+
+                            Spacer(Modifier.height(16.dp))
+                            val totalBytes = (exploreSheet.selectedDiffusionBundle?.primaryFile?.sizeBytes ?: 0L) +
+                                (exploreSheet.diffusionPlan?.companions
+                                    ?.filter { it.file.downloadUrl in exploreSheet.selectedSidecarPaths }
+                                    ?.sumOf { it.file.sizeBytes } ?: 0L)
+                            Button(
+                                onClick = { viewModel.startSelectedDownload() },
+                                enabled = exploreSheet.diffusionPlan != null,
+                                shape = RoundedCornerShape(24.dp),
+                                modifier = Modifier.fillMaxWidth().height(52.dp),
+                            ) {
+                                Icon(Icons.Rounded.Download, null, Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text("まとめてダウンロード (${formatBytes(totalBytes)})")
+                            }
                         }
                     }
 

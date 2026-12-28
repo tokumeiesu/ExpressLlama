@@ -12,6 +12,8 @@ import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import io.github.tokumeiesu.expressllama.BuildConfig
+import io.github.tokumeiesu.expressllama.core.hf.DiffusionDownloadPlan
+import io.github.tokumeiesu.expressllama.core.hf.DiffusionModelBundle
 import io.github.tokumeiesu.expressllama.core.hf.HfFileEntry
 import io.github.tokumeiesu.expressllama.core.hf.HfModelSummary
 import io.github.tokumeiesu.expressllama.core.hf.HfSearchFilter
@@ -49,6 +51,7 @@ import io.github.tokumeiesu.expressllama.data.AppSettings
 import io.github.tokumeiesu.expressllama.data.AppSettingsStore
 import io.github.tokumeiesu.expressllama.data.DownloadTaskState
 import io.github.tokumeiesu.expressllama.data.EngineForegroundService
+import io.github.tokumeiesu.expressllama.data.LinuxInputMode
 import io.github.tokumeiesu.expressllama.data.ModelDownloadManager
 import io.github.tokumeiesu.expressllama.data.UpdateCheckWorker
 import io.github.tokumeiesu.expressllama.data.db.ChatDao
@@ -143,8 +146,9 @@ data class ExploreSheetState(
     val selectedBundle: QuantBundle? = null,
     val downloadPlan: ModelDownloadPlan? = null,
     val companionOnlyItems: List<ResolvedSidecar> = emptyList(),
-    val diffusionFiles: List<HfFileEntry> = emptyList(),
-    val selectedDiffusionUrls: Set<String> = emptySet(),
+    val diffusionBundles: List<DiffusionModelBundle> = emptyList(),
+    val selectedDiffusionBundle: DiffusionModelBundle? = null,
+    val diffusionPlan: DiffusionDownloadPlan? = null,
     val selectedSidecarPaths: Set<String> = emptySet(),
     val isResolvingSidecars: Boolean = false,
 )
@@ -309,8 +313,10 @@ class MainViewModel @Inject constructor(
 
     private var chatJob: Job? = null
     private var cachedRepoFiles: Pair<List<HfFileEntry>, List<String>>? = null
+    private var cachedDiffusionFiles: List<HfFileEntry> = emptyList()
 
-    private val localPort = 18080
+    private val defaultLocalPort = 18080
+    private var activeServerPort = defaultLocalPort
     private val ephemeralApiKey = UUID.randomUUID().toString()
 
     init {
@@ -440,6 +446,7 @@ class MainViewModel @Inject constructor(
                 _selectedSdModelPath.value = scanned.firstOrNull()?.primaryPath
             }
             _skills.value = SkillLoader.loadAll(skillsDir, settings.value.disabledSkillNames)
+            ensureLinuxReadyIfEnabled()
         }
     }
 
@@ -470,17 +477,29 @@ class MainViewModel @Inject constructor(
 
     fun linuxGuestRuntimeDir(): File = linuxBridge.guestRuntimeDir()
 
-    fun startLinuxDesktopProcess(onLog: (String) -> Unit): Process? = linuxBridge.startDesktopProcess(onLog)
+    fun sharedLinuxDir(): File = linuxBridge.sharedLinuxDir()
 
-    fun isLinuxSoftwareCompositor(): Boolean = linuxBridge.isSoftwareCompositorForced()
+    fun startLinuxDesktopProcess(displayDriverId: String = "system", onLog: (String) -> Unit): Process? =
+        linuxBridge.startDesktopProcess(displayDriverId = displayDriverId, onLog = onLog)
 
-    fun setLinuxSoftwareCompositor(enabled: Boolean) {
-        linuxBridge.setSoftwareCompositorForced(enabled)
-        _statusMessage.value = if (enabled) "Linux 描画をソフトウェアモードに設定しました" else "Linux 描画を OpenGL/GPU モードに設定しました"
+    fun setLinuxInputMode(mode: LinuxInputMode) = updateSettings { it.copy(linuxInputMode = mode) }
+
+    fun ensureLinuxReadyIfEnabled() {
+        val s = settings.value
+        val linuxToolEnabled = "run_linux_command" !in s.disabledToolIds || "install_linux_package" !in s.disabledToolIds
+        val linuxSkillEnabled = _skills.value.any { it.enabled && it.name.contains("linux", ignoreCase = true) }
+        if (!linuxToolEnabled && !linuxSkillEnabled) return
+        val status = linuxBridge.queryStatus()
+        if (!status.prootReady || !status.waylandReady) return
+        if ((!status.rootfsInstalled || !status.desktopInstalled) && !_linuxInstallProgress.value.isRunning) {
+            if (!s.wifiOnlyDownloads || downloadManager.isOnUnmeteredWifi()) {
+                installEmbeddedLinuxDesktop(includeDesktopPack = true)
+            }
+        }
     }
 
     suspend fun runEmbeddedLinuxCommand(command: String, timeoutSeconds: Int = 90) =
-        linuxBridge.runLinuxCommand(command = command, cwd = "/root", timeoutSeconds = timeoutSeconds)
+        linuxBridge.runLinuxCommand(command = command, cwd = "/root/Shared", timeoutSeconds = timeoutSeconds)
 
     fun setMaxOutputTokens(value: Int) {
         val activeModel = _models.value.firstOrNull { it.id == settings.value.activeModelId }
@@ -581,11 +600,25 @@ class MainViewModel @Inject constructor(
     fun localServerEndpoint(): String {
         val s = settings.value
         val host = if (s.exposeLanApi) findLanIpAddress() ?: "0.0.0.0" else "127.0.0.1"
-        return "http://$host:$localPort/v1"
+        return "http://$host:$activeServerPort/v1"
     }
 
-    private fun currentApiKey(s: AppSettings): String =
-        if (s.exposeLanApi && s.lanApiKey.isNotBlank()) s.lanApiKey else ephemeralApiKey
+    private fun currentApiKey(s: AppSettings): String = when {
+        s.exposeLanApi && s.lanApiKey.isNotBlank() -> s.lanApiKey
+        s.localApiKey.isNotBlank() -> s.localApiKey
+        else -> ephemeralApiKey
+    }
+
+    private fun pickLocalPort(s: AppSettings): Int {
+        if (s.exposeLanApi) return defaultLocalPort
+        return runCatching {
+            java.net.ServerSocket(defaultLocalPort, 1, java.net.InetAddress.getByName("127.0.0.1")).use { it.localPort }
+        }.getOrElse {
+            runCatching {
+                java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1")).use { it.localPort }
+            }.getOrDefault(defaultLocalPort)
+        }
+    }
 
     private fun currentHost(s: AppSettings): String =
         if (s.exposeLanApi) "0.0.0.0" else "127.0.0.1"
@@ -614,7 +647,7 @@ class MainViewModel @Inject constructor(
             engineNativeLibDir = engine.nativeLibDir,
             installedVariant = engine.variant,
             failures = s.failureHistory.toSet(),
-            port = localPort,
+            port = activeServerPort,
             host = currentHost(s),
             apiKey = currentApiKey(s),
             engineCapabilities = engineCapabilities.value,
@@ -655,7 +688,10 @@ class MainViewModel @Inject constructor(
                 return@launch
             }
             settingsStore.update { it.copy(activeModelId = model.id) }
-            val s = settings.value
+            val s = settingsStore.settingsFlow.first()
+            val serverPort = pickLocalPort(s)
+            activeServerPort = serverPort
+            val apiKey = currentApiKey(s)
             val baseOverrides = effectiveOverrides(model.id, s)
             var currentOverrides = baseOverrides
             val failedSet = s.failureHistory.toMutableSet()
@@ -678,9 +714,9 @@ class MainViewModel @Inject constructor(
                     engineNativeLibDir = engine.nativeLibDir,
                     installedVariant = engine.variant,
                     failures = failedSet,
-                    port = localPort,
+                    port = serverPort,
                     host = currentHost(s),
-                    apiKey = currentApiKey(s),
+                    apiKey = apiKey,
                     engineCapabilities = engineCapabilities.value,
                     openClCacheDir = openClCacheDir(),
                     slotSaveDir = slotSaveDir.absolutePath,
@@ -694,7 +730,7 @@ class MainViewModel @Inject constructor(
                     disableMoeCacheFit = disableMoeCacheFit,
                 )
                 EngineForegroundService.start(context, "${model.displayName} (${cfg.badgeLabel})")
-                val ok = processManager.start(engine, cfg, localPort, apiKey = currentApiKey(s))
+                val ok = processManager.start(engine, cfg, serverPort, apiKey = apiKey)
                 if (ok) {
                     lastLoadedModel = model
                     lastLoadedEngine = engine
@@ -1016,7 +1052,7 @@ class MainViewModel @Inject constructor(
 
                 sseClient.streamChat(
                     port = activeRunning.port,
-                    apiKey = currentApiKey(curSettings),
+                    apiKey = activeRunning.apiKey ?: currentApiKey(curSettings),
                     messages = agentHistory,
                     temperature = effectiveTemp,
                     maxTokens = effectiveMaxTokens,
@@ -1414,7 +1450,7 @@ class MainViewModel @Inject constructor(
             val s = settings.value
             val result = sseClient.completeOnce(
                 port = running.port,
-                apiKey = currentApiKey(s),
+                apiKey = running.apiKey ?: currentApiKey(s),
                 messages = listOf(
                     ChatPayloadMessage("system", "あなたは専門サブエージェント「$role」です。依頼されたタスクを正確に分析し、要点を簡潔な日本語で報告してください。"),
                     ChatPayloadMessage("user", task),
@@ -1464,7 +1500,9 @@ class MainViewModel @Inject constructor(
         val savedModel = lastLoadedModel
         val savedEngine = lastLoadedEngine
         val savedConfig = lastLoadedConfig
-        val apiKey = currentApiKey(settings.value)
+        val activeRun = serverState.value as? ServerState.Running
+        val swapPort = activeRun?.port ?: activeServerPort
+        val apiKey = activeRun?.apiKey ?: currentApiKey(settings.value)
         var slotSaved = false
 
         return try {
@@ -1473,9 +1511,9 @@ class MainViewModel @Inject constructor(
                 _agentSwapBanner.value = "画像生成のため LLM スロットを退避・RAM 解放中…"
                 onProgress("LLM KVスロット保存・RAM解放中…")
                 if (engineCapabilities.value.supportsSlotSavePath) {
-                    slotSaved = processManager.saveSlot(localPort, apiKey, 0, "sd-swap.bin")
+                    slotSaved = processManager.saveSlot(swapPort, apiKey, 0, "sd-swap.bin")
                 }
-                processManager.sleepOrUnloadForMemory(localPort, apiKey, savedModel?.displayName)
+                processManager.sleepOrUnloadForMemory(swapPort, apiKey, savedModel?.displayName)
             }
 
             // ② Generate image via stable-diffusion.cpp
@@ -1497,9 +1535,9 @@ class MainViewModel @Inject constructor(
             if (savedModel != null && savedEngine != null && savedConfig != null) {
                 _agentSwapBanner.value = "LLM (${savedModel.displayName}) を再ロードして会話へ復帰中…"
                 onProgress("LLM を再ロード中…")
-                val reloaded = processManager.start(savedEngine, savedConfig, localPort, apiKey = apiKey)
+                val reloaded = processManager.start(savedEngine, savedConfig, swapPort, apiKey = apiKey)
                 if (reloaded && slotSaved) {
-                    processManager.restoreSlot(localPort, apiKey, 0, "sd-swap.bin")
+                    processManager.restoreSlot(swapPort, apiKey, 0, "sd-swap.bin")
                 }
             }
             _agentSwapBanner.value = null
@@ -1533,7 +1571,10 @@ class MainViewModel @Inject constructor(
 
     private suspend fun reloadActiveModelWithPreservedSlot(model: ModelAsset) {
         val engine = lastLoadedEngine ?: pickEngineForDevice() ?: return
-        val s = settings.value
+        val s = settingsStore.settingsFlow.first()
+        val serverPort = pickLocalPort(s)
+        activeServerPort = serverPort
+        val apiKey = currentApiKey(s)
         val ov = effectiveOverrides(model.id, s)
         val cfg = AutoAcceleratorSelector.resolve(
             hardware = _hardware.value,
@@ -1542,16 +1583,16 @@ class MainViewModel @Inject constructor(
             engineNativeLibDir = engine.nativeLibDir,
             installedVariant = engine.variant,
             failures = s.failureHistory.toSet(),
-            port = localPort,
+            port = serverPort,
             host = currentHost(s),
-            apiKey = currentApiKey(s),
+            apiKey = apiKey,
             engineCapabilities = engineCapabilities.value,
             openClCacheDir = openClCacheDir(),
             slotSaveDir = slotSaveDir.absolutePath,
             sleepIdleSeconds = s.sleepIdleSeconds.takeIf { it > 0 },
             speedHistory = s.speedHistory,
         )
-        val ok = processManager.start(engine, cfg, localPort, apiKey = currentApiKey(s))
+        val ok = processManager.start(engine, cfg, serverPort, apiKey = apiKey)
         if (ok) {
             lastLoadedModel = model
             lastLoadedEngine = engine
@@ -1604,7 +1645,7 @@ class MainViewModel @Inject constructor(
                 }
                 val summary = sseClient.completeOnce(
                     port = running.port,
-                    apiKey = currentApiKey(settings.value),
+                    apiKey = running.apiKey ?: currentApiKey(settings.value),
                     messages = listOf(
                         ChatPayloadMessage("system", "会話履歴の圧縮要約アシスタントです。重要な事実・決定・未完了タスクを漏らさず簡潔にまとめてください。"),
                         ChatPayloadMessage("user", ContextManager.buildCompactionPrompt(transcript)),
@@ -1652,8 +1693,13 @@ class MainViewModel @Inject constructor(
 
     fun setAgentPermissionMode(mode: AgentPermissionMode) = updateSettings { it.copy(agentPermissionMode = mode) }
 
-    fun toggleToolEnabled(toolId: String, enabled: Boolean) = updateSettings { s ->
-        s.copy(disabledToolIds = if (enabled) s.disabledToolIds - toolId else s.disabledToolIds + toolId)
+    fun toggleToolEnabled(toolId: String, enabled: Boolean) {
+        updateSettings { s ->
+            s.copy(disabledToolIds = if (enabled) s.disabledToolIds - toolId else s.disabledToolIds + toolId)
+        }
+        if (enabled && (toolId == "run_linux_command" || toolId == "install_linux_package")) {
+            ensureLinuxReadyIfEnabled()
+        }
     }
 
     fun toggleSkillEnabled(name: String, enabled: Boolean) {
@@ -1675,6 +1721,7 @@ class MainViewModel @Inject constructor(
         viewModelScope.launch(Dispatchers.IO) {
             SkillLoader.deleteSkill(skillsDir, name)
             _skills.value = SkillLoader.loadAll(skillsDir, settings.value.disabledSkillNames)
+            ensureLinuxReadyIfEnabled()
         }
     }
 
@@ -1813,13 +1860,24 @@ class MainViewModel @Inject constructor(
                 val client = createHfClient()
                 if (isDiff) {
                     val files = client.fetchDiffusionRepoFiles(repoId)
-                    val defaultUrl = files.firstOrNull()?.downloadUrl?.let { setOf(it) }.orEmpty()
+                    cachedDiffusionFiles = files
+                    val bundles = client.groupDiffusionBundles(repoId, files)
+                    val recommended = bundles.firstOrNull { it.primaryFile.sizeBytes <= _hardware.value.usableLlmRamBytes * 0.7 }
+                        ?: bundles.firstOrNull()
+                    val plan = recommended?.let { client.resolveDiffusionDownloadPlan(repoId, it, files) }
+                    val defaultUrls = plan?.companions
+                        ?.filter { it.selectedByDefault }
+                        ?.map { it.file.downloadUrl }
+                        ?.toSet()
+                        .orEmpty()
                     _exploreSheet.value = ExploreSheetState(
                         repoId = repoId,
                         isDiffusion = true,
                         isLoading = false,
-                        diffusionFiles = files,
-                        selectedDiffusionUrls = defaultUrl,
+                        diffusionBundles = bundles,
+                        selectedDiffusionBundle = recommended,
+                        diffusionPlan = plan,
+                        selectedSidecarPaths = defaultUrls,
                     )
                 } else {
                     val details = client.fetchRepoDetails(repoId)
@@ -1849,13 +1907,15 @@ class MainViewModel @Inject constructor(
         }
     }
 
-    fun toggleExploreDiffusionFile(url: String) {
-        _exploreSheet.update { st ->
-            if (st == null) return@update null
-            val next = st.selectedDiffusionUrls.toMutableSet()
-            if (url in next) next.remove(url) else next.add(url)
-            st.copy(selectedDiffusionUrls = next)
-        }
+    fun selectExploreDiffusionBundle(bundle: DiffusionModelBundle) {
+        val current = _exploreSheet.value ?: return
+        val plan = createHfClient().resolveDiffusionDownloadPlan(current.repoId, bundle, cachedDiffusionFiles)
+        val defaultUrls = plan.companions.filter { it.selectedByDefault }.map { it.file.downloadUrl }.toSet()
+        _exploreSheet.value = current.copy(
+            selectedDiffusionBundle = bundle,
+            diffusionPlan = plan,
+            selectedSidecarPaths = defaultUrls,
+        )
     }
 
     fun selectExploreBundle(bundle: QuantBundle) {
@@ -1898,10 +1958,11 @@ class MainViewModel @Inject constructor(
         val st = _exploreSheet.value ?: return
         val s = settings.value
         if (st.isDiffusion) {
-            val selected = st.diffusionFiles.filter { it.downloadUrl in st.selectedDiffusionUrls }
-            val err = downloadManager.enqueueDiffusionFiles(
-                repoId = st.repoId,
-                files = selected,
+            val dPlan = st.diffusionPlan ?: return
+            val selected = dPlan.companions.filter { it.file.downloadUrl in st.selectedSidecarPaths }
+            val err = downloadManager.enqueueDiffusionPlan(
+                plan = dPlan,
+                selectedCompanions = selected,
                 sdModelsRootDir = StoragePaths.DEFAULT_SD_MODELS_DIR,
                 hfToken = s.hfToken,
                 wifiOnly = s.wifiOnlyDownloads,
@@ -1911,7 +1972,7 @@ class MainViewModel @Inject constructor(
                 _statusMessage.value = err
             } else {
                 _exploreSheet.value = null
-                _statusMessage.value = "Diffusion モデル (${selected.size}件) を Download/ExpressLlama/sd へダウンロード開始しました"
+                _statusMessage.value = "Diffusion 本体と対応ファイル (${selected.size}件) を Download/ExpressLlama/sd へダウンロード開始しました"
             }
             return
         }

@@ -2,12 +2,18 @@ package io.github.tokumeiesu.expressllama.core.runtime
 
 import android.content.Context
 import android.os.Build
+import android.system.ErrnoException
 import android.system.Os
+import io.github.tokumeiesu.expressllama.core.model.StoragePaths
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.util.Locale
+import java.util.TimeZone
 import java.util.concurrent.TimeUnit
 
 data class LinuxRuntimeStatus(
@@ -16,7 +22,7 @@ data class LinuxRuntimeStatus(
     val rootfsInstalled: Boolean,
     val waylandReady: Boolean = false,
     val desktopInstalled: Boolean = false,
-    val distroLabel: String = "Ubuntu 26.04 LTS ARM64 (DroidDeck 内蔵)",
+    val distroLabel: String = "Ubuntu 26.04 LTS ARM64 (DroidDeck)",
     val statusDetail: String = "",
     val installedVersion: String? = null,
 )
@@ -29,15 +35,24 @@ data class ShellExecutionResult(
 )
 
 /**
- * In-process embedded DroidDeck Linux runtime (GPL-3.0-or-later).
- * Executes the bundled `libproot.so` / `libproot-loader.so` directly from this app's
- * `nativeLibraryDir` without requiring any separate companion APK or IPC bridge.
+ * Verbatim port of DroidDeck's embedded PRoot + DRM/KGSL + Zink/Turnip Linux runtime (GPL-3.0-or-later).
+ *
+ * Storage layout:
+ * - POSIX rootfs tree (`bin/`, `usr/`, `lib/`, `var/`) resides in `filesDir/linuxfs` because Android
+ *   FUSE/sdcardfs rejects Unix symlinks, hardlinks, chmod +x, and AF_UNIX sockets on `/storage/emulated/0`.
+ * - User-facing Linux shared directory is `/storage/emulated/0/Download/ExpressLlama/linux` and is
+ *   bind-mounted at `/root/Shared` and `/sdcard/Download/ExpressLlama/linux` so every app can read/write it.
  */
 class LinuxRuntimeBridge(private val context: Context) {
 
     fun rootfsDir(): File = File(context.filesDir, "linuxfs")
 
-    fun guestRuntimeDir(): File = File(context.noBackupFilesDir, "guest-runtime").apply { mkdirs() }
+    fun sharedLinuxDir(): File = File(StoragePaths.DEFAULT_LINUX_DIR).apply { runCatching { mkdirs() } }
+
+    fun guestRuntimeDir(): File = File(context.noBackupFilesDir, "guest-runtime").apply {
+        mkdirs()
+        runCatching { Os.chmod(absolutePath, 0b111_000_000) }
+    }
 
     fun prootTmpDir(): File = File(guestRuntimeDir(), "proot").apply { mkdirs() }
 
@@ -54,15 +69,15 @@ class LinuxRuntimeBridge(private val context: Context) {
         val hasShell = File(root, "bin/sh").exists() || File(root, "usr/bin/bash").exists()
         val hasDesktop = File(root, "usr/share/droiddeck/desktop/files.tsv.gz").isFile ||
             File(root, "usr/local/bin/droiddeck-session").isFile ||
+            File(root, "usr/bin/startplasma-wayland").isFile ||
             File(root, "usr/bin/kwin_wayland").isFile ||
-            File(root, "usr/bin/gamescope").isFile ||
-            File(root, "usr/bin/startxfce4").isFile
+            File(root, "usr/bin/gamescope").isFile
         val version = File(root, ".version").takeIf { it.isFile }?.readText()?.trim()?.takeIf { it.isNotEmpty() }
         val detail = when {
-            !prootOk -> "ネイティブ PRoot 未組込（CI ビルドで自動内蔵）"
-            !hasShell -> "PRoot・Wayland 内蔵済（Ubuntu ルート未導入）"
-            hasDesktop -> "準備完了 (${version ?: "Ubuntu 26.04"}) · デスクトップ利用可"
-            else -> "Ubuntu 準備完了 (${version ?: "base"}) · デスクトップ未導入"
+            !prootOk -> "ネイティブ PRoot 未組込"
+            !hasShell -> "PRoot・Wayland 内蔵済（初回自動取得待ち）"
+            hasDesktop -> "ハードウェア描画準備完了 (${version ?: "Ubuntu 26.04"})"
+            else -> "Ubuntu ベース導入済 (${version ?: "base"})"
         }
         return LinuxRuntimeStatus(
             pluginInstalled = prootOk || waylandOk,
@@ -75,17 +90,114 @@ class LinuxRuntimeBridge(private val context: Context) {
         )
     }
 
-    fun isSoftwareCompositorForced(): Boolean {
+    /** Always enforce hardware rendering (`opengl` / Zink+Turnip) — software compositor mode is retired. */
+    private fun enforceHardwareCompositor() {
         val marker = File(rootfsDir(), "usr/share/droiddeck/kwin-compositor")
-        return marker.isFile && runCatching { marker.readText().trim() == "software" }.getOrDefault(false)
+        runCatching {
+            marker.parentFile?.mkdirs()
+            marker.writeText("opengl\n")
+        }
     }
 
-    fun setSoftwareCompositorForced(enabled: Boolean): Boolean = runCatching {
-        val marker = File(rootfsDir(), "usr/share/droiddeck/kwin-compositor")
-        marker.parentFile?.mkdirs()
-        marker.writeText(if (enabled) "software\n" else "opengl\n")
-        true
-    }.getOrDefault(false)
+    private fun vulkanIcd(): File? {
+        val icdDir = File(rootfsDir(), "usr/share/vulkan/icd.d")
+        val manifests = icdDir.listFiles { _, name -> name.endsWith(".json") }.orEmpty()
+        return manifests.firstOrNull { it.name.contains("freedreno") } ?: manifests.firstOrNull()
+    }
+
+    private fun appendBind(cmd: MutableList<String>, spec: String) {
+        cmd.add("-b")
+        cmd.add(spec)
+    }
+
+    /** Verbatim DroidDeck GPU render node stand-in (`/dev/kgsl-3d0` -> `/dev/dri/renderD*` + `/sys/dev/char`). */
+    private fun bindGpuNode(cmd: MutableList<String>) {
+        val standIn = when {
+            File(KGSL_DEVICE).exists() -> KGSL_DEVICE
+            File(MALI_DEVICE).exists() -> MALI_DEVICE
+            else -> DRM_RENDER_NODES.firstOrNull { File(it).exists() }
+        } ?: return
+
+        val kgsl = standIn == KGSL_DEVICE
+        val st = runCatching { Os.stat(standIn) }.getOrNull() ?: return
+        val dev = st.st_rdev
+        val major = ((dev shr 8) and 0xfffL) or ((dev shr 32) and 0xfffL.inv())
+        val minor = (dev and 0xffL) or ((dev shr 12) and 0xffL.inv())
+        val node = "renderD$minor"
+        val base = File(guestRuntimeDir(), "drm")
+        val dri = File(base, "dri")
+        val device = File(base, "sys/$major:$minor/device")
+        val drm = File(device, "drm/$node")
+        runCatching {
+            dri.mkdirs()
+            drm.mkdirs()
+            File(dri, node).createNewFile()
+            Files.write(File(drm, "dev").toPath(), "$major:$minor\n".toByteArray(StandardCharsets.UTF_8))
+            val uevent = if (kgsl) "DRIVER=kgsl-3d0\nMODALIAS=platform:kgsl-3d0\n"
+            else "DRIVER=mali\nMODALIAS=platform:mali\n"
+            Files.write(File(device, "uevent").toPath(), uevent.toByteArray(StandardCharsets.UTF_8))
+            val subsystem = File(device, "subsystem")
+            if (!Files.isSymbolicLink(subsystem.toPath())) Os.symlink("/sys/bus/platform", subsystem.path)
+            if (kgsl) {
+                val driver = File(device, "driver")
+                if (!Files.isSymbolicLink(driver.toPath())) Os.symlink("/sys/bus/platform/drivers/msm_drm", driver.path)
+            }
+        }.onFailure { return }
+
+        appendBind(cmd, "${File(base, "sys").path}:/sys/dev/char")
+        appendBind(cmd, "${dri.path}:/dev/dri")
+        appendBind(cmd, "$standIn:/dev/dri/$node")
+
+        if (File("/sys/class/drm").list() == null) {
+            val drmClass = File(base, "class").apply { mkdirs() }
+            runCatching {
+                drmClass.listFiles()?.forEach { Files.deleteIfExists(it.toPath()) }
+                Os.symlink("/sys/dev/char/$major:$minor", File(drmClass, node).path)
+                appendBind(cmd, "${drmClass.path}:/sys/class/drm")
+            }
+        }
+        if (File("/sys/class/powercap").list() == null) {
+            val empty = File(base, "empty-powercap").apply { mkdirs() }
+            appendBind(cmd, "${empty.path}:/sys/class/powercap")
+        }
+    }
+
+    private fun seedFakeProc(cmd: MutableList<String>, root: File) {
+        val fakeProc = File(root, "etc/droiddeck/proc").apply { mkdirs() }
+        val seeded = mapOf(
+            "pci_devices" to "",
+            "filesystems" to "",
+            "file-max" to "9223372036854775807\n",
+            "overcommit_memory" to "0\n",
+        )
+        seeded.forEach { (name, body) ->
+            val f = File(fakeProc, name)
+            if (!f.isFile) runCatching { f.writeText(body, Charsets.US_ASCII) }
+        }
+        val mappings = listOf(
+            "filesystems" to "/proc/filesystems",
+            "pci_devices" to "/proc/bus/pci/devices",
+            "file-max" to "/proc/sys/fs/file-max",
+            "overcommit_memory" to "/proc/sys/vm/overcommit_memory",
+        )
+        mappings.forEach { (name, target) ->
+            val f = File(fakeProc, name)
+            if (f.isFile && !File(target).canRead()) appendBind(cmd, "${f.path}:$target")
+        }
+        val emptyDir = File(root, "etc/droiddeck/empty").apply { mkdirs() }
+        appendBind(cmd, "${emptyDir.path}:/sys/fs/selinux")
+        if (File("/sys/class/thermal").list() == null) {
+            val noThermal = File(root, "etc/droiddeck/no-thermal").apply { mkdirs() }
+            appendBind(cmd, "${noThermal.path}:/sys/class/thermal")
+        }
+        val pciDenied = runCatching {
+            if (File("/sys/bus/pci/devices").listFiles() == null) {
+                Os.stat("/sys/bus/pci/devices")
+                true
+            } else false
+        }.getOrElse { it is ErrnoException }
+        if (pciDenied) appendBind(cmd, "${emptyDir.path}:/sys/bus/pci/devices")
+    }
 
     fun buildProotCommand(
         guestArgs: List<String>,
@@ -95,81 +207,129 @@ class LinuxRuntimeBridge(private val context: Context) {
     ): List<String> {
         val root = rootfsDir()
         val rt = guestRuntimeDir()
+        val shared = sharedLinuxDir()
+        val shm = File(rt, "shm").apply { mkdirs() }
+        val cmd = mutableListOf<String>()
+        cmd.add(prootBinary().absolutePath)
+        cmd.add("--kill-on-exit")
+        cmd.add("--kernel-release=6.8.0-droiddeck")
+        if (fakeRoot) {
+            cmd.add("-0")
+            cmd.add("--link2symlink")
+        }
+        cmd.add("-r"); cmd.add(root.absolutePath)
+        cmd.add("-w"); cmd.add(cwd)
+
+        appendBind(cmd, "/dev")
+        appendBind(cmd, "/proc")
+        appendBind(cmd, "/sys")
+        appendBind(cmd, "/dev/urandom:/dev/random")
+        appendBind(cmd, "/proc/self/fd:/dev/fd")
+        appendBind(cmd, "/proc/self/fd/0:/dev/stdin")
+        appendBind(cmd, "/proc/self/fd/1:/dev/stdout")
+        appendBind(cmd, "/proc/self/fd/2:/dev/stderr")
+        appendBind(cmd, context.filesDir.absolutePath)
+        appendBind(cmd, context.cacheDir.absolutePath)
+        appendBind(cmd, rt.absolutePath)
+        appendBind(cmd, "${rt.absolutePath}:$GUEST_RUNTIME_DIR")
+        appendBind(cmd, "${shm.absolutePath}:/dev/shm")
+
+        if (File("/system/fonts").isDirectory) {
+            appendBind(cmd, "/system/fonts:/usr/local/share/fonts/android")
+        }
+        // User-accessible shared Linux folder (`Download/ExpressLlama/linux`) exposed cleanly inside the guest.
+        if (shared.isDirectory) {
+            appendBind(cmd, "${shared.absolutePath}:/root/Shared")
+            appendBind(cmd, "${shared.absolutePath}:/root/Downloads")
+        }
+        val ext = File("/storage/emulated/0")
+        if (ext.isDirectory) {
+            appendBind(cmd, "${ext.absolutePath}:/sdcard")
+        }
+
+        if (includeDesktopBinds) {
+            seedFakeProc(cmd, root)
+            bindGpuNode(cmd)
+        }
+
+        cmd.addAll(guestArgs)
+        return cmd
+    }
+
+    /** Exact DroidDeck `SessionService.addClientEnvironment` for hardware-accelerated KWin/Zink/Turnip desktop. */
+    fun buildDroidDeckGuestEnvArgs(displayDriverId: String): List<String> {
+        val locale = Locale.getDefault()
+        val lang = when (locale.language) {
+            "ja" -> "ja_JP.UTF-8"
+            else -> "C.UTF-8"
+        }
+        val tz = TimeZone.getDefault().id
+        val clipFile = File(context.filesDir, "session/android-clipboard").apply { parentFile?.mkdirs() }
         return buildList {
-            add(prootBinary().absolutePath)
-            add("--kill-on-exit")
-            add("--kernel-release=6.8.0-expressllama")
-            if (fakeRoot) {
-                add("-0")
-                add("--link2symlink")
-            }
-            add("-r"); add(root.absolutePath)
-            add("-w"); add(cwd)
-            add("-b"); add("/dev")
-            add("-b"); add("/proc")
-            add("-b"); add("/sys")
-            add("-b"); add("/dev/urandom:/dev/random")
-            add("-b"); add("/proc/self/fd:/dev/fd")
-            add("-b"); add("${rt.absolutePath}:/run/droiddeck")
-            if (File("/system/fonts").isDirectory) {
-                add("-b"); add("/system/fonts:/usr/local/share/fonts/android")
-            }
-            if (File("/storage/emulated/0").isDirectory) {
-                add("-b"); add("/storage/emulated/0:/sdcard")
-            }
-            if (includeDesktopBinds) {
-                val emptyDir = File(root, "etc/droiddeck/empty").apply { mkdirs() }
-                add("-b"); add("${emptyDir.absolutePath}:/sys/fs/selinux")
-                val tmpDir = File(root, "tmp").apply { mkdirs() }
-                add("-b"); add("${tmpDir.absolutePath}:/dev/shm")
-            }
-            addAll(guestArgs)
+            add("/usr/bin/env")
+            add("-i")
+            add("HOME=/root")
+            add("USER=root")
+            add("PATH=$GUEST_PATH")
+            add("TERM=xterm-256color")
+            add("LANG=$lang")
+            if (locale.language == "ja") add("LANGUAGE=ja:en")
+            add("TZ=$tz")
+            add("XDG_RUNTIME_DIR=$GUEST_RUNTIME_DIR")
+            add("XDG_SESSION_TYPE=wayland")
+            add("WAYLAND_DISPLAY=wayland-0")
+            add("DISPLAY=:0")
+            add("QT_QPA_PLATFORM=wayland")
+            add("GDK_BACKEND=wayland,x11")
+            add("SDL_VIDEODRIVER=wayland")
+            add("MOZ_ENABLE_WAYLAND=1")
+            add("GAMESCOPE_FORCE_GENERAL_QUEUE=1")
+            add("MESA_LOADER_DRIVER_OVERRIDE=zink")
+            add("GALLIUM_DRIVER=zink")
+            add("LIBGL_KOPPER_DRI2=true")
+            add("MESA_DISK_CACHE_DATABASE=1")
+            add("GLIBC_TUNABLES=glibc.pthread.rseq=0:glibc.malloc.top_pad=16777216")
+            add("DD_ANDROID_CLIPBOARD=${clipFile.absolutePath}")
+            add("DROIDDECK_DISPLAY_DRIVER=${displayDriverId.ifBlank { "system" }}")
+            add("DD_OPEN_DRIVER=1")
+            add("DD_SYNC=1")
+            add("DD_SYNC_FALLBACK=1")
+            add("DD_FSYNC_FIRST=1")
+            add("PULSE_SERVER=unix:$GUEST_RUNTIME_DIR/pulse/native")
+            vulkanIcd()?.let { add("VK_ICD_FILENAMES=${it.absolutePath}") }
         }
     }
 
-    fun applyGuestEnv(env: MutableMap<String, String>, waylandDisplay: String = "wayland-0") {
+    fun applyHostProotEnv(env: MutableMap<String, String>) {
         env["PROOT_LOADER"] = prootLoaderBinary().absolutePath
         env["PROOT_TMP_DIR"] = prootTmpDir().absolutePath
-        env["HOME"] = "/root"
-        env["USER"] = "root"
-        env["TERM"] = "xterm-256color"
-        env["LANG"] = "C.UTF-8"
-        env["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games"
-        env["XDG_RUNTIME_DIR"] = "/run/droiddeck"
-        env["WAYLAND_DISPLAY"] = waylandDisplay
-        env["XDG_SESSION_TYPE"] = "wayland"
-        env["QT_QPA_PLATFORM"] = "wayland"
-        env["GDK_BACKEND"] = "wayland,x11"
-        env["SDL_VIDEODRIVER"] = "wayland"
-        env["MOZ_ENABLE_WAYLAND"] = "1"
-        env["DISPLAY"] = ":0"
-        env["PULSE_SERVER"] = "unix:/run/droiddeck/pulse/native"
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             runCatching { Os.chmod(guestRuntimeDir().absolutePath, 0b111_000_000) }
         }
     }
 
-    fun resolveDesktopStartCommand(): List<String> {
+    fun resolveDesktopStartCommand(displayDriverId: String): List<String> {
         val root = rootfsDir()
-        return when {
+        val envPrefix = buildDroidDeckGuestEnvArgs(displayDriverId)
+        val body = when {
             File(root, "usr/local/bin/droiddeck-session").isFile ->
-                listOf("/usr/bin/env", "bash", "/usr/local/bin/droiddeck-session", "desktop")
+                listOf("bash", "/usr/local/bin/droiddeck-session", "desktop")
             File(root, "usr/bin/startplasma-wayland").isFile ->
-                listOf("/usr/bin/env", "dbus-run-session", "startplasma-wayland")
+                listOf("dbus-run-session", "startplasma-wayland")
             File(root, "usr/bin/kwin_wayland").isFile ->
-                listOf("/usr/bin/env", "dbus-run-session", "kwin_wayland", "--xwayland", "konsole")
+                listOf("dbus-run-session", "kwin_wayland", "--xwayland", "konsole")
             File(root, "usr/bin/labwc").isFile ->
-                listOf("/usr/bin/env", "dbus-run-session", "labwc")
-            File(root, "usr/bin/weston").isFile ->
-                listOf("/usr/bin/env", "weston", "--backend=wayland-backend.so")
+                listOf("dbus-run-session", "labwc")
             else ->
-                listOf("/bin/sh", "-c", "echo 'デスクトップ環境がまだ導入されていません。アプリ導入タブからデスクトップまたは GUI アプリをインストールしてください。' && sleep 3")
+                listOf("bash", "-lc", "exec dbus-run-session startplasma-wayland || exec kwin_wayland --xwayland konsole")
         }
+        return envPrefix + body
     }
 
-    fun startDesktopProcess(onLog: (String) -> Unit = {}): Process? {
+    fun startDesktopProcess(displayDriverId: String, onLog: (String) -> Unit = {}): Process? {
         val status = queryStatus()
         if (!status.prootReady || !status.rootfsInstalled) return null
+        enforceHardwareCompositor()
         val root = rootfsDir()
         File(root, "etc/resolv.conf").apply {
             parentFile?.mkdirs()
@@ -177,20 +337,25 @@ class LinuxRuntimeBridge(private val context: Context) {
                 runCatching { writeText("nameserver 1.1.1.1\nnameserver 8.8.8.8\n") }
             }
         }
+        val logFile = File(sharedLinuxDir(), "desktop.log")
         val cmd = buildProotCommand(
-            guestArgs = resolveDesktopStartCommand(),
+            guestArgs = resolveDesktopStartCommand(displayDriverId),
             cwd = "/root",
             fakeRoot = true,
             includeDesktopBinds = true,
         )
         val pb = ProcessBuilder(cmd).apply { redirectErrorStream(true) }
-        applyGuestEnv(pb.environment())
+        applyHostProotEnv(pb.environment())
         return runCatching {
             val proc = pb.start()
             Thread {
                 runCatching {
+                    logFile.writeText("--- DroidDeck desktop start ---\n")
                     BufferedReader(InputStreamReader(proc.inputStream)).useLines { lines ->
-                        lines.forEach { onLog(it) }
+                        lines.forEach { line ->
+                            runCatching { logFile.appendText(line + "\n") }
+                            onLog(line)
+                        }
                     }
                 }
             }.apply { isDaemon = true; start() }
@@ -200,7 +365,7 @@ class LinuxRuntimeBridge(private val context: Context) {
 
     suspend fun runLinuxCommand(
         command: String,
-        cwd: String = "/root",
+        cwd: String = "/root/Shared",
         timeoutSeconds: Int = 90,
         allowHostFallback: Boolean = true,
         fallbackCwd: File = context.filesDir,
@@ -208,14 +373,29 @@ class LinuxRuntimeBridge(private val context: Context) {
         val status = queryStatus()
         if (status.prootReady && status.rootfsInstalled) {
             val shell = if (File(rootfsDir(), "usr/bin/bash").exists()) "/usr/bin/bash" else "/bin/sh"
+            val guestCmd = listOf(
+                "/usr/bin/env",
+                "HOME=/root",
+                "USER=root",
+                "TERM=xterm-256color",
+                "LANG=C.UTF-8",
+                "PATH=$GUEST_PATH",
+                "XDG_RUNTIME_DIR=$GUEST_RUNTIME_DIR",
+                "WAYLAND_DISPLAY=wayland-0",
+                "DISPLAY=:0",
+                shell,
+                "-c",
+                command,
+            )
             val cmd = buildProotCommand(
-                guestArgs = listOf(shell, "-c", command),
+                guestArgs = guestCmd,
                 cwd = cwd,
                 fakeRoot = true,
+                includeDesktopBinds = false,
             )
             return@withContext runCatching {
                 val pb = ProcessBuilder(cmd).apply { redirectErrorStream(true) }
-                applyGuestEnv(pb.environment())
+                applyHostProotEnv(pb.environment())
                 val proc = pb.start()
                 val outBuf = StringBuilder()
                 val reader = Thread {
@@ -246,7 +426,7 @@ class LinuxRuntimeBridge(private val context: Context) {
         if (!allowHostFallback) {
             return@withContext ShellExecutionResult(
                 exitCode = 127,
-                output = "内蔵 Linux 環境（Ubuntu ルート）が未導入です。サイドバーの「Linux」から自動導入してください。(${status.statusDetail})",
+                output = "内蔵 Linux 環境（Ubuntu ルート）が未導入です。(${status.statusDetail})",
                 backend = "unavailable",
             )
         }
@@ -290,5 +470,18 @@ class LinuxRuntimeBridge(private val context: Context) {
         }.getOrElse { e ->
             ShellExecutionResult(exitCode = -1, output = "Shell error: ${e.message}", backend = "android-sh")
         }
+    }
+
+    companion object {
+        private const val KGSL_DEVICE = "/dev/kgsl-3d0"
+        private const val MALI_DEVICE = "/dev/mali0"
+        private const val GUEST_RUNTIME_DIR = "/run/droiddeck"
+        private const val GUEST_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games"
+        private val DRM_RENDER_NODES = arrayOf(
+            "/dev/dri/renderD128",
+            "/dev/dri/renderD129",
+            "/dev/dri/renderD130",
+            "/dev/dri/renderD131",
+        )
     }
 }

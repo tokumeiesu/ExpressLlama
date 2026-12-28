@@ -8,6 +8,7 @@ package io.github.tokumeiesu.expressllama.core.model
 object StoragePaths {
     const val DEFAULT_SHARED_MODELS_DIR = "/storage/emulated/0/Download/ExpressLlama/models"
     const val DEFAULT_SD_MODELS_DIR = "/storage/emulated/0/Download/ExpressLlama/sd"
+    const val DEFAULT_LINUX_DIR = "/storage/emulated/0/Download/ExpressLlama/linux"
     const val APP_MEDIA_FALLBACK_SUBDIR = "Android/media/io.github.tokumeiesu.expressllama/models"
 
     private val SHARD_REGEX = Regex("""^(.+)-(\d{5})-of-(\d{5})\.gguf$""", RegexOption.IGNORE_CASE)

@@ -298,7 +298,12 @@ object FailureClassifier {
 sealed interface ServerState {
     data object Stopped : ServerState
     data class Starting(val badgeLabel: String, val reason: String) : ServerState
-    data class Running(val port: Int, val config: ResolvedLaunchConfig, val detectedHtpArch: String?) : ServerState
+    data class Running(
+        val port: Int,
+        val config: ResolvedLaunchConfig,
+        val detectedHtpArch: String?,
+        val apiKey: String? = null,
+    ) : ServerState
     data class Failed(
         val message: String,
         val lastLogs: List<String>,
@@ -782,12 +787,30 @@ class LlamaServerProcessManager(
                 )
                 return@withContext false
             }
-            val ready = runCatching {
-                httpClient.newCall(Request.Builder().url(healthUrl).build()).execute().use { it.isSuccessful }
-            }.getOrDefault(false)
-            if (ready) {
-                _serverProps.value = fetchServerProps(port, apiKey)
-                _state.value = ServerState.Running(port, config, _telemetry.value.detectedHtpArch)
+            val readyCode = runCatching {
+                val req = Request.Builder()
+                    .url(healthUrl)
+                    .apply { if (!apiKey.isNullOrBlank()) header("Authorization", "Bearer $apiKey") }
+                    .build()
+                httpClient.newCall(req).execute().use { it.code }
+            }.getOrDefault(0)
+            if (readyCode in 200..299 && proc.isAlive) {
+                // Verify authenticated /props matches THIS process's apiKey so we never attach to a stale orphan server.
+                val propsResult = fetchServerPropsWithStatus(port, apiKey)
+                if (propsResult.first == 401) {
+                    stop()
+                    val logs = synchronized(logRing) { logRing.toList() }
+                    _state.value = ServerState.Failed(
+                        message = "ローカルサーバーの認証キー不一致を検出しました（古いプロセスがポートを占有中）",
+                        lastLogs = logs.takeLast(40),
+                        failureKind = FailureKind.BACKEND_ERROR,
+                        conciseError = "HTTP 401 on /props for port $port",
+                        config = config,
+                    )
+                    return@withContext false
+                }
+                _serverProps.value = propsResult.second
+                _state.value = ServerState.Running(port, config, _telemetry.value.detectedHtpArch, apiKey)
                 return@withContext true
             }
             delay(350)
@@ -807,18 +830,22 @@ class LlamaServerProcessManager(
         false
     }
 
-    suspend fun fetchServerProps(port: Int, apiKey: String? = null): ServerProps? = withContext(Dispatchers.IO) {
-        runCatching {
-            val req = Request.Builder()
-                .url("http://127.0.0.1:$port/props")
-                .apply { if (!apiKey.isNullOrBlank()) header("Authorization", "Bearer $apiKey") }
-                .build()
-            httpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@use null
-                ServerProps.parseJson(resp.body?.string().orEmpty())
-            }
-        }.getOrNull()
-    }
+    suspend fun fetchServerProps(port: Int, apiKey: String? = null): ServerProps? =
+        fetchServerPropsWithStatus(port, apiKey).second
+
+    private suspend fun fetchServerPropsWithStatus(port: Int, apiKey: String? = null): Pair<Int, ServerProps?> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val req = Request.Builder()
+                    .url("http://127.0.0.1:$port/props")
+                    .apply { if (!apiKey.isNullOrBlank()) header("Authorization", "Bearer $apiKey") }
+                    .build()
+                httpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use resp.code to null
+                    resp.code to ServerProps.parseJson(resp.body?.string().orEmpty())
+                }
+            }.getOrDefault(0 to null)
+        }
 
     /** Saves slot KV cache via llama-server POST /slots/{slotId}?action=save (requires --slot-save-path). */
     suspend fun saveSlot(port: Int, apiKey: String? = null, slotId: Int = 0, fileName: String = "slot-0.bin"): Boolean =

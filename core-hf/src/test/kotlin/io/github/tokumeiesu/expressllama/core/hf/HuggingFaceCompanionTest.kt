@@ -45,4 +45,28 @@ class HuggingFaceCompanionTest {
         assertFalse(optionalLora.selectedByDefault)
         assertTrue(plan.sidecars.any { it.kind == SidecarKind.MMPROJ && it.selectedByDefault })
     }
+
+    @Test
+    fun `auto-detects required VAE, T5, CLIP-L and optional LoRA companions for standalone Diffusion model`() {
+        val repoId = "city96/FLUX.1-dev-gguf"
+        val files = listOf(
+            HfFileEntry("flux1-dev-Q4_K_S.gguf", 6_800_000_000L, null, "https://example.invalid/flux_q4.gguf"),
+            HfFileEntry("ae.safetensors", 335_000_000L, null, "https://example.invalid/ae.safetensors"),
+            HfFileEntry("t5xxl-Q4_K_M.gguf", 2_800_000_000L, null, "https://example.invalid/t5_q4.gguf"),
+            HfFileEntry("t5xxl-fp16.gguf", 9_800_000_000L, null, "https://example.invalid/t5_fp16.gguf"),
+            HfFileEntry("clip_l.safetensors", 246_000_000L, null, "https://example.invalid/clip_l.safetensors"),
+            HfFileEntry("flux-turbo-lora.safetensors", 120_000_000L, null, "https://example.invalid/lora.safetensors"),
+        )
+        val client = HuggingFaceClient(baseUrl = "http://127.0.0.1:1")
+        val bundles = client.groupDiffusionBundles(repoId, files)
+        assertEquals(1, bundles.size)
+        assertTrue(bundles.first().isStandalone)
+
+        val plan = client.resolveDiffusionDownloadPlan(repoId, bundles.first(), files)
+        assertEquals(4, plan.companions.size)
+        assertTrue(plan.companions.any { it.file.path == "ae.safetensors" && it.selectedByDefault })
+        assertTrue(plan.companions.any { it.file.path == "t5xxl-Q4_K_M.gguf" && it.selectedByDefault })
+        assertTrue(plan.companions.any { it.file.path == "clip_l.safetensors" && it.selectedByDefault })
+        assertTrue(plan.companions.any { it.file.path == "flux-turbo-lora.safetensors" && !it.selectedByDefault })
+    }
 }

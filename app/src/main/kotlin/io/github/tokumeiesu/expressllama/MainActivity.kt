@@ -252,18 +252,21 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
                         modifier = Modifier.windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime)),
                     )
                 },
-                // Top + horizontal bars only; bottom inset combines navigationBars U ime so the
-                // chat input pill always rides cleanly right above the soft keyboard with zero overlap.
-                contentWindowInsets = WindowInsets.systemBars.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
+                // Top + horizontal bars only; Linux fullscreen mode suppresses all inset padding when sidebar is closed.
+                contentWindowInsets = if (selectedTab == 3) WindowInsets(0)
+                else WindowInsets.systemBars.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
             ) { padding ->
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(padding)
-                        .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime)),
+                        .then(
+                            if (selectedTab == 3) Modifier
+                            else Modifier.windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime)),
+                        ),
                 ) {
-                    // Non-chat pages keep a minimal top header with the sidebar toggle button.
-                    if (selectedTab != 0) {
+                    // Chat (0) and Linux fullscreen (3) have no generic top header bar.
+                    if (selectedTab != 0 && selectedTab != 3) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -396,6 +399,9 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
                             3 -> LinuxDesktopScreen(
                                 linuxStatus = linuxStatus,
                                 installProgress = linuxInstallProgress,
+                                inputMode = settings.linuxInputMode,
+                                showMenuButton = showMenuButton,
+                                onOpenSidebar = openOrToggleSidebar,
                                 viewModel = viewModel,
                             )
                             else -> SettingsScreen(

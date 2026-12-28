@@ -33,6 +33,11 @@ import javax.inject.Singleton
 
 private val Context.expressPrefs by preferencesDataStore(name = "express_llama_prefs")
 
+enum class LinuxInputMode(val label: String) {
+    DIRECT_TOUCH("ダイレクトタッチ（標準）"),
+    TRACKPAD("トラックパッドモード"),
+}
+
 @Serializable
 data class AppSettings(
     val modelsDir: String = StoragePaths.DEFAULT_SHARED_MODELS_DIR,
@@ -44,6 +49,8 @@ data class AppSettings(
     val wifiOnlyDownloads: Boolean = false,
     val exposeLanApi: Boolean = false,
     val lanApiKey: String = "",
+    val localApiKey: String = "",
+    val linuxInputMode: LinuxInputMode = LinuxInputMode.DIRECT_TOUCH,
     val cachedSidecarIndexJson: String = "",
     val defaultBackend: BackendType = BackendType.AUTO,
     val defaultSpeculative: SpeculativeMode = SpeculativeMode.AUTO,
@@ -85,6 +92,8 @@ class AppSettingsStore @Inject constructor(
         val WIFI_ONLY_DL = booleanPreferencesKey("wifi_only_downloads")
         val EXPOSE_LAN_API = booleanPreferencesKey("expose_lan_api")
         val LAN_API_KEY = stringPreferencesKey("lan_api_key")
+        val LOCAL_API_KEY = stringPreferencesKey("local_api_key")
+        val LINUX_INPUT_MODE = stringPreferencesKey("linux_input_mode")
         val CACHED_SIDECAR_INDEX = stringPreferencesKey("cached_sidecar_index_json")
         val DEFAULT_BACKEND = stringPreferencesKey("default_backend")
         val DEFAULT_SPEC = stringPreferencesKey("default_spec")
@@ -116,10 +125,15 @@ class AppSettingsStore @Inject constructor(
         context.expressPrefs.edit { prefs ->
             val current = readFrom(prefs)
             val rawNext = transform(current)
-            val next = if (rawNext.exposeLanApi && rawNext.lanApiKey.isBlank()) {
+            val withLan = if (rawNext.exposeLanApi && rawNext.lanApiKey.isBlank()) {
                 rawNext.copy(lanApiKey = "el-${UUID.randomUUID().toString().replace("-", "")}")
             } else {
                 rawNext
+            }
+            val next = if (withLan.localApiKey.isBlank()) {
+                withLan.copy(localApiKey = "el-local-${UUID.randomUUID().toString().replace("-", "")}")
+            } else {
+                withLan
             }
             prefs[Keys.MODELS_DIR] = next.modelsDir
             prefs[Keys.EXTRA_SCAN_DIRS] = json.encodeToString(next.extraScanDirs)
@@ -130,6 +144,8 @@ class AppSettingsStore @Inject constructor(
             prefs[Keys.WIFI_ONLY_DL] = next.wifiOnlyDownloads
             prefs[Keys.EXPOSE_LAN_API] = next.exposeLanApi
             prefs[Keys.LAN_API_KEY] = next.lanApiKey
+            prefs[Keys.LOCAL_API_KEY] = next.localApiKey
+            prefs[Keys.LINUX_INPUT_MODE] = next.linuxInputMode.name
             prefs[Keys.CACHED_SIDECAR_INDEX] = next.cachedSidecarIndexJson
             prefs[Keys.DEFAULT_BACKEND] = next.defaultBackend.name
             prefs[Keys.DEFAULT_SPEC] = next.defaultSpeculative.name
@@ -169,6 +185,10 @@ class AppSettingsStore @Inject constructor(
         wifiOnlyDownloads = p[Keys.WIFI_ONLY_DL] ?: false,
         exposeLanApi = p[Keys.EXPOSE_LAN_API] ?: false,
         lanApiKey = p[Keys.LAN_API_KEY].orEmpty(),
+        localApiKey = p[Keys.LOCAL_API_KEY].orEmpty(),
+        linuxInputMode = p[Keys.LINUX_INPUT_MODE]
+            ?.let { runCatching { LinuxInputMode.valueOf(it) }.getOrNull() }
+            ?: LinuxInputMode.DIRECT_TOUCH,
         cachedSidecarIndexJson = p[Keys.CACHED_SIDECAR_INDEX].orEmpty(),
         defaultBackend = p[Keys.DEFAULT_BACKEND]
             ?.let { runCatching { BackendType.valueOf(it) }.getOrNull() }
