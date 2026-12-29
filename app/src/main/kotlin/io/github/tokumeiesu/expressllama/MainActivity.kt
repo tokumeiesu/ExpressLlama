@@ -10,7 +10,9 @@ import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkHorizontally
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -49,6 +51,8 @@ import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -65,6 +69,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberDrawerState
@@ -251,6 +256,7 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
         val sidebarContent: @Composable (onCollapse: () -> Unit) -> Unit = { onCollapse ->
             ExpressLlamaSidebarContent(
                 selectedTab = selectedTab,
+                linuxEnabled = settings.linuxEnabled,
                 conversations = conversations,
                 activeConversationId = activeConversationId,
                 generatingConversationIds = generatingConversationIds,
@@ -265,6 +271,9 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
                 onSelectTab = { tab ->
                     selectedTab = tab
                     closeSidebarIfOverlay()
+                },
+                onToggleLinux = { enabled ->
+                    viewModel.setLinuxEnabled(enabled)
                 },
                 onSelectConversation = { convId ->
                     viewModel.selectConversation(convId)
@@ -436,6 +445,7 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
                                 onModelSelectedForChat = { selectedTab = 0 },
                             )
                             3 -> LinuxDesktopScreen(
+                                linuxEnabled = settings.linuxEnabled,
                                 linuxStatus = linuxStatus,
                                 installProgress = linuxInstallProgress,
                                 inputMode = settings.linuxInputMode,
@@ -539,9 +549,11 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ExpressLlamaSidebarContent(
     selectedTab: Int,
+    linuxEnabled: Boolean,
     conversations: List<ConversationEntity>,
     activeConversationId: String?,
     generatingConversationIds: Set<String>,
@@ -550,6 +562,7 @@ private fun ExpressLlamaSidebarContent(
     onCollapse: () -> Unit,
     onNewChat: () -> Unit,
     onSelectTab: (Int) -> Unit,
+    onToggleLinux: (Boolean) -> Unit,
     onSelectConversation: (String) -> Unit,
     onDeleteConversation: (String) -> Unit,
 ) {
@@ -622,13 +635,35 @@ private fun ExpressLlamaSidebarContent(
             }
 
             item(key = "nav_linux") {
-                NavigationDrawerItem(
-                    label = { Text(strings["nav.linux"]) },
-                    selected = selectedTab == 3,
+                val isSelected = selectedTab == 3
+                Surface(
                     onClick = { onSelectTab(3) },
-                    icon = { Icon(Icons.Rounded.DesktopWindows, null) },
-                    colors = NavigationDrawerItemDefaults.colors(),
-                )
+                    shape = RoundedCornerShape(28.dp),
+                    color = if (isSelected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
+                    modifier = Modifier.fillMaxWidth().height(56.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxSize().padding(start = 16.dp, end = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            Icons.Rounded.DesktopWindows,
+                            contentDescription = null,
+                            tint = if (isSelected) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Spacer(Modifier.width(12.dp))
+                        Text(
+                            text = strings["nav.linux"],
+                            style = MaterialTheme.typography.labelLarge,
+                            color = if (isSelected) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Switch(
+                            checked = linuxEnabled,
+                            onCheckedChange = onToggleLinux,
+                        )
+                    }
+                }
             }
 
             item(key = "history_header") {
@@ -654,55 +689,72 @@ private fun ExpressLlamaSidebarContent(
                 items(conversations, key = { it.id }) { conv ->
                     val isCurrent = conv.id == activeConversationId && selectedTab == 0
                     val isConvGenerating = conv.id in generatingConversationIds
-                    Surface(
-                        shape = RoundedCornerShape(16.dp),
-                        color = if (isCurrent) {
-                            MaterialTheme.colorScheme.secondaryContainer
-                        } else {
-                            MaterialTheme.colorScheme.surfaceContainerLow
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { onSelectConversation(conv.id) },
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(start = 14.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
+                    var menuExpanded by remember(conv.id) { mutableStateOf(false) }
+                    Box(modifier = Modifier.fillMaxWidth()) {
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = if (isCurrent) {
+                                MaterialTheme.colorScheme.secondaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.surfaceContainerLow
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .combinedClickable(
+                                    onClick = { onSelectConversation(conv.id) },
+                                    onLongClick = { menuExpanded = true },
+                                ),
                         ) {
-                            if (isConvGenerating) {
-                                LoadingIndicator(modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(8.dp))
-                            }
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = conv.title,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = if (isCurrent) {
-                                        MaterialTheme.colorScheme.onSecondaryContainer
-                                    } else {
-                                        MaterialTheme.colorScheme.onSurface
-                                    },
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                conv.modelName?.let {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                if (isConvGenerating) {
+                                    LoadingIndicator(modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(8.dp))
+                                }
+                                Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = it,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        text = conv.title,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = if (isCurrent) {
+                                            MaterialTheme.colorScheme.onSecondaryContainer
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurface
+                                        },
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
+                                    conv.modelName?.let {
+                                        Text(
+                                            text = it,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
                                 }
                             }
-                            IconButton(onClick = { onDeleteConversation(conv.id) }, modifier = Modifier.size(32.dp)) {
-                                Icon(
-                                    Icons.Rounded.DeleteOutline,
-                                    contentDescription = "履歴を削除",
-                                    modifier = Modifier.size(18.dp),
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
+                        }
+                        DropdownMenu(
+                            expanded = menuExpanded,
+                            onDismissRequest = { menuExpanded = false },
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("削除", color = MaterialTheme.colorScheme.error) },
+                                leadingIcon = {
+                                    Icon(
+                                        Icons.Rounded.DeleteOutline,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.error,
+                                    )
+                                },
+                                onClick = {
+                                    menuExpanded = false
+                                    onDeleteConversation(conv.id)
+                                },
+                            )
                         }
                     }
                 }

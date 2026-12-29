@@ -90,7 +90,14 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.io.File
 
-private data class LinuxBootState(
+internal fun mapViewToWaylandInput(x: Float, y: Float, viewW: Int, viewH: Int): Pair<Int, Int> {
+    if (viewW <= 0 || viewH <= 0) return x.toInt() to y.toInt()
+    val nx = ((x / viewW.toFloat()) * 1920f).toInt().coerceIn(0, 1920)
+    val ny = ((y / viewH.toFloat()) * 1080f).toInt().coerceIn(0, 1080)
+    return nx to ny
+}
+
+internal data class LinuxBootState(
     val status: String = "DroidDeck Wayland コンポジタを初期化中…",
     val elapsedSec: Int = 0,
     val error: String? = null,
@@ -104,7 +111,7 @@ private data class LinuxBootState(
  * - Configures pacing & output dimensions before `nativeStartWithSurface()`.
  * - Keeps the compositor thread alive across sidebar screen switches and cleanly pauses vsync on detach.
  */
-private object DroidDeckDesktopHost {
+internal object DroidDeckDesktopHost {
     @Volatile var started: Boolean = false
     @Volatile var startedDriverId: String? = null
     @Volatile var compositorSocketReady: Boolean = false
@@ -290,6 +297,29 @@ private object DroidDeckDesktopHost {
                 delay(1000)
             }
         }
+    }
+
+    @Synchronized
+    fun stopGuestAndReleaseRam() {
+        bootJob?.cancel()
+        bootJob = null
+        val proc = guestProcess
+        guestProcess = null
+        if (proc != null) {
+            runCatching { proc.destroy() }
+            runCatching { proc.destroyForcibly() }
+        }
+        firstFrameSeen = false
+        clearGuestLogs()
+        pauseVsync()
+        if (started) {
+            runCatching {
+                WaylandCompositor.nativeSetTickRate(0f)
+                WaylandCompositor.nativeSetSurface(null)
+            }
+        }
+        attachedSurface = null
+        _bootState.value = LinuxBootState(status = "Linux デスクトップはオフです（省メモリモード）")
     }
 
     @Synchronized
@@ -574,6 +604,7 @@ private class DroidDeckImeBridge(context: Context) : View(context) {
 @SuppressLint("ClickableViewAccessibility")
 @Composable
 fun LinuxDesktopScreen(
+    linuxEnabled: Boolean,
     linuxStatus: LinuxRuntimeStatus,
     installProgress: LinuxInstallProgress,
     inputMode: LinuxInputMode,
@@ -591,8 +622,47 @@ fun LinuxDesktopScreen(
     var lastTouchMs by remember { mutableStateOf(0L) }
     var lastTouchY by remember { mutableStateOf(0f) }
 
+    if (!linuxEnabled) {
+        Box(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+            Surface(
+                shape = RoundedCornerShape(24.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                modifier = Modifier.align(Alignment.Center).padding(28.dp),
+            ) {
+                Column(
+                    modifier = Modifier.padding(24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Text("Linux デスクトップはオフです", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        "メモリ節約のため停止しています。サイドバーのスイッチ、または下のボタンから起動できます。AI に Linux 作業を依頼したときは自動で ON になります。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Button(onClick = { viewModel.setLinuxEnabled(true) }) {
+                        Text("Linux を ON にして起動")
+                    }
+                }
+            }
+            if (showMenuButton) {
+                FilledIconButton(
+                    onClick = onOpenSidebar,
+                    modifier = Modifier.align(Alignment.TopStart).padding(10.dp).size(36.dp),
+                    colors = IconButtonDefaults.filledIconButtonColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        contentColor = MaterialTheme.colorScheme.onSurface,
+                    ),
+                ) {
+                    Icon(Icons.Rounded.Menu, contentDescription = "サイドバーを開く", modifier = Modifier.size(18.dp))
+                }
+            }
+        }
+        return
+    }
+
     // Automatically install Ubuntu 26.04 LTS + Kubuntu Plasma desktop on first visit (zero buttons).
-    LaunchedEffect(linuxStatus.rootfsInstalled, linuxStatus.desktopInstalled, installProgress.isRunning) {
+    LaunchedEffect(linuxEnabled, linuxStatus.rootfsInstalled, linuxStatus.desktopInstalled, installProgress.isRunning) {
         if ((!linuxStatus.rootfsInstalled || !linuxStatus.desktopInstalled) &&
             !installProgress.isRunning &&
             installProgress.error == null
@@ -605,7 +675,7 @@ fun LinuxDesktopScreen(
     // with the exact same Turnip build that the KWin/Zink Linux guest loads!
     var resolvedPair by remember { mutableStateOf(DroidDeckDesktopHost.activeDriverPair) }
     var driverPrepDone by remember { mutableStateOf(DroidDeckDesktopHost.activeDriverPair != null || DroidDeckDesktopHost.started) }
-    LaunchedEffect(linuxStatus.rootfsInstalled, linuxStatus.desktopInstalled, linuxStatus.prootReady, linuxStatus.waylandReady) {
+    LaunchedEffect(linuxEnabled, linuxStatus.rootfsInstalled, linuxStatus.desktopInstalled, linuxStatus.prootReady, linuxStatus.waylandReady) {
         if (linuxStatus.rootfsInstalled && linuxStatus.prootReady && linuxStatus.waylandReady) {
             if (!driverPrepDone) {
                 resolvedPair = DroidDeckDesktopHost.ensureDriverPairReady(ctx, viewModel.hardware.value.gpuName)
@@ -754,18 +824,19 @@ fun LinuxDesktopScreen(
                         }
                         val isMouse = event.isFromSource(InputDevice.SOURCE_MOUSE) ||
                             event.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE
+                        val viewW = surfaceView.width.takeIf { it > 0 } ?: DroidDeckDesktopHost.lastSurfaceWidth
+                        val viewH = surfaceView.height.takeIf { it > 0 } ?: DroidDeckDesktopHost.lastSurfaceHeight
                         if (isMouse) {
-                            val x = event.x.toInt()
-                            val y = event.y.toInt()
+                            val (nx, ny) = mapViewToWaylandInput(event.x, event.y, viewW, viewH)
                             when (event.actionMasked) {
                                 MotionEvent.ACTION_DOWN -> {
                                     runCatching {
-                                        WaylandCompositor.nativeSendPointer(1, x, y)
+                                        WaylandCompositor.nativeSendPointer(1, nx, ny)
                                         WaylandCompositor.nativeSendSceneInput(WaylandCompositor.SCENE_BUTTON, 272, 1)
                                     }
                                 }
                                 MotionEvent.ACTION_MOVE -> {
-                                    runCatching { WaylandCompositor.nativeSendPointer(1, x, y) }
+                                    runCatching { WaylandCompositor.nativeSendPointer(1, nx, ny) }
                                 }
                                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                                     runCatching { WaylandCompositor.nativeSendSceneInput(WaylandCompositor.SCENE_BUTTON, 272, 0) }
@@ -788,14 +859,16 @@ fun LinuxDesktopScreen(
                             if (event.actionMasked == MotionEvent.ACTION_DOWN) lastTouchY = event.y
                             if (action == 1) {
                                 for (i in 0 until event.pointerCount) {
+                                    val (nx, ny) = mapViewToWaylandInput(event.getX(i), event.getY(i), viewW, viewH)
                                     runCatching {
-                                        WaylandCompositor.nativeSendTouch(1, event.getPointerId(i), event.getX(i).toInt(), event.getY(i).toInt())
+                                        WaylandCompositor.nativeSendTouch(1, event.getPointerId(i), nx, ny)
                                     }
                                 }
                             } else {
                                 val idx = event.actionIndex
+                                val (nx, ny) = mapViewToWaylandInput(event.getX(idx), event.getY(idx), viewW, viewH)
                                 runCatching {
-                                    WaylandCompositor.nativeSendTouch(action, event.getPointerId(idx), event.getX(idx).toInt(), event.getY(idx).toInt())
+                                    WaylandCompositor.nativeSendTouch(action, event.getPointerId(idx), nx, ny)
                                 }
                             }
                         } else {
@@ -850,7 +923,10 @@ fun LinuxDesktopScreen(
                         }
                         when (event.actionMasked) {
                             MotionEvent.ACTION_HOVER_MOVE, MotionEvent.ACTION_HOVER_ENTER -> {
-                                runCatching { WaylandCompositor.nativeSendPointer(1, event.x.toInt(), event.y.toInt()) }
+                                val viewW = surfaceView.width.takeIf { it > 0 } ?: DroidDeckDesktopHost.lastSurfaceWidth
+                                val viewH = surfaceView.height.takeIf { it > 0 } ?: DroidDeckDesktopHost.lastSurfaceHeight
+                                val (nx, ny) = mapViewToWaylandInput(event.x, event.y, viewW, viewH)
+                                runCatching { WaylandCompositor.nativeSendPointer(1, nx, ny) }
                                 true
                             }
                             MotionEvent.ACTION_SCROLL -> {

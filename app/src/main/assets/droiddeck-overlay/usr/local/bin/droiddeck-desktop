@@ -296,6 +296,33 @@ return_gaming=/run/droiddeck/return-gaming
 mkdir -p /run/droiddeck
 rm -f "$return_gaming"
 echo "== droiddeck-desktop: Plasma on $WAYLAND_DISPLAY"
+# Apply default 200% HiDPI scale once per profile (users can still override in System Settings).
+if [ ! -e "$HOME/.config/expressllama-scale-200-done" ]; then
+  if command -v kscreen-doctor >/dev/null 2>&1; then
+    (
+      for _i in $(seq 1 40); do
+        line=$(kscreen-doctor -o 2>/dev/null | sed -r 's/\x1b\[[0-9;]*m//g' | awk '/^Output:/{print; exit}')
+        if [ -n "$line" ]; then
+          out_id=$(printf '%s\n' "$line" | awk '{print $2}')
+          out_name=$(printf '%s\n' "$line" | awk '{print $3}')
+          if [ -n "$out_name" ] && kscreen-doctor "output.${out_name}.scale.2" >/dev/null 2>&1; then
+            echo "== scale: set ${out_name} to 200% (scale=2)"
+            mkdir -p "$HOME/.config" && touch "$HOME/.config/expressllama-scale-200-done"
+            break
+          elif [ -n "$out_id" ] && kscreen-doctor "output.${out_id}.scale.2" >/dev/null 2>&1; then
+            echo "== scale: set output #${out_id} to 200% (scale=2)"
+            mkdir -p "$HOME/.config" && touch "$HOME/.config/expressllama-scale-200-done"
+            break
+          fi
+        fi
+        sleep 1
+      done
+    ) &
+  else
+    kwriteconfig6 --file kdeglobals --group KScreen --key ScaleFactor 2
+    mkdir -p "$HOME/.config" && touch "$HOME/.config/expressllama-scale-200-done"
+  fi
+fi
 echo "== diag: KWIN_COMPOSE=${KWIN_COMPOSE:-} QT_QUICK_BACKEND=${QT_QUICK_BACKEND:-} GALLIUM_DRIVER=${GALLIUM_DRIVER:-} KWIN_RENDER_NODES=${KWIN_RENDER_NODES:-} VK_ICD_FILENAMES=${VK_ICD_FILENAMES:-} DD_VK_DRIVER=${DD_VK_DRIVER:-}"
 ls -la /dev/dri 2>&1 | sed 's/^/[dri] /'
 (

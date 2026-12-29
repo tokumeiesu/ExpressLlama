@@ -67,6 +67,7 @@ import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Security
@@ -1167,9 +1168,6 @@ fun ChatScreen(
                                 IconButton(onClick = { editingSdModel = m }) {
                                     Icon(Icons.Rounded.Tune, contentDescription = "設定", tint = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
-                                IconButton(onClick = { viewModel.deleteSdModel(m) }) {
-                                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "削除", tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                                }
                             }
                         }
                     }
@@ -1331,6 +1329,8 @@ fun ChatScreen(
                 } else {
                     models.forEach { model ->
                         val preview = viewModel.previewConfigFor(model)
+                        val isLoaded = (serverState is ServerState.Running || serverState is ServerState.Starting) &&
+                            activeModelId == model.id
                         ElevatedCard(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -1358,8 +1358,15 @@ fun ChatScreen(
                                 IconButton(onClick = { editingModelOptions = model }) {
                                     Icon(Icons.Rounded.Tune, contentDescription = "モデル設定", tint = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
-                                IconButton(onClick = { viewModel.deleteLocalModel(model) }) {
-                                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "削除", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                IconButton(
+                                    onClick = { viewModel.unloadActiveModel() },
+                                    enabled = isLoaded,
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.PowerSettingsNew,
+                                        contentDescription = "アンロード",
+                                        tint = if (isLoaded) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.3f),
+                                    )
                                 }
                             }
                         }

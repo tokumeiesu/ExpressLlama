@@ -71,6 +71,7 @@ data class AppSettings(
     val lanApiKey: String = "",
     val localApiKey: String = "",
     val linuxInputMode: LinuxInputMode = LinuxInputMode.DIRECT_TOUCH,
+    val linuxEnabled: Boolean = false,
     val cachedSidecarIndexJson: String = "",
     val defaultBackend: BackendType = BackendType.AUTO,
     val defaultSpeculative: SpeculativeMode = SpeculativeMode.AUTO,
@@ -120,6 +121,7 @@ class AppSettingsStore @Inject constructor(
         val LAN_API_KEY = stringPreferencesKey("lan_api_key")
         val LOCAL_API_KEY = stringPreferencesKey("local_api_key")
         val LINUX_INPUT_MODE = stringPreferencesKey("linux_input_mode")
+        val LINUX_ENABLED = booleanPreferencesKey("linux_enabled")
         val CACHED_SIDECAR_INDEX = stringPreferencesKey("cached_sidecar_index_json")
         val DEFAULT_BACKEND = stringPreferencesKey("default_backend")
         val DEFAULT_SPEC = stringPreferencesKey("default_spec")
@@ -178,6 +180,7 @@ class AppSettingsStore @Inject constructor(
             prefs[Keys.LAN_API_KEY] = next.lanApiKey
             prefs[Keys.LOCAL_API_KEY] = next.localApiKey
             prefs[Keys.LINUX_INPUT_MODE] = next.linuxInputMode.name
+            prefs[Keys.LINUX_ENABLED] = next.linuxEnabled
             prefs[Keys.CACHED_SIDECAR_INDEX] = next.cachedSidecarIndexJson
             prefs[Keys.DEFAULT_BACKEND] = next.defaultBackend.name
             prefs[Keys.DEFAULT_SPEC] = next.defaultSpeculative.name
@@ -235,6 +238,7 @@ class AppSettingsStore @Inject constructor(
         linuxInputMode = p[Keys.LINUX_INPUT_MODE]
             ?.let { runCatching { LinuxInputMode.valueOf(it) }.getOrNull() }
             ?: LinuxInputMode.DIRECT_TOUCH,
+        linuxEnabled = p[Keys.LINUX_ENABLED] ?: false,
         cachedSidecarIndexJson = p[Keys.CACHED_SIDECAR_INDEX].orEmpty(),
         defaultBackend = p[Keys.DEFAULT_BACKEND]
             ?.let { runCatching { BackendType.valueOf(it) }.getOrNull() }

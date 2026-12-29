@@ -43,7 +43,9 @@ import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -64,6 +66,7 @@ import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -128,6 +131,8 @@ fun ExploreScreen(
     val filterChips = activeFeatures.filter { it.showAsFilterChip && !it.searchQueryToken.isNullOrBlank() }
     var editingModel by remember { mutableStateOf<ModelAsset?>(null) }
     var editingSdModel by remember { mutableStateOf<SdModelBundle?>(null) }
+    var pendingDeleteLlm by remember { mutableStateOf<ModelAsset?>(null) }
+    var pendingDeleteSd by remember { mutableStateOf<SdModelBundle?>(null) }
     var showSortMenu by remember { mutableStateOf(false) }
 
     LaunchedEffect(exploreMode) {
@@ -504,7 +509,7 @@ fun ExploreScreen(
                                         Spacer(Modifier.width(4.dp))
                                         Text("設定")
                                     }
-                                    IconButton(onClick = { viewModel.deleteLocalModel(model) }) {
+                                    IconButton(onClick = { pendingDeleteLlm = model }) {
                                         Icon(Icons.Rounded.DeleteOutline, contentDescription = "削除", tint = MaterialTheme.colorScheme.onSurfaceVariant)
                                     }
                                 }
@@ -562,7 +567,7 @@ fun ExploreScreen(
                                 IconButton(onClick = { editingSdModel = sd }) {
                                     Icon(Icons.Rounded.Tune, contentDescription = "設定", tint = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
-                                IconButton(onClick = { viewModel.deleteSdModel(sd) }) {
+                                IconButton(onClick = { pendingDeleteSd = sd }) {
                                     Icon(Icons.Rounded.DeleteOutline, contentDescription = "削除", tint = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
                             }
@@ -625,6 +630,79 @@ fun ExploreScreen(
                 viewModel.notify("${model.displayName} の詳細オプションを保存しました")
             },
             onDismiss = { editingModel = null },
+        )
+    }
+
+    pendingDeleteLlm?.let { model ->
+        val files = (listOf(model.primaryFilePath) + model.shardPaths + model.sidecars.map { it.filePath }).distinct()
+        AlertDialog(
+            onDismissRequest = { pendingDeleteLlm = null },
+            title = { Text("LLM モデルを削除しますか？") },
+            text = {
+                Text(
+                    buildString {
+                        appendLine("「${model.displayName}」(${formatBytes(model.totalSizeBytes)}) と以下のファイルが端末から完全に削除されます。この操作は取り消せません。")
+                        appendLine()
+                        files.take(6).forEach { appendLine("• ${it.substringAfterLast('/')}") }
+                        if (files.size > 6) appendLine("…ほか ${files.size - 6} 件")
+                    }.trim(),
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        viewModel.deleteLocalModel(model)
+                        pendingDeleteLlm = null
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError,
+                    ),
+                ) {
+                    Text("ファイルごと削除")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteLlm = null }) {
+                    Text("キャンセル")
+                }
+            },
+        )
+    }
+
+    pendingDeleteSd?.let { sd ->
+        val files = listOfNotNull(sd.primaryPath, sd.vaePath, sd.llmPath, sd.clipLPath, sd.t5xxlPath).distinct()
+        AlertDialog(
+            onDismissRequest = { pendingDeleteSd = null },
+            title = { Text("Diffusion モデルを削除しますか？") },
+            text = {
+                Text(
+                    buildString {
+                        appendLine("「${sd.name}」(${formatBytes(sd.sizeBytes)}) と関連ファイルが端末から完全に削除されます。この操作は取り消せません。")
+                        appendLine()
+                        files.forEach { appendLine("• ${it.substringAfterLast('/')}") }
+                    }.trim(),
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        viewModel.deleteSdModel(sd)
+                        pendingDeleteSd = null
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError,
+                    ),
+                ) {
+                    Text("ファイルごと削除")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteSd = null }) {
+                    Text("キャンセル")
+                }
+            },
         )
     }
 

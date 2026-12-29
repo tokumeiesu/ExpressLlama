@@ -617,6 +617,32 @@ class MainViewModel @Inject constructor(
         }
     }
 
+    fun setLinuxEnabled(enabled: Boolean, reason: String? = null) {
+        viewModelScope.launch {
+            settingsStore.update { it.copy(linuxEnabled = enabled) }
+            if (!enabled) {
+                io.github.tokumeiesu.expressllama.ui.screens.DroidDeckDesktopHost.stopGuestAndReleaseRam()
+                _statusMessage.value = "Linux をオフにしてメモリを解放しました"
+            } else if (!reason.isNullOrBlank()) {
+                _statusMessage.value = "$reason のため Linux を自動で ON にしました"
+            }
+        }
+    }
+
+    fun unloadActiveModel() {
+        val modelName = lastLoadedModel?.displayName
+            ?: _models.value.firstOrNull { it.id == settings.value.activeModelId }?.displayName
+        stopServer()
+        lastLoadedModel = null
+        lastLoadedEngine = null
+        lastLoadedConfig = null
+        _statusMessage.value = if (modelName != null) {
+            "モデルをアンロードしました: $modelName"
+        } else {
+            "モデルをアンロードしました"
+        }
+    }
+
     suspend fun runEmbeddedLinuxCommand(command: String, timeoutSeconds: Int = 90) =
         linuxBridge.runLinuxCommand(command = command, cwd = "/root/Shared", timeoutSeconds = timeoutSeconds)
 
@@ -1194,9 +1220,19 @@ class MainViewModel @Inject constructor(
 
     fun deleteSdModel(bundle: SdModelBundle) {
         viewModelScope.launch(Dispatchers.IO) {
-            listOfNotNull(bundle.primaryPath, bundle.vaePath, bundle.llmPath, bundle.clipLPath, bundle.t5xxlPath)
+            val targets = listOfNotNull(bundle.primaryPath, bundle.vaePath, bundle.llmPath, bundle.clipLPath, bundle.t5xxlPath)
                 .distinct()
-                .forEach { p -> runCatching { File(p).delete() } }
+            downloadManager.removeTasksForPaths(targets.toSet())
+            targets.forEach { p -> runCatching { File(p).delete() } }
+            val parent = File(bundle.primaryPath).parentFile
+            val sdRoot = File(StoragePaths.DEFAULT_SD_MODELS_DIR).absolutePath
+            if (parent != null &&
+                parent.absolutePath != sdRoot &&
+                parent.absolutePath != settings.value.modelsDir &&
+                parent.listFiles().isNullOrEmpty()
+            ) {
+                runCatching { parent.delete() }
+            }
             refreshSdModels()
             _statusMessage.value = "Diffusion モデルを削除しました: ${bundle.name}"
         }
@@ -1308,6 +1344,11 @@ class MainViewModel @Inject constructor(
         val attached = _pendingAttachmentDataUrl.value
         _pendingAttachmentDataUrl.value = null
         _pendingFileAttachments.value = emptyList()
+
+        // Automatically flip the sidebar Linux switch ON when the user asks for Linux work.
+        if (!settings.value.linuxEnabled && looksLikeLinuxRequest(trimmed)) {
+            setLinuxEnabled(true, reason = "Linux の依頼")
+        }
 
         val activeModel = _models.value.firstOrNull { it.id == settings.value.activeModelId }
             ?: _models.value.firstOrNull()
@@ -1904,7 +1945,18 @@ class MainViewModel @Inject constructor(
             params: SdGenerationParams,
             onProgress: (String) -> Unit,
         ): SdGenerationResult = generateImageWithRamSwap(params, onProgress)
+
+        override suspend fun onEnsureLinuxEnabled(reason: String) {
+            if (!settings.value.linuxEnabled) {
+                settingsStore.update { it.copy(linuxEnabled = true) }
+                _statusMessage.value = "$reason のため Linux を自動で ON にしました"
+            }
+        }
     }
+
+    private fun looksLikeLinuxRequest(text: String): Boolean =
+        Regex("""(?i)(\blinux\b|\bubuntu\b|\bkde\b|\bplasma\b|\bapt(-get)?\b|\bdroiddeck\b|ターミナル|\bterminal\b|linuxデスクトップ|linuxアプリ|linux上)""")
+            .containsMatchIn(text)
 
     /**
      * 4-step RAM-safe diffusion.cpp orchestration:

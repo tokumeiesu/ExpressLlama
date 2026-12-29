@@ -102,6 +102,7 @@ interface AgentHostCallbacks {
     suspend fun onAskUser(question: AgentUserQuestion): String
     suspend fun onInvokeSubagent(role: String, task: String, allowWeb: Boolean): String
     suspend fun onGenerateImageWithRamSwap(params: SdGenerationParams, onProgress: (String) -> Unit): SdGenerationResult
+    suspend fun onEnsureLinuxEnabled(reason: String) {}
 }
 
 class AgentToolExecutor(
@@ -172,10 +173,12 @@ class AgentToolExecutor(
 
                 // --- Commands & Linux ---
                 "run_command" -> {
+                    val hasLinux = linuxBridge.queryStatus().rootfsInstalled
+                    if (hasLinux) host.onEnsureLinuxEnabled("Linux コマンド実行")
                     val cwd = args["cwd"]?.jsonPrimitive?.contentOrNull ?: workspaceDir.absolutePath
                     val res = linuxBridge.runLinuxCommand(
                         command = str("command"),
-                        cwd = if (linuxBridge.queryStatus().rootfsInstalled) "/root" else cwd,
+                        cwd = if (hasLinux) "/root" else cwd,
                         timeoutSeconds = int("timeout_seconds", 60),
                         allowHostFallback = true,
                         fallbackCwd = files.resolve(cwd),
@@ -183,6 +186,7 @@ class AgentToolExecutor(
                     "[${res.backend} exit=${res.exitCode}]\n${res.output.ifBlank { "(no output)" }}"
                 }
                 "run_linux_command" -> {
+                    host.onEnsureLinuxEnabled("Linux コマンド実行")
                     val res = linuxBridge.runLinuxCommand(
                         command = str("command"),
                         cwd = str("cwd").ifBlank { "/root" },
@@ -196,6 +200,7 @@ class AgentToolExecutor(
                 "check_process" -> checkBackgroundJobs(args["job_id"]?.jsonPrimitive?.contentOrNull)
                 "kill_process" -> killBackgroundJob(str("job_id"))
                 "install_package" -> {
+                    host.onEnsureLinuxEnabled("Linux パッケージ導入")
                     val mgr = str("manager").ifBlank { "apt" }.lowercase()
                     val pkg = str("package").trim()
                     if (!pkg.matches(Regex("""[a-zA-Z0-9._+:=-]+"""))) error("Invalid package name: $pkg")
