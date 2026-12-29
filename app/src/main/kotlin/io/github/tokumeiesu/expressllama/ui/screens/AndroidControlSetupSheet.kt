@@ -1,6 +1,8 @@
 package io.github.tokumeiesu.expressllama.ui.screens
 
 import android.content.Intent
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
 import android.provider.Settings
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -20,6 +22,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DeveloperMode
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material3.Button
@@ -32,7 +36,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -43,9 +49,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import io.github.tokumeiesu.expressllama.core.runtime.AndroidControlBackend
 import io.github.tokumeiesu.expressllama.core.runtime.AndroidControlBridge
+import io.github.tokumeiesu.expressllama.data.WirelessPairingReceiver
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import rikka.shizuku.Shizuku
 
 @Composable
 fun AndroidControlSetupSheet(
@@ -59,6 +67,17 @@ fun AndroidControlSetupSheet(
     var targetInput by remember(adbTarget) { mutableStateOf(adbTarget.ifBlank { "127.0.0.1:5555" }) }
     var status by remember { mutableStateOf(bridge.probeStatus(adbTarget)) }
     var testResult by remember { mutableStateOf<String?>(null) }
+    var detectedPairPort by remember { mutableIntStateOf(0) }
+
+    // Automatically refresh status immediately when user approves the Shizuku dialog!
+    DisposableEffect(Unit) {
+        val permListener = Shizuku.OnRequestPermissionResultListener { _, _ ->
+            status = bridge.probeStatus(targetInput.trim())
+            testResult = "Shizuku 権限状態が更新されました: ${status.detail}"
+        }
+        runCatching { Shizuku.addRequestPermissionResultListener(permListener) }
+        onDispose { runCatching { Shizuku.removeRequestPermissionResultListener(permListener) } }
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -74,30 +93,30 @@ fun AndroidControlSetupSheet(
                 .padding(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text("Android 操作セットアップ (ARTEMIS / Shizuku / ADB)", style = MaterialTheme.typography.titleLarge)
+            Text("Android 操作セットアップ", style = MaterialTheme.typography.titleLarge)
             Text(
-                "AI エージェントが画面取得・タップ・スワイプ・文字入力・アプリ起動を端末単体で行うための安全な権限ガイドです。",
+                "Shizuku（公式 API・rish 不要） / Root / ワイヤレスデバッグ通知ペア設定 のいずれかでワンタップ有効化できます。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
 
-            // Live detection badges
             Surface(
                 shape = RoundedCornerShape(16.dp),
                 color = MaterialTheme.colorScheme.surfaceContainerHigh,
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    StatusBadgeRow("Root (su)", status.rootAvailable, if (status.rootAvailable) "利用可" else "未検出")
                     StatusBadgeRow(
-                        "Shizuku",
-                        status.shizukuReady,
+                        "Shizuku (公式 API)",
+                        status.shizukuBinderAlive && status.shizukuPermissionGranted,
                         when {
-                            status.shizukuReady -> "利用可"
-                            status.shizukuInstalled -> "導入済（rish未配置）"
+                            status.shizukuBinderAlive && status.shizukuPermissionGranted -> "許可済み（すぐ利用可）"
+                            status.shizukuBinderAlive -> "起動中（未許可）"
+                            status.shizukuInstalled -> "導入済（未起動）"
                             else -> "未インストール"
                         },
                     )
+                    StatusBadgeRow("Root (su)", status.rootAvailable, if (status.rootAvailable) "利用可" else "未検出")
                     StatusBadgeRow(
                         "Wireless Debugging / ADB",
                         status.adbConnected,
@@ -111,33 +130,79 @@ fun AndroidControlSetupSheet(
                 }
             }
 
-            // Visual step-by-step guide
-            StepCard(
-                step = "1",
-                title = "開発者向けオプションを有効化",
-                body = "設定 → デバイス情報 → ビルド番号を 7 回タップして開発者向けオプションを表示します。",
-            )
-            StepCard(
-                step = "2",
-                title = "ワイヤレスデバッグを ON（または Shizuku を起動）",
-                body = "下のボタンから開発者向けオプションを開き、「ワイヤレスデバッグ」を有効にして、表示された IP:ポート を確認してください。",
-            )
-            StepCard(
-                step = "3",
-                title = "接続先ポートを設定してテスト",
-                body = "ペアリングは「ペア設定コードによるデバイスのペア設定」で完了後、接続ポート（例: 127.0.0.1:37521）を下に入力します。Root 端末では自動検出されます。",
-            )
-
+            // 1-tap Shizuku authorization (appears natively in Shizuku's authorized apps list!)
             Button(
                 onClick = {
-                    runCatching {
-                        ctx.startActivity(
-                            Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                        )
-                    }.onFailure {
-                        runCatching {
-                            ctx.startActivity(Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                    val msg = bridge.requestShizukuPermission()
+                    status = bridge.probeStatus(targetInput.trim())
+                    testResult = msg
+                },
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+            ) {
+                Icon(Icons.Rounded.Security, null, Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Shizuku 権限を付与（1タップ）")
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                if (status.shizukuInstalled) {
+                    OutlinedButton(
+                        onClick = {
+                            runCatching {
+                                ctx.packageManager.getLaunchIntentForPackage(AndroidControlBridge.SHIZUKU_PACKAGE)?.let {
+                                    ctx.startActivity(it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                                }
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(14.dp),
+                    ) {
+                        Icon(Icons.Rounded.OpenInNew, null, Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Shizuku を開く")
+                    }
+                }
+                OutlinedButton(
+                    onClick = {
+                        scope.launch {
+                            val res = bridge.requestRootAccess()
+                            status = bridge.probeStatus(targetInput.trim())
+                            testResult = "[root exit=${res.exitCode}] ${res.output.take(240)}"
                         }
+                    },
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(14.dp),
+                ) {
+                    Text("Root 権限を要求")
+                }
+            }
+
+            // Wireless Debugging inline notification pairing (like Shizuku!)
+            OutlinedButton(
+                onClick = {
+                    startPairingPortDiscovery(ctx) { port ->
+                        detectedPairPort = port
+                        WirelessPairingReceiver.showPairingNotification(ctx, port, targetInput.trim())
+                    }
+                    WirelessPairingReceiver.showPairingNotification(ctx, detectedPairPort, targetInput.trim())
+                    testResult = "通知欄に6桁ペアリングコード入力通知を表示しました。開発者向けオプションの「ペア設定コードによるデバイスのペア設定」でコードを確認し、通知から入力してください。"
+                    runCatching {
+                        ctx.startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                    }
+                },
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+            ) {
+                Icon(Icons.Rounded.NotificationsActive, null, Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("通知でワイヤレスデバッグをペア設定")
+            }
+
+            OutlinedButton(
+                onClick = {
+                    runCatching {
+                        ctx.startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                     }
                 },
                 modifier = Modifier.fillMaxWidth(),
@@ -151,7 +216,7 @@ fun AndroidControlSetupSheet(
             OutlinedTextField(
                 value = targetInput,
                 onValueChange = { targetInput = it },
-                label = { Text("ADB 接続先 (例: 127.0.0.1:37521)") },
+                label = { Text("ADB 接続先 (例: 127.0.0.1:40961)") },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
@@ -167,7 +232,7 @@ fun AndroidControlSetupSheet(
                 ) {
                     Icon(Icons.Rounded.Refresh, null, Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("保存して再検出")
+                    Text("再検出")
                 }
                 Button(
                     onClick = {
@@ -201,6 +266,39 @@ fun AndroidControlSetupSheet(
     }
 }
 
+private fun startPairingPortDiscovery(context: android.content.Context, onPortFound: (Int) -> Unit) {
+    runCatching {
+        val nsd = context.getSystemService(android.content.Context.NSD_SERVICE) as? NsdManager ?: return
+        lateinit var discoveryListener: NsdManager.DiscoveryListener
+        discoveryListener = object : NsdManager.DiscoveryListener {
+            override fun onDiscoveryStarted(regType: String?) {}
+            override fun onDiscoveryStopped(serviceType: String?) {}
+            override fun onStartDiscoveryFailed(serviceType: String?, errorCode: Int) {}
+            override fun onStopDiscoveryFailed(serviceType: String?, errorCode: Int) {}
+            override fun onServiceLost(service: NsdServiceInfo?) {}
+            override fun onServiceFound(service: NsdServiceInfo?) {
+                service ?: return
+                if (!service.serviceType.contains("adb-tls-pairing")) return
+                runCatching {
+                    @Suppress("DEPRECATION")
+                    nsd.resolveService(
+                        service,
+                        object : NsdManager.ResolveListener {
+                            override fun onResolveFailed(serviceInfo: NsdServiceInfo?, errorCode: Int) {}
+                            override fun onServiceResolved(serviceInfo: NsdServiceInfo?) {
+                                val port = serviceInfo?.port ?: return
+                                if (port in 1..65535) onPortFound(port)
+                                runCatching { nsd.stopServiceDiscovery(discoveryListener) }
+                            }
+                        },
+                    )
+                }
+            }
+        }
+        nsd.discoverServices("_adb-tls-pairing._tcp.", NsdManager.PROTOCOL_DNS_SD, discoveryListener)
+    }
+}
+
 @Composable
 private fun StatusBadgeRow(label: String, ok: Boolean, stateText: String) {
     Row(
@@ -222,32 +320,5 @@ private fun StatusBadgeRow(label: String, ok: Boolean, stateText: String) {
             style = MaterialTheme.typography.labelSmall,
             color = if (ok) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
         )
-    }
-}
-
-@Composable
-private fun StepCard(step: String, title: String, body: String) {
-    Surface(
-        shape = RoundedCornerShape(14.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Row(modifier = Modifier.padding(12.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = MaterialTheme.colorScheme.primaryContainer,
-            ) {
-                Text(
-                    step,
-                    style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer,
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                )
-            }
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp), modifier = Modifier.weight(1f)) {
-                Text(title, style = MaterialTheme.typography.labelLarge)
-                Text(body, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-        }
     }
 }

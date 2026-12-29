@@ -117,7 +117,7 @@ class LinuxRuntimeBridge(private val context: Context) {
     fun stageDroidDeckOverlay(force: Boolean = false) {
         val root = rootfsDir()
         if (!root.isDirectory) return
-        val stamp = File(root, ".expressllama-overlay-v3")
+        val stamp = File(root, ".expressllama-overlay-v4")
         if (!force && stamp.isFile &&
             File(root, "usr/local/bin/droiddeck-session").isFile &&
             File(root, "usr/local/bin/droiddeck-desktop").isFile
@@ -352,6 +352,8 @@ class LinuxRuntimeBridge(private val context: Context) {
             add("XDG_DATA_HOME=/root/.local/share")
             add("XDG_CONFIG_HOME=/root/.config")
             add("XDG_CACHE_HOME=/root/.cache")
+            add("XDG_DATA_DIRS=/usr/local/share:/usr/share")
+            add("XDG_CONFIG_DIRS=/etc/xdg")
             add("XDG_SESSION_TYPE=wayland")
             add("WAYLAND_DISPLAY=wayland-0")
             add("DD_WIDTH=${width.coerceAtLeast(320)}")

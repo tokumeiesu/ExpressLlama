@@ -107,7 +107,8 @@ object DroidDeckDriverManager {
 
         val isAdreno = File(KGSL_NODE).exists() || gpuName.contains("Adreno", ignoreCase = true)
         val installed = if (isAdreno) {
-            tryInstallDdTurnipBundle(context, existing, onStatus)
+            tryInstallDdTurnipGitLab(context, existing, onStatus)
+                ?: tryInstallDdTurnipBundle(context, existing, onStatus)
                 ?: tryInstallBannersA8xxLinux(context, gpuName, onStatus)
         } else if (File(MALI_NODE).exists() || gpuName.contains("Mali", ignoreCase = true) || gpuName.contains("Xclipse", ignoreCase = true)) {
             tryInstallNonAdrenoPair(context, gpuName, existing, onStatus)
@@ -128,6 +129,43 @@ object DroidDeckDriverManager {
             )
         }
     }
+
+    /** Live GitLab mirror for `droiddeck/Drivers-CI` generic packages (active since GitHub 404). */
+    private fun tryInstallDdTurnipGitLab(
+        context: Context,
+        existing: DroidDeckDriverPair?,
+        onStatus: (String) -> Unit,
+    ): DroidDeckDriverPair? = runCatching {
+        onStatus("DroidDeck GitLab DD-Turnip ドライバを確認中…")
+        val body = httpGet("https://gitlab.com/api/v4/projects/droiddeck%2FDrivers-CI/packages?per_page=10&sort=desc&order_by=created_at")
+            ?: return null
+        val pkgs = json.parseToJsonElement(body).jsonArray
+        for (el in pkgs) {
+            val pkg = el.jsonObject
+            val tag = pkg["version"]?.jsonPrimitive?.content ?: continue
+            if (!Regex("""^DD-Turnip-v\d+\.\d+\.\d+$""").matches(tag)) continue
+            if (existing != null && existing.source == "DroidDeck" && existing.versionTag == tag && existing.linuxIcdPath != null) {
+                return existing
+            }
+            val pkgId = pkg["id"]?.jsonPrimitive?.content ?: continue
+            val filesBody = httpGet("https://gitlab.com/api/v4/projects/droiddeck%2FDrivers-CI/packages/$pkgId/package_files") ?: continue
+            val files = json.parseToJsonElement(filesBody).jsonArray
+            val zipInfo = files.firstOrNull {
+                it.jsonObject["file_name"]?.jsonPrimitive?.content == "$tag.zip"
+            }?.jsonObject ?: continue
+            val digest = zipInfo["file_sha256"]?.jsonPrimitive?.content.orEmpty()
+            val url = "https://gitlab.com/api/v4/projects/droiddeck%2FDrivers-CI/packages/generic/release-files/$tag/$tag.zip"
+            onStatus("DD-Turnip ($tag) を GitLab からダウンロード中…")
+            val zip = downloadAndVerify(context, url, "$tag.zip", digest)
+            return try {
+                onStatus("DD-Turnip ($tag) を展開・検証中…")
+                installBundleZip(context, zip, tag, "DroidDeck")
+            } finally {
+                zip.delete()
+            }
+        }
+        null
+    }.getOrNull()
 
     private fun tryInstallDdTurnipBundle(
         context: Context,

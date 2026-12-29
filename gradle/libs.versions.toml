@@ -29,6 +29,7 @@ mockwebserver = "4.12.1"
 json = "20250517"
 commonsCompress = "1.27.1"
 zstdJni = "1.5.7-4"
+shizuku = "13.1.5"
 
 [libraries]
 androidx-core-ktx = { module = "androidx.core:core-ktx", version.ref = "coreKtx" }
@@ -67,6 +68,8 @@ okhttp = { module = "com.squareup.okhttp3:okhttp", version.ref = "okhttp" }
 okhttp-mockwebserver = { module = "com.squareup.okhttp3:mockwebserver", version.ref = "mockwebserver" }
 commons-compress = { module = "org.apache.commons:commons-compress", version.ref = "commonsCompress" }
 zstd-jni = { module = "com.github.luben:zstd-jni", version.ref = "zstdJni" }
+shizuku-api = { module = "dev.rikka.shizuku:api", version.ref = "shizuku" }
+shizuku-provider = { module = "dev.rikka.shizuku:provider", version.ref = "shizuku" }
 
 junit = { module = "junit:junit", version.ref = "junit" }
 org-json = { module = "org.json:json", version.ref = "json" }

@@ -2586,9 +2586,57 @@ class MainViewModel @Inject constructor(
         _pendingPermissionUpdate.value = null
     }
 
+    private val _allFilesAccessGranted = MutableStateFlow(true)
+    val allFilesAccessGranted: StateFlow<Boolean> = _allFilesAccessGranted.asStateFlow()
+
+    @Suppress("DEPRECATION")
+    private var modelDirObserver: android.os.FileObserver? = null
+
+    private fun refreshModelDirObserver(modelsDir: String) {
+        if (!hasAllFilesAccess()) return
+        runCatching {
+            modelDirObserver?.stopWatching()
+            val dir = File(modelsDir)
+            if (!dir.isDirectory) return
+            val mask = android.os.FileObserver.CREATE or
+                android.os.FileObserver.DELETE or
+                android.os.FileObserver.MOVED_TO or
+                android.os.FileObserver.MOVED_FROM or
+                android.os.FileObserver.CLOSE_WRITE
+            val observer = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                object : android.os.FileObserver(dir, mask) {
+                    override fun onEvent(event: Int, path: String?) {
+                        viewModelScope.launch {
+                            kotlinx.coroutines.delay(400)
+                            scanModels()
+                            refreshSdModels()
+                        }
+                    }
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                object : android.os.FileObserver(dir.absolutePath, mask) {
+                    override fun onEvent(event: Int, path: String?) {
+                        viewModelScope.launch {
+                            kotlinx.coroutines.delay(400)
+                            scanModels()
+                            refreshSdModels()
+                        }
+                    }
+                }
+            }
+            observer.startWatching()
+            modelDirObserver = observer
+        }
+    }
+
     fun onActivityResumed() {
+        val grantedNow = hasAllFilesAccess()
+        _allFilesAccessGranted.value = grantedNow
         refreshEnvironmentAndProbe()
         scanModels()
+        refreshSdModels()
+        refreshModelDirObserver(settings.value.modelsDir)
         val apk = downloadedApkPendingInstall
         if (apk != null && apk.exists() && updater.canRequestPackageInstalls()) {
             downloadedApkPendingInstall = null

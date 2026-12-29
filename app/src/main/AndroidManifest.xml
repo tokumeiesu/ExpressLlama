@@ -66,5 +66,23 @@
             android:name=".data.DownloadForegroundService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
+
+        <!-- Official Shizuku API provider so ExpressLlama appears directly in Shizuku's authorized apps list -->
+        <provider
+            android:name="rikka.shizuku.ShizukuProvider"
+            android:authorities="${applicationId}.shizuku"
+            android:enabled="true"
+            android:exported="true"
+            android:multiprocess="false"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+
+        <!-- Handles inline 6-digit Wireless Debugging pairing code input from notification -->
+        <receiver
+            android:name=".data.WirelessPairingReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="io.github.tokumeiesu.expressllama.ACTION_ADB_PAIR_REPLY" />
+            </intent-filter>
+        </receiver>
     </application>
 </manifest>

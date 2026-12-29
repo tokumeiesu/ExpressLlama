@@ -936,8 +936,23 @@ fun LinuxDesktopScreen(
                     } else {
                         LinearProgressIndicator(modifier = Modifier.fillMaxWidth(0.75f))
                     }
-                    installProgress.error?.let {
-                        Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
+                    installProgress.error?.let { errText ->
+                        Text(errText, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(onClick = {
+                                clipboard.setText(AnnotatedString(errText))
+                                viewModel.notify("エラー内容をコピーしました")
+                            }) {
+                                Icon(Icons.Rounded.ContentCopy, null, Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("コピー")
+                            }
+                            Button(onClick = {
+                                viewModel.installEmbeddedLinuxDesktop(includeDesktopPack = true)
+                            }) {
+                                Text("再試行")
+                            }
+                        }
                     }
                 }
             }

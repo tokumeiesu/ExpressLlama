@@ -30,6 +30,8 @@ dependencies {
     api(libs.okhttp)
     api(libs.kotlinx.serialization.json)
     api(libs.kotlinx.coroutines.android)
+    api(libs.shizuku.api)
+    api(libs.shizuku.provider)
     implementation(libs.androidx.core.ktx)
     testImplementation(libs.junit)
 }

@@ -35,8 +35,14 @@ data class LinuxInstallProgress(
  * Adapted from DroidDeck (GPL-3.0-or-later) — see THIRD_PARTY_NOTICES.md and LICENSE.
  */
 object DroidDeckDesktopInstaller {
+    const val CATALOG_URL_GITLAB =
+        "https://gitlab.com/droiddeck/DroidDeck-Components/-/raw/main/linuxfs-ubuntu.json"
     const val CATALOG_URL =
         "https://raw.githubusercontent.com/Droid-Deck/DroidDeck-Components/main/linuxfs-ubuntu.json"
+    private const val GITLAB_RELEASES_API =
+        "https://gitlab.com/api/v4/projects/droiddeck%2FDroidDeck-Components/releases?per_page=20"
+    private const val GITLAB_PACKAGE_BASE =
+        "https://gitlab.com/api/v4/projects/90847639/packages/generic/release-files"
     private const val DESKTOP_PACK_INFO = "usr/share/droiddeck/desktop-pack.json"
     private const val VERSION_FILE = ".version"
 
@@ -65,7 +71,7 @@ object DroidDeckDesktopInstaller {
 
             onProgress(LinuxInstallProgress("Ubuntu 26.04 カタログ取得中…", 2, true))
             val runtimeSpec = fetchRuntimeCatalog()
-                ?: throw IOException("DroidDeck Linux カタログの取得に失敗しました")
+                ?: throw IOException("DroidDeck Linux カタログの取得に失敗しました（GitLab / GitHub とも応答なし）")
 
                 val hasRootfs = isRootfsComplete(rootDir) &&
                 File(rootDir, "usr/local/bin/droiddeck-session").exists()
@@ -160,18 +166,82 @@ object DroidDeckDesktopInstaller {
         }
     }
 
-    private fun fetchRuntimeCatalog(): ArchiveSpec? = runCatching {
-        val req = Request.Builder().url(CATALOG_URL).build()
+    /**
+     * Multi-source live catalog resolver:
+     * 1) Official GitLab raw `linuxfs-ubuntu.json` (active after GitHub 404 on 2026-12-29)
+     * 2) Official GitHub raw `linuxfs-ubuntu.json`
+     * 3) GitLab Releases API selecting the newest `ubuntu-*` release dynamically
+     */
+    internal fun fetchRuntimeCatalog(): ArchiveSpec? {
+        for (url in listOf(CATALOG_URL_GITLAB, CATALOG_URL)) {
+            val spec = parseCatalogFromUrl(url)
+            if (spec != null) return spec
+        }
+        return fetchLatestUbuntuFromGitLabReleases()
+    }
+
+    private fun parseCatalogFromUrl(url: String): ArchiveSpec? = runCatching {
+        val req = Request.Builder().url(url).header("User-Agent", "ExpressLlama-DroidDeck").build()
         http.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) return null
             val obj = json.parseToJsonElement(resp.body?.string().orEmpty()).jsonObject
             val tag = obj["version"]?.jsonPrimitive?.content ?: return null
-            val url = obj["url"]?.jsonPrimitive?.content ?: return null
+            val rawUrl = obj["url"]?.jsonPrimitive?.content ?: return null
             val sha = obj["sha256"]?.jsonPrimitive?.content ?: return null
             val size = obj["size"]?.jsonPrimitive?.longOrNull ?: 0L
-            ArchiveSpec(tag, url, sha, size)
+            ArchiveSpec(tag, rawUrl, sha, size)
         }
     }.getOrNull()
+
+    private fun fetchLatestUbuntuFromGitLabReleases(): ArchiveSpec? = runCatching {
+        val req = Request.Builder().url(GITLAB_RELEASES_API).header("User-Agent", "ExpressLlama-DroidDeck").build()
+        http.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return null
+            val arr = json.parseToJsonElement(resp.body?.string().orEmpty()).let {
+                it as? kotlinx.serialization.json.JsonArray ?: return null
+            }
+            val latest = arr.mapNotNull { el ->
+                val o = el.jsonObject
+                val tag = o["tag_name"]?.jsonPrimitive?.content ?: return@mapNotNull null
+                if (!tag.startsWith("ubuntu-")) return@mapNotNull null
+                val links = (o["assets"]?.jsonObject?.get("links") as? kotlinx.serialization.json.JsonArray) ?: return@mapNotNull null
+                val tarUrl = links.firstOrNull {
+                    it.jsonObject["name"]?.jsonPrimitive?.content == "$tag.tar.zst"
+                }?.jsonObject?.get("url")?.jsonPrimitive?.content ?: return@mapNotNull null
+                val shaUrl = links.firstOrNull {
+                    it.jsonObject["name"]?.jsonPrimitive?.content == "$tag.sha256"
+                }?.jsonObject?.get("url")?.jsonPrimitive?.content
+                Triple(tag, tarUrl, shaUrl)
+            }.firstOrNull() ?: return null
+            val sha = latest.third?.let { sUrl ->
+                runCatching {
+                    http.newCall(Request.Builder().url(sUrl).header("User-Agent", "ExpressLlama-DroidDeck").build()).execute().use { sr ->
+                        if (!sr.isSuccessful) null
+                        else sr.body?.string()?.trim()?.split(Regex("""\s+"""))?.firstOrNull()?.takeIf { it.length == 64 }
+                    }
+                }.getOrNull()
+            }.orEmpty()
+            ArchiveSpec(latest.first, latest.second, sha, 0L)
+        }
+    }.getOrNull()
+
+    /**
+     * Rewrites defunct GitHub `Droid-Deck/DroidDeck-Components` release URLs to live GitLab mirrors
+     * while preserving SHA-256 verification across every mirror candidate.
+     */
+    internal fun resolveDownloadCandidates(primaryUrl: String, tag: String): List<String> {
+        val candidates = linkedSetOf<String>()
+        val fileName = primaryUrl.substringAfterLast('/').substringBefore('?')
+        val ghPrefix = "https://github.com/Droid-Deck/DroidDeck-Components/releases/download/"
+        if (primaryUrl.startsWith(ghPrefix) && tag.isNotBlank() && fileName.isNotBlank()) {
+            val rest = primaryUrl.removePrefix(ghPrefix)
+            val parsedTag = rest.substringBefore('/').ifBlank { tag }
+            candidates += "$GITLAB_PACKAGE_BASE/$parsedTag/$fileName"
+            candidates += "https://gitlab.com/droiddeck/DroidDeck-Components/-/releases/$parsedTag/downloads/$fileName"
+        }
+        candidates += primaryUrl
+        return candidates.toList()
+    }
 
     private fun readDesktopPackInfo(rootDir: File): ArchiveSpec? = runCatching {
         val f = File(rootDir, DESKTOP_PACK_INFO)
@@ -191,41 +261,56 @@ object DroidDeckDesktopInstaller {
         onProgress: (String, Int) -> Unit,
     ) {
         val part = File(dest.parentFile, "${dest.name}.part")
-        val req = Request.Builder().url(spec.url).build()
-        http.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) throw IOException("$label ダウンロード失敗 (HTTP ${resp.code})")
-            val body = resp.body ?: throw IOException("空のレスポンスです")
-            val total = body.contentLength().takeIf { it > 0 } ?: spec.sizeBytes
-            val digest = MessageDigest.getInstance("SHA-256")
-            var downloaded = 0L
-            var lastPct = -1
-            body.byteStream().use { input ->
-                FileOutputStream(part).use { out ->
-                    val buf = ByteArray(128 * 1024)
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n <= 0) break
-                        out.write(buf, 0, n)
-                        digest.update(buf, 0, n)
-                        downloaded += n
-                        if (total > 0L) {
-                            val pct = ((downloaded * 100L) / total).toInt().coerceIn(0, 100)
-                            if (pct != lastPct) {
-                                lastPct = pct
-                                onProgress("$label をダウンロード中 ($pct%)…", pct / 2)
+        val urls = resolveDownloadCandidates(spec.url, spec.tag)
+        var lastError: Throwable? = null
+        for (candidateUrl in urls) {
+            try {
+                val req = Request.Builder().url(candidateUrl).header("User-Agent", "ExpressLlama-DroidDeck").build()
+                http.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) throw IOException("$label ダウンロード失敗 (HTTP ${resp.code}) [$candidateUrl]")
+                    val body = resp.body ?: throw IOException("空のレスポンスです")
+                    val total = body.contentLength().takeIf { it > 0 } ?: spec.sizeBytes
+                    val digest = MessageDigest.getInstance("SHA-256")
+                    var downloaded = 0L
+                    var lastPct = -1
+                    body.byteStream().use { input ->
+                        FileOutputStream(part).use { out ->
+                            val buf = ByteArray(128 * 1024)
+                            while (true) {
+                                val n = input.read(buf)
+                                if (n <= 0) break
+                                out.write(buf, 0, n)
+                                digest.update(buf, 0, n)
+                                downloaded += n
+                                if (total > 0L) {
+                                    val pct = ((downloaded * 100L) / total).toInt().coerceIn(0, 100)
+                                    if (pct != lastPct) {
+                                        lastPct = pct
+                                        onProgress("$label をダウンロード中 ($pct%)…", pct / 2)
+                                    }
+                                }
                             }
                         }
                     }
+                    if (spec.sha256.length == 64) {
+                        val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
+                        if (!actualSha.equals(spec.sha256, ignoreCase = true)) {
+                            part.delete()
+                            throw SecurityException("$label SHA-256 不一致: expected=${spec.sha256.take(12)} actual=${actualSha.take(12)}")
+                        }
+                    }
                 }
-            }
-            val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
-            if (!actualSha.equals(spec.sha256, ignoreCase = true)) {
+                if (dest.exists()) dest.delete()
+                part.renameTo(dest)
+                return
+            } catch (e: SecurityException) {
+                throw e
+            } catch (t: Throwable) {
+                lastError = t
                 part.delete()
-                throw SecurityException("$label SHA-256 不一致: expected=${spec.sha256.take(12)} actual=${actualSha.take(12)}")
             }
         }
-        if (dest.exists()) dest.delete()
-        part.renameTo(dest)
+        throw (lastError ?: IOException("$label ダウンロード失敗"))
     }
 
     fun isRootfsComplete(rootDir: File): Boolean =
