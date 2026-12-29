@@ -29,6 +29,7 @@ data class MobiInferLoadResult(
     val port: Int = 0,
     val backend: String = "",
     val backendDescription: String = "",
+    val probeSummary: String = "",
     val error: String? = null,
 )
 
@@ -53,6 +54,7 @@ class MobiInferProcessClient(private val context: Context) {
                             port = d.getInt(MobiInferService.KEY_PORT),
                             backend = d.getString(MobiInferService.KEY_BACKEND).orEmpty(),
                             backendDescription = d.getString(MobiInferService.KEY_BACKEND_DESC).orEmpty(),
+                            probeSummary = d.getString(MobiInferService.KEY_PROBE_SUMMARY).orEmpty(),
                         ),
                     )
                 }
@@ -126,6 +128,7 @@ class MobiInferProcessClient(private val context: Context) {
         port: Int,
         apiKey: String,
         allowHtp: Boolean = true,
+        clearStaleProbe: Boolean = false,
     ): MobiInferLoadResult {
         val target = ensureBound() ?: return MobiInferLoadResult(ok = false, error = "MobiInfer サービス起動失敗")
         val def = CompletableDeferred<MobiInferLoadResult>()
@@ -142,6 +145,7 @@ class MobiInferProcessClient(private val context: Context) {
                 putInt(MobiInferService.KEY_PORT, port)
                 putString(MobiInferService.KEY_API_KEY, apiKey)
                 putBoolean(MobiInferService.KEY_ALLOW_HTP, allowHtp)
+                putBoolean(MobiInferService.KEY_CLEAR_STALE_PROBE, clearStaleProbe)
             }
         }
         return try {

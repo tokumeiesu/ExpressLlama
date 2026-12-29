@@ -386,6 +386,8 @@ fun SystemMonitorSheet(
     telemetry: RuntimeTelemetry,
     liveTokensPerSecond: Double? = null,
     activeModelLazyBytes: Long = 0L,
+    engineModeLabel: String = "",
+    backendDetail: String = "",
     onDismiss: () -> Unit,
 ) {
     val strings = LocalStrings.current
@@ -402,6 +404,29 @@ fun SystemMonitorSheet(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text(strings["monitor.title"], style = MaterialTheme.typography.titleLarge)
+
+            if (engineModeLabel.isNotBlank() || backendDetail.isNotBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            strings.format("monitor.engine_mode", engineModeLabel.ifBlank { "—" }),
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        )
+                        if (backendDetail.isNotBlank()) {
+                            Text(
+                                backendDetail,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f),
+                            )
+                        }
+                    }
+                }
+            }
 
             MonitorMetricRow(
                 title = strings["monitor.ram_total"],

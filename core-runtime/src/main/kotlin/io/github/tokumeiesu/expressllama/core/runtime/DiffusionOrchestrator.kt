@@ -250,12 +250,15 @@ object SdModelScanner {
         }.map { it.absolutePath }
         val textEncoders = files.filter {
             val l = it.name.lowercase(); val p = it.parentFile?.name?.lowercase().orEmpty()
+            val explicitTe = l.contains("qwen3vl") || l.contains("qwen3-vl") || l.contains("qwen3.5") ||
+                l.contains("qwen2.5-vl") || l.contains("qwen_2.5_vl") || l.contains("qwen2_5_vl") ||
+                l.contains("text_encoder") || p.contains("text_encoder") ||
+                l.contains("t5xxl") || l.contains("umt5")
+            val fallbackTe = l.endsWith(".gguf") &&
+                (l.contains("qwen") || l.contains("gemma") || l.contains("llama")) &&
+                it.length() <= 10L * 1024 * 1024 * 1024 // Skip giant chat LLMs (e.g. 20GB+ MoE) during auto-detect.
             !l.contains("qwen-image") && !l.contains("qwen_image") && !l.contains("mmproj") &&
-                (l.contains("qwen3vl") || l.contains("qwen3-vl") || l.contains("qwen3.5") ||
-                    l.contains("qwen2.5-vl") || l.contains("qwen_2.5_vl") || l.contains("qwen2_5_vl") ||
-                    l.contains("text_encoder") || p.contains("text_encoder") ||
-                    l.contains("t5xxl") || l.contains("umt5") ||
-                    (l.endsWith(".gguf") && (l.contains("qwen") || l.contains("gemma") || l.contains("llama"))))
+                (explicitTe || fallbackTe)
         }.map { it.absolutePath }
         return SdCompanionInventory(vaes = vaes, textEncoders = textEncoders, clipLs = clipLs, t5xxls = t5xxls)
     }
@@ -412,8 +415,12 @@ object SdParameterSelector {
                 capabilities.supportsFlashAttn -> add("--flash-attn")
             }
         }
-        if (safeFallback && capabilities.supportsFlag("--backend")) {
-            add("--backend"); add("cpu")
+        if (capabilities.supportsFlag("--backend")) {
+            if (safeFallback) {
+                add("--backend"); add("cpu")
+            } else if (capabilities.supportsVulkanBackend && !overrides.forceCpu) {
+                add("--backend"); add("vulkan")
+            }
         }
         val wantVaeTiling = if (safeFallback) true else (overrides.vaeTiling ?: lowRam)
         val wantMmap = if (safeFallback) true else (overrides.mmap ?: lowRam)
@@ -492,8 +499,24 @@ object SdParameterSelector {
         }
     }
 
+    private val ANSI_REGEX = Regex("""\u001B\[[0-9;?]*[A-Za-z]|\[[0-9;?]*[KH]|\r""")
+
+    internal fun stripAnsi(raw: String): String = ANSI_REGEX.replace(raw, "").trim()
+
+    internal fun isNonRetryableOnCpu(errorText: String?): Boolean {
+        val l = errorText.orEmpty().lowercase()
+        return l.contains("prompt encoding failed") ||
+            l.contains("llm_conditioner") ||
+            l.contains("no such file") ||
+            l.contains("failed to open") ||
+            l.contains("failed to load") ||
+            l.contains("invalid argument") ||
+            l.contains("unknown argument") ||
+            l.contains("missing")
+    }
+
     internal fun buildErrorSummary(exitCode: Int, args: List<String>, logLines: Collection<String>): String {
-        val list = logLines.toList()
+        val list = logLines.map(::stripAnsi).filter { it.isNotBlank() }
         val criticalRegex = Regex("""(?i)\b(error|required|invalid|failed|cannot|missing|assert|abort)\b""")
         val critical = list.filter { criticalRegex.containsMatchIn(it) }.takeLast(8)
         val tail = list.takeLast(8)
@@ -501,10 +524,10 @@ object SdParameterSelector {
         return buildString {
             appendLine("exit=$exitCode")
             if (critical.isNotEmpty()) {
-                appendLine("原因: ${critical.last().trim().take(260)}")
+                appendLine("原因: ${critical.last().trim().take(280)}")
             }
-            appendLine("args=${args.joinToString(" ").take(200)}")
-            if (body.isNotBlank()) append(body.takeLast(620))
+            appendLine("args=${args.joinToString(" ").take(600)}")
+            if (body.isNotBlank()) append(body.takeLast(700))
         }.trim()
     }
 }
@@ -598,8 +621,43 @@ class DiffusionRunner {
             return@withContext firstAttempt
         }
 
-        // Automatic safe-mode retry (CPU + vae-tiling + mmap + offload-to-cpu, no FlashAttn/Vulkan).
-        onProgress("初回実行が失敗したため安全モード (CPU/省メモリ) で再試行中…")
+        // Do NOT waste 10 minutes falling back to CPU when prompt encoding / missing encoder / bad args failed.
+        if (SdParameterSelector.isNonRetryableOnCpu(firstAttempt.error)) {
+            val encoderNote = buildString {
+                appendLine()
+                appendLine("[ヒント] --llm=${model.llmPath ?: "未設定"} / --vae=${model.vaePath ?: "未設定"}")
+                append("テキストエンコーダがモデル種別（Qwen-Image-2.1 なら Qwen3-VL / Qwen2.5-VL 等）と一致しているか、Diffusion モデル設定で確認してください。")
+            }
+            return@withContext firstAttempt.copy(error = firstAttempt.error.orEmpty() + encoderNote)
+        }
+
+        // Retry 2: GPU/Vulkan compatibility mode (disable FlashAttn + disable coopmat) before CPU.
+        if (capabilities.supportsVulkanBackend) {
+            onProgress("Vulkan 互換モード (coopmat 無効 / FlashAttn 無効) で再試行中…")
+            runCatching { outFile.delete() }
+            val vkCompatAttempt = runSingleAttempt(
+                engine = engine,
+                model = model,
+                resolved = resolved,
+                outFile = outFile,
+                threads = threads,
+                lowRam = true,
+                hardware = hardware.copy(vulkanCoopmatDisabled = true),
+                capabilities = capabilities,
+                overrides = overrides.copy(flashAttn = false),
+                safeFallback = false,
+                startMs = startMs,
+                timeoutMinutes = 5L,
+                onProgress = onProgress,
+            )
+            if (vkCompatAttempt.ok) return@withContext vkCompatAttempt
+            if (SdParameterSelector.isNonRetryableOnCpu(vkCompatAttempt.error)) {
+                return@withContext vkCompatAttempt
+            }
+        }
+
+        // Retry 3: CPU safe mode with tighter 3-minute cap so UI never hangs for 10 minutes.
+        onProgress("GPU 実行に失敗したため安全モード (CPU/省メモリ・最大3分) で再試行中…")
         runCatching { outFile.delete() }
         val fallbackAttempt = runSingleAttempt(
             engine = engine,
@@ -613,6 +671,7 @@ class DiffusionRunner {
             overrides = overrides,
             safeFallback = true,
             startMs = startMs,
+            timeoutMinutes = 3L,
             onProgress = onProgress,
         )
         if (fallbackAttempt.ok) return@withContext fallbackAttempt
@@ -638,6 +697,7 @@ class DiffusionRunner {
         overrides: SdModelOverrides,
         safeFallback: Boolean,
         startMs: Long,
+        timeoutMinutes: Long = 5L,
         onProgress: (String) -> Unit,
     ): SdGenerationResult {
         val args = SdParameterSelector.buildCliArgs(
@@ -653,6 +713,7 @@ class DiffusionRunner {
         val libDirs = buildList {
             add(engine.nativeLibDir)
             hardware.extraLibDirs.forEach { if (it.isNotBlank() && it != engine.nativeLibDir) add(it) }
+            listOf("/vendor/lib64", "/system/lib64").forEach { if (File(it).isDirectory && it !in this) add(it) }
         }.distinct()
 
         val pb = ProcessBuilder(listOf(engine.cliBinary.absolutePath) + args).apply {
@@ -662,32 +723,42 @@ class DiffusionRunner {
                 // Clear GGML_VK_VISIBLE_DEVICES (never "-1", which ggml-vulkan parses as UINT64_MAX!).
                 environment()["GGML_VK_VISIBLE_DEVICES"] = ""
             } else {
+                if (capabilities.supportsVulkanBackend) {
+                    environment()["GGML_VK_VISIBLE_DEVICES"] = "0"
+                }
+                if (hardware.vulkanCoopmatDisabled) {
+                    environment()["GGML_VK_DISABLE_COOPMAT"] = "1"
+                }
                 hardware.extraEnv.forEach { (k, v) -> if (k.isNotBlank() && v.isNotBlank()) environment()[k] = v }
             }
         }
 
-        val logTail = ArrayDeque<String>(35)
+        val logTail = ArrayDeque<String>(40)
         return runCatching {
             val proc = pb.start()
             val reader = Thread {
                 runCatching {
                     BufferedReader(InputStreamReader(proc.inputStream)).useLines { lines ->
-                        lines.forEach { line ->
-                            if (logTail.size >= 35) logTail.removeFirst()
+                        lines.forEach { rawLine ->
+                            val line = SdParameterSelector.stripAnsi(rawLine)
+                            if (line.isBlank()) return@forEach
+                            if (logTail.size >= 40) logTail.removeFirst()
                             logTail.addLast(line)
-                            if (line.contains('/') || line.contains("step", ignoreCase = true) || line.contains("vae", ignoreCase = true)) {
-                                onProgress(line.trim().take(120))
+                            if (line.contains('/') || line.contains("step", ignoreCase = true) ||
+                                line.contains("vae", ignoreCase = true) || line.contains("vulkan", ignoreCase = true)
+                            ) {
+                                onProgress(line.take(120))
                             }
                         }
                     }
                 }
             }.apply { isDaemon = true; start() }
-            val finished = proc.waitFor(10, TimeUnit.MINUTES)
+            val finished = proc.waitFor(timeoutMinutes, TimeUnit.MINUTES)
             if (!finished) {
                 proc.destroyForcibly()
                 return SdGenerationResult(
                     ok = false,
-                    error = "画像生成がタイムアウトしました (10分)",
+                    error = "画像生成がタイムアウトしました (${timeoutMinutes}分)",
                     durationMs = System.currentTimeMillis() - startMs,
                     modelName = model.name,
                 )

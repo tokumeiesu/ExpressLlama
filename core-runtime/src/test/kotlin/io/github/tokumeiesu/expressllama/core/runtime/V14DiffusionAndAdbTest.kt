@@ -74,8 +74,15 @@ class V14DiffusionAndAdbTest {
         assertTrue("--attn-type" in normalArgs)
         assertTrue("off,diffusion=flash" in normalArgs)
         assertFalse("--diffusion-fa" in normalArgs)
+        assertTrue("--backend" in normalArgs)
+        assertTrue("vulkan" in normalArgs)
         assertTrue("--llm" in normalArgs)
         assertTrue("--vae" in normalArgs)
+
+        assertEquals("297/297 - 12.34MB/s", SdParameterSelector.stripAnsi("\r297/297 - 12.34MB/s\u001B[K"))
+        assertTrue(SdParameterSelector.stripAnsi("297/297 - 0.00MB/s[K").endsWith("0.00MB/s"))
+        assertTrue(SdParameterSelector.isNonRetryableOnCpu("[E] LLM prompt encoding failed --- llm_conditioner.cpp:542"))
+        assertFalse(SdParameterSelector.isNonRetryableOnCpu("vk_error_out_of_device_memory"))
 
         val fallbackArgs = SdParameterSelector.buildCliArgs(model, resolved, "/out.png", 6, lowRam = true, capabilities = caps, safeFallback = true)
         assertFalse("--attn-type" in fallbackArgs)

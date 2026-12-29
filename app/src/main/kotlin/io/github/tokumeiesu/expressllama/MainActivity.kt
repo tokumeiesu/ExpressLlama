@@ -204,6 +204,8 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
     val whisperEngine by viewModel.whisperEngine.collectAsState()
     val whisperModels by viewModel.whisperModels.collectAsState()
     val mobiInferInfo by viewModel.mobiInferInfo.collectAsState()
+    val activeEngineModeLabel by viewModel.activeEngineModeLabel.collectAsState()
+    val activeBackendDetail by viewModel.activeBackendDetail.collectAsState()
     val isRecordingVoice by viewModel.isRecordingVoice.collectAsState()
     val isTranscribingVoice by viewModel.isTranscribingVoice.collectAsState()
     val voiceStatusText by viewModel.voiceStatusText.collectAsState()
@@ -420,6 +422,8 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
                                 liveTokensPerSecond = liveTokensPerSecond,
                                 lastServerLogLine = lastServerLogLine,
                                 systemMetrics = systemMetrics,
+                                engineModeLabel = activeEngineModeLabel,
+                                backendDetail = activeBackendDetail,
                                 generatingConversationIds = generatingConversationIds,
                                 activeConversationId = activeConversationId,
                                 engineCapabilities = capabilities,
@@ -496,6 +500,8 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
                                 models = models,
                                 hardware = hardware,
                                 systemMetrics = systemMetrics,
+                                engineModeLabel = activeEngineModeLabel,
+                                backendDetail = activeBackendDetail,
                                 installedEngines = engines,
                                 mobiInferInfo = mobiInferInfo,
                                 linuxStatus = linuxStatus,

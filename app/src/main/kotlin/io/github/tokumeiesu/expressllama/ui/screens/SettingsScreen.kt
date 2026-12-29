@@ -84,6 +84,8 @@ fun SettingsScreen(
     models: List<ModelAsset>,
     hardware: HardwareProfile,
     systemMetrics: SystemMetrics,
+    engineModeLabel: String = "",
+    backendDetail: String = "",
     installedEngines: List<InstalledEngine>,
     mobiInferInfo: MobiInferEngineInfo = MobiInferEngineInfo("v0.5.14", false, false, false),
     linuxStatus: LinuxRuntimeStatus,
@@ -125,6 +127,14 @@ fun SettingsScreen(
             ElevatedCard(shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(strings["settings.monitor"], style = MaterialTheme.typography.titleMedium)
+                    if (engineModeLabel.isNotBlank() || backendDetail.isNotBlank()) {
+                        Text(
+                            strings.format("monitor.engine_mode", engineModeLabel.ifBlank { "—" }) +
+                                if (backendDetail.isNotBlank()) " · $backendDetail" else "",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.secondary,
+                        )
+                    }
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                         Text("RAM", style = MaterialTheme.typography.labelLarge)
                         Text(

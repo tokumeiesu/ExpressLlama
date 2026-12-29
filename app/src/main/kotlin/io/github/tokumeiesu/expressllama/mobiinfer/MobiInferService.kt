@@ -8,6 +8,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.Message
 import android.os.Messenger
+import android.system.Os
 import android.util.Log
 import com.mobiinfer.demo.LlamaEngine
 import com.mobiinfer.demo.nativeSetFilesDir
@@ -62,7 +63,14 @@ class MobiInferService : Service() {
         val apiKey = data.getString(KEY_API_KEY).orEmpty()
         val allowHtp = data.getBoolean(KEY_ALLOW_HTP, true)
 
+        val clearStaleProbe = data.getBoolean(KEY_CLEAR_STALE_PROBE, false)
+
         try {
+            val nativeLibDir = applicationInfo.nativeLibraryDir
+            // Match MobiInfer-Android upstream native initialization: expose ADSP_LIBRARY_PATH / HTP dir
+            // before loading libmobiinfer.so so libcdsprpc.so locates libggml-htp-v*.so reliably.
+            runCatching { Os.setenv("ADSP_LIBRARY_PATH", nativeLibDir, true) }
+            runCatching { Os.setenv("GGML_HEXAGON_LIBHTP_DIR", nativeLibDir, true) }
             if (!LlamaEngine.ensureLibraryLoaded()) {
                 replyError(replyTo, "libmobiinfer.so を読み込めませんでした")
                 return
@@ -71,13 +79,21 @@ class MobiInferService : Service() {
             if (!initialized) {
                 runCatching { nativeSetFilesDir(filesDir.absolutePath) }
                 runCatching { eng.nativeSetCacheDir(cacheDir.absolutePath) }
-                val probeFile = File(noBackupFilesDir, "mobiinfer-htp-probe.json")
-                // Crash-guard: if a previous HTP probe crashed mid-flight, fall back to GPU/CPU cleanly.
-                val pending = File(noBackupFilesDir, "mobiinfer-htp-probe.pending")
-                val safeAllowHtp = allowHtp && !pending.exists()
-                if (safeAllowHtp) runCatching { pending.writeText("1") }
-                eng.init(applicationInfo.nativeLibraryDir, safeAllowHtp, probeFile.absolutePath)
-                runCatching { pending.delete() }
+                // Let MobiInfer's native ScopedHtpProbeFile manage htp-probe.pending -> .done directly
+                // (never write a competing Kotlin pending marker that could permanently lock HTP off).
+                val pendingFile = File(noBackupFilesDir, "htp-probe.pending")
+                val doneFile = File(noBackupFilesDir, "htp-probe.pending.done")
+                if (clearStaleProbe && pendingFile.isFile) {
+                    runCatching { pendingFile.delete() }
+                }
+                val safeAllowHtp = allowHtp && !pendingFile.isFile
+                val probePath = if (safeAllowHtp) pendingFile.absolutePath else ""
+                eng.init(nativeLibDir, safeAllowHtp, probePath)
+                if (doneFile.isFile) {
+                    Log.i(TAG, "HTP probe done: ${runCatching { doneFile.readText().take(400) }.getOrDefault("")}")
+                } else if (pendingFile.isFile) {
+                    Log.w(TAG, "HTP probe still pending after init")
+                }
                 initialized = true
             }
             if (modelLoaded) {
@@ -115,13 +131,23 @@ class MobiInferService : Service() {
                 return
             }
             modelLoaded = true
-            val backend = runCatching { eng.nativeGetActiveBackend() }.getOrDefault("mobiinfer")
+            val backend = runCatching { eng.nativeGetActiveBackend() }.getOrDefault("CPU")
             val desc = runCatching { eng.nativeGetBackendDescription() }.getOrDefault("MobiInfer")
+            val probeSummary = runCatching {
+                val done = File(noBackupFilesDir, "htp-probe.pending.done")
+                val pend = File(noBackupFilesDir, "htp-probe.pending")
+                when {
+                    done.isFile -> done.readText().trim().lines().takeLast(3).joinToString(" | ")
+                    pend.isFile -> "HTP probe interrupted (fallback active)"
+                    else -> ""
+                }
+            }.getOrDefault("")
             val reply = Message.obtain(null, MSG_READY).apply {
                 this.data = Bundle().apply {
                     putInt(KEY_PORT, boundPort)
                     putString(KEY_BACKEND, backend)
                     putString(KEY_BACKEND_DESC, desc)
+                    putString(KEY_PROBE_SUMMARY, probeSummary)
                 }
             }
             runCatching { replyTo?.send(reply) }
@@ -182,8 +208,10 @@ class MobiInferService : Service() {
         const val KEY_PORT = "port"
         const val KEY_API_KEY = "apiKey"
         const val KEY_ALLOW_HTP = "allowHtp"
+        const val KEY_CLEAR_STALE_PROBE = "clearStaleProbe"
         const val KEY_BACKEND = "backend"
         const val KEY_BACKEND_DESC = "backendDesc"
+        const val KEY_PROBE_SUMMARY = "probeSummary"
         const val KEY_ERROR = "error"
     }
 }

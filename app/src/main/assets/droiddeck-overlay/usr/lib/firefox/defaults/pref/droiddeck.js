@@ -13,7 +13,9 @@ pref("layout.css.devPixelsPerPx", "1.25");
 // per two tabs' worth of sites rather than one per site, none started ahead, and extensions and
 // about: pages in the processes that already exist.
 pref("fission.autostart", false);
-pref("dom.ipc.processCount", 2);
+pref("dom.ipc.processCount", 1);
+pref("dom.ipc.processCount.webIsolated", 1);
 pref("dom.ipc.processPrelaunch.enabled", false);
 pref("browser.tabs.remote.separatePrivilegedContentProcess", false);
 pref("extensions.webextensions.remote", false);
+pref("security.sandbox.rdd.process.level", 0);

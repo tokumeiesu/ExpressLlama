@@ -359,5 +359,6 @@
   "settings.mobiinfer_embedded_status": "内置 MobiInfer %s：%s（%s / %s）",
   "enum.engine_pref.auto": "自动（最佳）",
   "enum.engine_pref.mobiinfer": "内置 MobiInfer",
-  "enum.engine_pref.llama_cpp": "llama.cpp 插件"
+  "enum.engine_pref.llama_cpp": "llama.cpp 插件",
+  "monitor.engine_mode": "运行引擎：%s"
 }

@@ -1,6 +1,7 @@
 package io.github.tokumeiesu.expressllama.linux
 
 import android.content.Context
+import android.os.Build
 import android.system.Os
 import android.util.Log
 import com.github.luben.zstd.ZstdInputStream
@@ -10,19 +11,33 @@ import java.io.BufferedReader
 import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStreamReader
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.concurrent.TimeUnit
 import java.util.zip.CRC32
 
 /**
  * Port of DroidDeck's `PulseAudioComponent` (GPL-3.0-or-later):
- * runs PulseAudio 13.0 with `module-directaudio-native-sink` (and `module-aaudio-sink` fallback)
- * directly from ExpressLlama's `nativeLibraryDir`, ensuring Linux desktop audio works and is
- * unmuted by default instead of leaving Plasma's audio applet stuck on Muted.
+ * runs PulseAudio 13.0 with `module-directaudio-native-sink` (and `module-aaudio-sink` fallback),
+ * invoking binaries in `filesDir` through `/system/bin/linker64` (matching DroidDeck `HostProcess.dataExecutable`)
+ * because Android 10–17 (`targetSdk >= 29`) rejects direct `execve()` from app data directories with `EACCES`.
  */
 object DroidDeckPulseAudioHost {
     private const val TAG = "DDPulseAudio"
+    private const val LINKER = "/system/bin/linker64"
     private const val SOCKET_NAME = "PS0"
     private const val BUNDLE_STAMP = "2026-10-08-pa13-directaudio-native"
+
+    private val PA_LIBS = listOf(
+        "libltdl.so",
+        "libpulseaudio.so",
+        "libpulse.so",
+        "libpulsecommon-13.0.so",
+        "libpulsecore-13.0.so",
+        "libsndfile.so",
+        "libffi.so",
+    )
 
     @Volatile private var process: Process? = null
     @Volatile private var running = false
@@ -31,6 +46,10 @@ object DroidDeckPulseAudioHost {
     fun workingDir(context: Context): File = File(context.applicationContext.filesDir, "pulseaudio")
 
     fun socketFile(context: Context): File = File(workingDir(context), SOCKET_NAME)
+
+    /** Matches DroidDeck `HostProcess.dataExecutable()`: required on API 29+ for binaries under `filesDir`. */
+    private fun dataExecutable(path: String): List<String> =
+        if (Build.VERSION.SDK_INT >= 29 && File(LINKER).isFile) listOf(LINKER, path) else listOf(path)
 
     @Synchronized
     fun start(context: Context, rootfsDir: File, sharedLogDir: File? = null) {
@@ -85,34 +104,39 @@ object DroidDeckPulseAudioHost {
             }
         }
         runCatching { if (pactl.isFile) Os.chmod(pactl.absolutePath, 0b111_111_001) }
+        val modulesArm64 = File(modulesDir, "arm64")
+        runCatching {
+            modulesArm64.listFiles()?.forEach { f ->
+                if (f.isFile && f.name.endsWith(".so")) {
+                    runCatching { Os.chmod(f.absolutePath, 0b111_101_101) }
+                }
+            }
+        }
+        copyLibsFromNativeDir(app, workDir)
 
         val sock = socketFile(app)
         runCatching { sock.delete() }
         val controlDir = DroidDeckDeviceControls.directory(rootfsDir).apply { mkdirs() }
-        val nativeLibDir = app.applicationInfo.nativeLibraryDir
-        val daemon = File(nativeLibDir, "libpulseaudio.so")
-        if (!daemon.isFile) {
-            Log.e(TAG, "libpulseaudio.so missing at ${daemon.absolutePath}")
+        val daemonPath = File(workDir, "libpulseaudio.so").takeIf { it.isFile }
+            ?: File(app.applicationInfo.nativeLibraryDir, "libpulseaudio.so")
+        if (!daemonPath.isFile) {
+            Log.e(TAG, "libpulseaudio.so missing at ${daemonPath.absolutePath}")
             return
         }
 
-        // Write default.pa (mirrors DroidDeck verbatim, adding explicit unmute + 100% sink volume).
+        // Write default.pa matching DroidDeck PulseAudioComponent verbatim so sink opens identically.
         val paConfig = buildString {
             appendLine("load-module module-native-protocol-unix auth-anonymous=1 auth-cookie-enabled=0 socket=\"${sock.absolutePath}\"")
             appendLine(".nofail")
             appendLine("load-module module-directaudio-native-sink sink_name=DirectAudio performance_mode=1 adaptive=1 decay=0 limiter=1 watchdog=1 volume=1.0 control_dir=${controlDir.absolutePath}")
             appendLine("set-default-sink DirectAudio")
-            appendLine("set-sink-mute @DEFAULT_SINK@ 0")
-            appendLine("set-sink-volume @DEFAULT_SINK@ 100%")
             appendLine("load-module module-suspend-on-idle timeout=5")
             appendLine(".fail")
         }
         File(workDir, "default.pa").writeText(paConfig)
 
-        val modulesArm64 = File(modulesDir, "arm64")
-        val ldPath = "/system/lib64:${modulesArm64.absolutePath}:$nativeLibDir:${workDir.absolutePath}"
-        val pb = ProcessBuilder(
-            daemon.absolutePath,
+        val ldPath = "/system/lib64:${modulesArm64.absolutePath}:${workDir.absolutePath}:${app.applicationInfo.nativeLibraryDir}"
+        val cmd = dataExecutable(daemonPath.absolutePath) + listOf(
             "--system=false",
             "--disable-shm=true",
             "--fail=false",
@@ -122,7 +146,8 @@ object DroidDeckPulseAudioHost {
             "--use-pid-file=false",
             "--exit-idle-time=-1",
             "--log-level=info",
-        ).apply {
+        )
+        val pb = ProcessBuilder(cmd).apply {
             directory(workDir)
             redirectErrorStream(true)
             environment()["LD_LIBRARY_PATH"] = ldPath
@@ -131,7 +156,7 @@ object DroidDeckPulseAudioHost {
         }
 
         val logFile = sharedLogDir?.let { File(it.apply { mkdirs() }, "audio.log") }
-        runCatching { logFile?.writeText("== ExpressLlama DroidDeck PulseAudio starting ==\n") }
+        runCatching { logFile?.writeText("== ExpressLlama DroidDeck PulseAudio starting (via ${cmd.first()}) ==\n") }
 
         val proc = pb.start()
         synchronized(this) {
@@ -158,6 +183,36 @@ object DroidDeckPulseAudioHost {
         ensureSinkAndUnmute(pactl, sock, workDir, ldPath, controlDir, logFile, myGen)
     }
 
+    private fun copyLibsFromNativeDir(app: Context, workDir: File) {
+        val nativeDir = File(app.applicationInfo.nativeLibraryDir)
+        for (lib in PA_LIBS) {
+            val src = File(nativeDir, lib)
+            if (!src.isFile) {
+                Log.w(TAG, "$lib missing from ${nativeDir.absolutePath}")
+                continue
+            }
+            val dst = File(workDir, lib)
+            if (dst.isFile && dst.length() == src.length() && dst.lastModified() >= src.lastModified()) continue
+            var tmp: File? = null
+            runCatching {
+                tmp = File.createTempFile("$lib.", ".tmp", workDir)
+                src.inputStream().use { input ->
+                    FileOutputStream(tmp).use { out -> input.copyTo(out) }
+                }
+                Os.chmod(tmp!!.absolutePath, 0b111_111_001)
+                try {
+                    Files.move(tmp!!.toPath(), dst.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+                } catch (_: AtomicMoveNotSupportedException) {
+                    Files.move(tmp!!.toPath(), dst.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                }
+                tmp = null
+            }.onFailure {
+                Log.w(TAG, "copy $lib failed", it)
+                runCatching { tmp?.delete() }
+            }
+        }
+    }
+
     private fun ensureSinkAndUnmute(
         pactl: File,
         sock: File,
@@ -171,17 +226,22 @@ object DroidDeckPulseAudioHost {
             Log.i(TAG, msg)
             runCatching { logFile?.appendText("== $msg\n") }
         }
-        val deadline = System.currentTimeMillis() + 20_000L
+        val deadline = System.currentTimeMillis() + 25_000L
         var sinks: String? = null
         while (running && myGen == generation && System.currentTimeMillis() < deadline) {
             if (sock.exists()) {
-                sinks = runPactl(pactl, sock, workDir, ldPath, "list", "short", "sinks")
-                if (sinks != null) break
+                val (ok, out) = runPactl(pactl, sock, workDir, ldPath, "list", "short", "sinks")
+                if (ok) {
+                    sinks = out
+                    break
+                } else if (out.isNotBlank()) {
+                    note("pactl probe: ${out.trim().take(200)}")
+                }
             }
-            runCatching { Thread.sleep(250L) }
+            runCatching { Thread.sleep(300L) }
         }
         if (sinks == null) {
-            note("PulseAudio daemon did not answer in 20s")
+            note("PulseAudio daemon did not answer pactl in 25s")
             return
         }
         var activeSink: String? = when {
@@ -190,33 +250,48 @@ object DroidDeckPulseAudioHost {
             else -> null
         }
         if (activeSink == null) {
-            // Fallback to non-MMAP DirectAudio (performance_mode=0) or plain AAudioSink.
-            for (attempt in 1..3) {
+            for (attempt in 1..5) {
                 if (!running || myGen != generation) return
+                if (attempt == 1) {
+                    val (ok1, out1) = runPactl(
+                        pactl, sock, workDir, ldPath,
+                        "load-module", "module-directaudio-native-sink",
+                        "sink_name=DirectAudio", "performance_mode=1", "adaptive=1",
+                        "decay=0", "limiter=1", "watchdog=1", "volume=1.0",
+                        "control_dir=${controlDir.absolutePath}",
+                    )
+                    if (ok1) {
+                        activeSink = "DirectAudio"
+                        break
+                    }
+                    note("DirectAudio(perf=1) failed: ${out1.trim().take(200)}")
+                }
                 runPactl(pactl, sock, workDir, ldPath, "unload-module", "module-directaudio-native-sink")
-                val loadedDirect = runPactl(
+                val (ok0, out0) = runPactl(
                     pactl, sock, workDir, ldPath,
                     "load-module", "module-directaudio-native-sink",
                     "sink_name=DirectAudio", "performance_mode=0", "adaptive=1",
                     "decay=0", "limiter=1", "watchdog=1", "volume=1.0",
                     "control_dir=${controlDir.absolutePath}",
                 )
-                if (loadedDirect != null) {
+                if (ok0) {
                     activeSink = "DirectAudio"
                     break
                 }
-                val loadedPlain = runPactl(
+                note("DirectAudio(perf=0) attempt=$attempt failed: ${out0.trim().take(200)}")
+                val (okA, outA) = runPactl(
                     pactl, sock, workDir, ldPath,
                     "load-module", "module-aaudio-sink",
                     "sink_name=AAudioSink", "sink_properties=module-suspend-on-idle.timeout=-1",
                     "performance_mode=0", "adaptive=1", "volume=1.0",
                     "control_dir=${controlDir.absolutePath}",
                 )
-                if (loadedPlain != null) {
+                if (okA) {
                     activeSink = "AAudioSink"
                     break
                 }
-                runCatching { Thread.sleep(1000L) }
+                note("AAudioSink attempt=$attempt failed: ${outA.trim().take(200)}")
+                runCatching { Thread.sleep(1500L) }
             }
         }
         if (activeSink != null) {
@@ -225,7 +300,7 @@ object DroidDeckPulseAudioHost {
             runPactl(pactl, sock, workDir, ldPath, "set-sink-volume", activeSink, "100%")
             note("Audio sink ready & unmuted: $activeSink")
         } else {
-            note("No audio sink could be initialized")
+            note("No audio sink could be initialized after 5 retries")
         }
     }
 
@@ -235,8 +310,9 @@ object DroidDeckPulseAudioHost {
         workDir: File,
         ldPath: String,
         vararg args: String,
-    ): String? = runCatching {
-        val pb = ProcessBuilder(listOf(pactl.absolutePath) + args).apply {
+    ): Pair<Boolean, String> = runCatching {
+        val cmd = dataExecutable(pactl.absolutePath) + args.toList()
+        val pb = ProcessBuilder(cmd).apply {
             directory(workDir)
             redirectErrorStream(true)
             environment()["LD_LIBRARY_PATH"] = ldPath
@@ -248,10 +324,10 @@ object DroidDeckPulseAudioHost {
         val text = p.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
         if (!p.waitFor(5, TimeUnit.SECONDS)) {
             p.destroyForcibly()
-            return null
+            return false to "timeout"
         }
-        if (p.exitValue() == 0) text else null
-    }.getOrNull()
+        (p.exitValue() == 0) to text
+    }.getOrElse { e -> false to (e.message ?: e.javaClass.simpleName) }
 
     private fun bundleChecksum(app: Context): String = runCatching {
         val crc = CRC32()

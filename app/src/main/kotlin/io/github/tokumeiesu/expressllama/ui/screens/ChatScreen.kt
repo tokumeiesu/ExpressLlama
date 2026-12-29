@@ -190,6 +190,8 @@ fun ChatScreen(
     liveTokensPerSecond: Double?,
     lastServerLogLine: String,
     systemMetrics: SystemMetrics,
+    engineModeLabel: String = "",
+    backendDetail: String = "",
     generatingConversationIds: Set<String>,
     activeConversationId: String?,
     engineCapabilities: EngineCapabilities,
@@ -1192,6 +1194,8 @@ fun ChatScreen(
             telemetry = telemetry,
             liveTokensPerSecond = liveTokensPerSecond,
             activeModelLazyBytes = activeModel?.lazyDiskBytes ?: 0L,
+            engineModeLabel = engineModeLabel,
+            backendDetail = backendDetail,
             onDismiss = { showMonitorSheet = false },
         )
     }

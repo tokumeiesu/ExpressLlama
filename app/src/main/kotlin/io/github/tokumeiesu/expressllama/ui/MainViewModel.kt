@@ -199,11 +199,16 @@ class MainViewModel @Inject constructor(
     private val _mobiInferInfo = MutableStateFlow(mobiInferClient.inspect())
     val mobiInferInfo: StateFlow<MobiInferEngineInfo> = _mobiInferInfo.asStateFlow()
     @Volatile private var activeEngineIsMobiInfer: Boolean = false
+    private val _activeEngineModeLabel = MutableStateFlow("未ロード")
+    val activeEngineModeLabel: StateFlow<String> = _activeEngineModeLabel.asStateFlow()
+    private val _activeBackendDetail = MutableStateFlow("")
+    val activeBackendDetail: StateFlow<String> = _activeBackendDetail.asStateFlow()
     private val skillsDir = File(context.filesDir, "skills").apply { mkdirs() }
-    private val generatedImagesDir = File(context.filesDir, "generated").apply { mkdirs() }
     private val slotSaveDir = File(context.noBackupFilesDir, "llama-slots").apply { mkdirs() }
     private val toolExecutor = AgentToolExecutor(context, linuxBridge, { activeWorkspaceDir() })
     private val resourceMonitor = SystemResourceMonitor(context)
+
+    fun activeGeneratedDir(): File = File(activeWorkspaceDir(), "generated").apply { mkdirs() }
 
     fun activeWorkspaceDir(): File {
         val configured = settings.value.activeProjectDir?.takeIf { it.isNotBlank() }
@@ -1131,68 +1136,95 @@ class MainViewModel @Inject constructor(
     ): Boolean {
         val info = _mobiInferInfo.value
         if (!info.nativeLibPresent) return false
-        val budgetMb = (maxOf(4096L * 1024L * 1024L, _hardware.value.usableLlmRamBytes) / (1024L * 1024L)).toInt()
+        val baseBudgetMb = (maxOf(4096L * 1024L * 1024L, _hardware.value.usableLlmRamBytes) / (1024L * 1024L)).toInt()
         val ov = effectiveOverrides(model.id, s)
-        val ctxSize = if (ov.contextSize > 0) ov.contextSize else 4096
+        val baseCtx = if (ov.contextSize > 0) ov.contextSize else 4096
         val mmprojPath = if (forceIncludeMmproj || ov.enabledSidecarPaths == null) {
             model.sidecars.firstOrNull { it.kind == io.github.tokumeiesu.expressllama.core.model.SidecarKind.MMPROJ }?.filePath
         } else null
-        EngineForegroundService.start(context, "${model.displayName} (MobiInfer ${info.versionTag})")
-        val res = mobiInferClient.loadAndStartApi(
-            modelPath = model.primaryFilePath,
-            mmprojPath = mmprojPath,
-            memoryBudgetMb = budgetMb,
-            contextSize = ctxSize,
-            temperature = ov.temperature ?: s.temperature,
-            port = serverPort,
-            apiKey = apiKey,
-            allowHtp = _hardware.value.isSnapdragon,
-        )
-        if (!res.ok) {
+        // Tenacious progressive memory budget retry so RAM-overflowing models survive without crashing.
+        val stages = listOf(
+            Triple(baseBudgetMb, baseCtx, mmprojPath),
+            Triple((baseBudgetMb * 0.80).toInt().coerceAtLeast(3584), minOf(baseCtx, 4096), mmprojPath),
+            Triple((baseBudgetMb * 0.60).toInt().coerceAtLeast(3072), minOf(baseCtx, 2048), if (forceIncludeMmproj) mmprojPath else null),
+            Triple((baseBudgetMb * 0.45).toInt().coerceAtLeast(2560), 2048, if (forceIncludeMmproj) mmprojPath else null),
+        ).distinct()
+        var lastErr = "unknown"
+        for ((idx, stage) in stages.withIndex()) {
+            val (budgetMb, ctxSize, stageMmproj) = stage
+            if (idx > 0) {
+                mobiInferClient.unloadAndStop()
+                kotlinx.coroutines.delay(450L)
+                cleanupCachesBeforeModelLoad()
+                System.gc()
+                _statusMessage.value = "メモリ調整して MobiInfer を再試行中 (${idx + 1}/${stages.size}: ${budgetMb}MB)…"
+            }
+            EngineForegroundService.start(context, "${model.displayName} (MobiInfer ${info.versionTag})")
+            val res = mobiInferClient.loadAndStartApi(
+                modelPath = model.primaryFilePath,
+                mmprojPath = stageMmproj,
+                memoryBudgetMb = budgetMb,
+                contextSize = ctxSize,
+                temperature = ov.temperature ?: s.temperature,
+                port = serverPort,
+                apiKey = apiKey,
+                allowHtp = _hardware.value.isSnapdragon,
+                // Clear stale interrupted marker when the user explicitly chose MobiInfer on attempt 0.
+                clearStaleProbe = idx == 0 && s.enginePreference == EnginePreference.MOBIINFER_EMBEDDED,
+            )
+            if (res.ok) {
+                val desc = res.backendDescription.ifBlank { res.backend.ifBlank { "MobiInfer" } }
+                val badge = "MobiInfer · $desc"
+                val cfg = ResolvedLaunchConfig(
+                    backend = if (res.backend.contains("htp", true) || res.backend.contains("hex", true) || res.backend.contains("npu", true)) BackendType.HEXAGON_HTP
+                    else if (res.backend.contains("vulkan", true) || res.backend.contains("gpu", true)) BackendType.VULKAN
+                    else BackendType.CPU,
+                    deviceArg = res.backend.ifBlank { "mobiinfer" },
+                    nGpuLayers = -1,
+                    speculative = SpeculativeMode.NONE,
+                    draftModelPath = null,
+                    mmprojPath = stageMmproj,
+                    draftMaxTokens = 0,
+                    draftPMin = null,
+                    loadMode = io.github.tokumeiesu.expressllama.core.model.LoadMode.MMAP,
+                    lazyMode = io.github.tokumeiesu.expressllama.core.model.LazyMode.AUTO,
+                    flashAttention = "auto",
+                    contextSize = ctxSize,
+                    threads = _hardware.value.cpuCores.coerceAtLeast(4),
+                    kvCacheTypeK = null,
+                    kvCacheTypeV = null,
+                    env = emptyMap(),
+                    cliArgs = emptyList(),
+                    badgeLabel = badge,
+                    reasonSummary = buildString {
+                        append(desc)
+                        if (res.probeSummary.isNotBlank()) append(" (${res.probeSummary})")
+                    },
+                )
+                val props = processManager.fetchServerProps(res.port, apiKey)
+                processManager.attachExternalRunning(
+                    config = cfg,
+                    port = res.port,
+                    apiKey = apiKey,
+                    detectedHtpArch = _hardware.value.htpArch,
+                    props = props,
+                )
+                activeEngineIsMobiInfer = true
+                _activeEngineModeLabel.value = "MobiInfer (内蔵 ${info.versionTag})"
+                _activeBackendDetail.value = cfg.reasonSummary
+                activeServerPort = res.port
+                lastLoadedModel = model
+                lastLoadedEngine = null
+                lastLoadedConfig = cfg
+                recomputeContextEstimate()
+                _statusMessage.value = "${model.displayName} を準備しました ($badge)"
+                return true
+            }
+            lastErr = res.error ?: "unknown"
             mobiInferClient.unloadAndStop()
-            _statusMessage.value = "MobiInfer 起動失敗: ${res.error ?: "unknown"}"
-            return false
         }
-        val badge = "MobiInfer ${res.backend.ifBlank { info.versionTag }}"
-        val cfg = ResolvedLaunchConfig(
-            backend = if (res.backend.contains("htp", true) || res.backend.contains("hex", true)) BackendType.HEXAGON_HTP
-            else if (res.backend.contains("vulkan", true)) BackendType.VULKAN
-            else BackendType.CPU,
-            deviceArg = res.backend.ifBlank { "mobiinfer" },
-            nGpuLayers = -1,
-            speculative = SpeculativeMode.NONE,
-            draftModelPath = null,
-            mmprojPath = mmprojPath,
-            draftMaxTokens = 0,
-            draftPMin = null,
-            loadMode = io.github.tokumeiesu.expressllama.core.model.LoadMode.MMAP,
-            lazyMode = io.github.tokumeiesu.expressllama.core.model.LazyMode.AUTO,
-            flashAttention = "auto",
-            contextSize = ctxSize,
-            threads = _hardware.value.cpuCores.coerceAtLeast(4),
-            kvCacheTypeK = null,
-            kvCacheTypeV = null,
-            env = emptyMap(),
-            cliArgs = emptyList(),
-            badgeLabel = badge,
-            reasonSummary = res.backendDescription.ifBlank { "Embedded MobiInfer ${info.versionTag}" },
-        )
-        val props = processManager.fetchServerProps(res.port, apiKey)
-        processManager.attachExternalRunning(
-            config = cfg,
-            port = res.port,
-            apiKey = apiKey,
-            detectedHtpArch = _hardware.value.htpArch,
-            props = props,
-        )
-        activeEngineIsMobiInfer = true
-        activeServerPort = res.port
-        lastLoadedModel = model
-        lastLoadedEngine = null
-        lastLoadedConfig = cfg
-        recomputeContextEstimate()
-        _statusMessage.value = "${model.displayName} を準備しました ($badge)"
-        return true
+        _statusMessage.value = "MobiInfer 起動失敗: $lastErr"
+        return false
     }
 
     private suspend fun loadModelInternal(model: ModelAsset, forceIncludeMmproj: Boolean): Boolean {
@@ -1291,6 +1323,8 @@ class MainViewModel @Inject constructor(
             val ok = processManager.start(engine, cfg, serverPort, apiKey = apiKey)
             if (ok) {
                 activeEngineIsMobiInfer = false
+                _activeEngineModeLabel.value = "llama.cpp (${engine.llamaTag})"
+                _activeBackendDetail.value = cfg.badgeLabel
                 lastLoadedModel = model
                 lastLoadedEngine = engine
                 lastLoadedConfig = cfg
@@ -1380,6 +1414,15 @@ class MainViewModel @Inject constructor(
                         if (cfg.loadMode == io.github.tokumeiesu.expressllama.core.model.LoadMode.MMAP && !model.hasPerLayerEmbeddingsOrEngram) {
                             currentOverrides = currentOverrides.copy(loadMode = io.github.tokumeiesu.expressllama.core.model.LoadMode.NONE)
                         }
+                        continue
+                    }
+                    4 -> {
+                        extraFitReserveMiB = 2048
+                        forceShrinkBatch = true
+                        forceLazyMode = true
+                        forceNoMlock = true
+                        currentOverrides = currentOverrides.copy(contextSize = 2048)
+                        _statusMessage.value = "メモリ超過を吸収するため省メモリ構成 (fit+2GB/ctx=2048) で再試行中…"
                         continue
                     }
                 }
@@ -1492,6 +1535,8 @@ class MainViewModel @Inject constructor(
             mobiInferClient.unloadAndStop()
             activeEngineIsMobiInfer = false
         }
+        _activeEngineModeLabel.value = "未ロード"
+        _activeBackendDetail.value = ""
         processManager.stop()
         EngineForegroundService.stop(context)
     }
@@ -2283,7 +2328,7 @@ class MainViewModel @Inject constructor(
                 model = effectiveSdModel,
                 rawParams = params,
                 hardware = _hardware.value,
-                outputDir = generatedImagesDir,
+                outputDir = activeGeneratedDir(),
                 capabilities = _diffusionCapabilities.value,
                 overrides = sdOverrides,
                 onProgress = { line ->
