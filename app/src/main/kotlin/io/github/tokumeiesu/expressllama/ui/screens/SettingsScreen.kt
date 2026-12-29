@@ -728,6 +728,15 @@ fun SettingsScreen(
                             Text("履歴リセット")
                         }
                     }
+                    OutlinedButton(
+                        onClick = {
+                            clipboard.setText(AnnotatedString(viewModel.buildLinuxDiagnosticReport()))
+                            viewModel.notify("Linux 診断ログをコピーしました")
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Linux 診断ログをコピー")
+                    }
                 }
             }
         }

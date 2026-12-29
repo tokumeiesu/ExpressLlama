@@ -117,7 +117,7 @@ class LinuxRuntimeBridge(private val context: Context) {
     fun stageDroidDeckOverlay(force: Boolean = false) {
         val root = rootfsDir()
         if (!root.isDirectory) return
-        val stamp = File(root, ".expressllama-overlay-v4")
+        val stamp = File(root, ".expressllama-overlay-v5")
         if (!force && stamp.isFile &&
             File(root, "usr/local/bin/droiddeck-session").isFile &&
             File(root, "usr/local/bin/droiddeck-desktop").isFile
@@ -372,6 +372,9 @@ class LinuxRuntimeBridge(private val context: Context) {
             // Match DroidDeck SessionService.kt Adreno defaults (sysmem + lazy Zink descriptors + glthread).
             if (File(KGSL_DEVICE).exists()) {
                 add("TU_DEBUG=sysmem")
+                // Keep KWin on hardware OpenGL (KWIN_COMPOSE=O2) while Plasma Qt6Quick clients
+                // render via wl_shm software backend instead of broken nested kgsl/renderD0 dmabufs.
+                add("DD_PLASMA_QUICK_SOFTWARE=1")
             }
             add("ZINK_DESCRIPTORS=lazy")
             add("ZINK_DEBUG=compact")
@@ -490,7 +493,7 @@ class LinuxRuntimeBridge(private val context: Context) {
                 runCatching { writeText("nameserver 1.1.1.1\nnameserver 8.8.8.8\n") }
             }
         }
-        val logFile = File(sharedLinuxDir(), "desktop.log")
+        val logFile = File(sharedLinuxDir(), "desktop-console.log")
         val cmd = buildProotCommand(
             guestArgs = resolveDesktopStartCommand(displayDriverId, width, height, linuxVulkanIcdPath),
             cwd = "/root",
@@ -507,10 +510,14 @@ class LinuxRuntimeBridge(private val context: Context) {
             val proc = pb.start()
             Thread {
                 runCatching {
-                    logFile.writeText("--- DroidDeck desktop start (${width}x${height}, driver=$displayDriverId) ---\n")
+                    logFile.writeText("--- DroidDeck desktop console (${width}x${height}, driver=$displayDriverId, icd=${linuxVulkanIcdPath ?: "rootfs"}) ---\n")
                     BufferedReader(InputStreamReader(proc.inputStream)).useLines { lines ->
+                        var bytesWritten = 0L
                         lines.forEach { line ->
-                            runCatching { logFile.appendText(line + "\n") }
+                            if (bytesWritten < 512_000L) {
+                                runCatching { logFile.appendText(line + "\n") }
+                                bytesWritten += line.length + 1L
+                            }
                             onLog(line)
                         }
                     }

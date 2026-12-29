@@ -543,6 +543,75 @@ class HuggingFaceClient(
     }
 
     /**
+     * Same as [resolveDiffusionDownloadPlan], plus automatic cross-repo lookup on Hugging Face
+     * when a standalone DiT repo (such as `chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized`)
+     * ships weights without its required VAE or LLM text encoder.
+     */
+    suspend fun resolveDiffusionDownloadPlanWithHub(
+        repoId: String,
+        bundle: DiffusionModelBundle,
+        allFiles: List<HfFileEntry>,
+    ): DiffusionDownloadPlan = withContext(Dispatchers.IO) {
+        val basePlan = resolveDiffusionDownloadPlan(repoId, bundle, allFiles)
+        if (!bundle.isStandalone) return@withContext basePlan
+        val hasVae = basePlan.companions.any { it.cliFlag == "--vae" }
+        val hasTextEnc = basePlan.companions.any { it.cliFlag == "--llm" || it.cliFlag == "--t5xxl" || it.cliFlag == "--clip_l" }
+        if (hasVae && hasTextEnc) return@withContext basePlan
+
+        val hay = "$repoId ${bundle.primaryFile.path}".lowercase()
+        val isQwenImage21 = hay.contains("qwen-image-2.1") || hay.contains("qwen_image_2.1") || hay.contains("qwen-image2.1")
+        val isQwenImage = !isQwenImage21 && (hay.contains("qwen-image") || hay.contains("qwen_image"))
+        if (!isQwenImage21 && !isQwenImage) return@withContext basePlan
+
+        val extras = mutableListOf<ResolvedSidecar>()
+        val vaeRepo = if (isQwenImage21) "Comfy-Org/Qwen-Image-2.1" else "Comfy-Org/Qwen-Image"
+        val llmRepo = if (isQwenImage21) "unsloth/Qwen3-VL-8B-Instruct-GGUF" else "unsloth/Qwen2.5-VL-7B-Instruct-GGUF"
+
+        if (!hasVae) {
+            runCatching { fetchDiffusionRepoFiles(vaeRepo) }.getOrNull()?.let { vaeFiles ->
+                val picked = vaeFiles.firstOrNull {
+                    val l = it.path.lowercase()
+                    l.contains("vae/") && l.endsWith(".safetensors")
+                } ?: vaeFiles.firstOrNull { it.path.lowercase().contains("vae") }
+                picked?.let { f ->
+                    extras += ResolvedSidecar(
+                        kind = SidecarKind.OTHER_COMPANION,
+                        repoId = vaeRepo,
+                        file = f,
+                        selectedByDefault = true,
+                        reason = "別リポジトリ ($vaeRepo) の必須 VAE",
+                        cliFlag = "--vae",
+                        label = "VAE (画像デコーダ)",
+                    )
+                }
+            }
+        }
+        if (!hasTextEnc) {
+            runCatching { fetchDiffusionRepoFiles(llmRepo) }.getOrNull()?.let { llmFiles ->
+                val ggufs = llmFiles.filter {
+                    val n = it.path.substringAfterLast('/').lowercase()
+                    n.endsWith(".gguf") && !n.contains("mmproj")
+                }
+                val picked = pickByPreferredPatterns(ggufs, listOf("Q4_K_M", "Q4_0", "UD-Q4_K_XL", "Q5_K_M", "Q8_0"))
+                    ?: ggufs.minByOrNull { it.sizeBytes }
+                picked?.let { f ->
+                    extras += ResolvedSidecar(
+                        kind = SidecarKind.OTHER_COMPANION,
+                        repoId = llmRepo,
+                        file = f,
+                        selectedByDefault = true,
+                        reason = "別リポジトリ ($llmRepo) の必須 LLM テキストエンコーダ",
+                        cliFlag = "--llm",
+                        label = "LLM テキストエンコーダ",
+                    )
+                }
+            }
+        }
+        if (extras.isEmpty()) basePlan
+        else basePlan.copy(companions = extras + basePlan.companions)
+    }
+
+    /**
      * Groups main model GGUFs (combining sharded GGUF sets) separately from companions
      * (mmproj, DFlash/MTP, LoRA, Repair-LoRA, Control Vectors, Vocoder, and rule-defined types).
      */

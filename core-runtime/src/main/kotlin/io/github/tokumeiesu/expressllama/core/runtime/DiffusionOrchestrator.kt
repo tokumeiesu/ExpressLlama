@@ -18,6 +18,7 @@ import java.util.concurrent.TimeUnit
 data class DiffusionCapabilities(
     val isProbed: Boolean = false,
     val supportedFlags: Set<String> = emptySet(),
+    val supportsAttnType: Boolean = false,
     val supportsDiffusionFa: Boolean = false,
     val supportsFlashAttn: Boolean = false,
     val supportsVaeTiling: Boolean = false,
@@ -29,9 +30,12 @@ data class DiffusionCapabilities(
     val supportsOffloadToCpu: Boolean = false,
     val supportsVulkanBackend: Boolean = false,
 ) {
+    internal fun supportsFlag(flag: String): Boolean =
+        isProbed && flag.lowercase() in supportedFlags
+
     fun displaySummary(): String = buildList {
         if (supportsVulkanBackend) add("Vulkan")
-        if (supportsDiffusionFa || supportsFlashAttn) add("FlashAttn")
+        if (supportsAttnType || supportsDiffusionFa || supportsFlashAttn) add("FlashAttn")
         if (supportsVaeTiling) add("VAEタイル")
         if (supportsMmap) add("mmap")
         if (supportsOffloadToCpu) add("CPUオフロード")
@@ -46,6 +50,7 @@ data class DiffusionCapabilities(
             return DiffusionCapabilities(
                 isProbed = flags.isNotEmpty(),
                 supportedFlags = flags,
+                supportsAttnType = "--attn-type" in flags,
                 supportsDiffusionFa = "--diffusion-fa" in flags,
                 supportsFlashAttn = "--flash-attn" in flags,
                 supportsVaeTiling = "--vae-tiling" in flags,
@@ -165,10 +170,54 @@ object SdModelScanner {
         "qwen-image", "z-image", "z_image", "chroma", "turbo", "lightning", "lcm",
         "illustrious", "pony", "dreamshaper", "juggernaut", "realistic",
     )
-    private val SIDECAR_HINTS = listOf("vae", "ae.", "clip_l", "clip_g", "t5xxl", "text_encoder", "mmproj", "lora")
+    private val SIDECAR_HINTS = listOf(
+        "vae", "ae.", "clip_l", "clip_g", "t5xxl", "umt5", "text_encoder", "mmproj", "lora",
+        "qwen3vl", "qwen3-vl", "qwen3.5", "qwen_2.5_vl", "qwen2.5-vl", "qwen2_5_vl",
+    )
+
+    private val COMPANION_SUBDIRS = listOf(
+        "vae", "text_encoder", "text_encoders", "clip",
+        "split_files/vae", "split_files/text_encoders", "split_files/clip",
+    )
+
+    private fun collectCompanionCandidates(primary: File, scanRoot: File?): List<File> {
+        val seen = linkedMapOf<String, File>()
+        fun addDir(dir: File?, recursive: Boolean = false) {
+            if (dir == null || !dir.isDirectory) return
+            val files = if (recursive) {
+                dir.walkTopDown().maxDepth(3).filter { it.isFile }.toList()
+            } else {
+                dir.listFiles { f -> f.isFile }.orEmpty().toList()
+            }
+            for (f in files) {
+                val lower = f.name.lowercase()
+                val extOk = lower.endsWith(".safetensors") || lower.endsWith(".ckpt") ||
+                    lower.endsWith(".gguf") || lower.endsWith(".sft")
+                if (!extOk) continue
+                val key = runCatching { f.canonicalPath }.getOrDefault(f.absolutePath)
+                seen.putIfAbsent(key, f)
+            }
+        }
+        val parent = primary.parentFile
+        // 1. Same directory and known companion subdirectories inside the model repo folder.
+        addDir(parent)
+        COMPANION_SUBDIRS.forEach { sub -> addDir(parent?.let { File(it, sub) }) }
+        // 2. Repo root (when model sits in diffusion_models/, unet/, etc.) and the shared scan root.
+        val grandParent = parent?.parentFile
+        if (parent != null && parent.name.lowercase() in setOf("diffusion_models", "unet", "models")) {
+            addDir(grandParent)
+            COMPANION_SUBDIRS.forEach { sub -> addDir(grandParent?.let { File(it, sub) }) }
+        }
+        if (scanRoot != null && scanRoot.isDirectory) {
+            addDir(scanRoot, recursive = true)
+        } else if (grandParent != null && grandParent.name.lowercase() in setOf("sd", "diffusion", "image", "stable-diffusion")) {
+            addDir(grandParent, recursive = true)
+        }
+        return seen.values.toList()
+    }
 
     fun scan(dirs: List<String>): List<SdModelBundle> {
-        val candidates = mutableListOf<File>()
+        val candidates = mutableListOf<Pair<File, File>>()
         for (dirPath in dirs) {
             val dir = File(dirPath)
             if (!dir.isDirectory) continue
@@ -183,27 +232,41 @@ object SdModelScanner {
                     lower.endsWith(".safetensors") ||
                     lower.endsWith(".ckpt") ||
                     DIFFUSION_HINTS.any { lower.contains(it) }
-                if (looksDiffusion) candidates += f
+                if (looksDiffusion) candidates += f to dir
             }
         }
-        return candidates.distinctBy { it.canonicalPath }.sortedBy { it.length() }.map { primary ->
-            val siblings = primary.parentFile?.listFiles { f -> f.isFile }.orEmpty()
+        return candidates.distinctBy { it.first.canonicalPath }.sortedBy { it.first.length() }.map { (primary, scanRoot) ->
+            val primaryCanon = runCatching { primary.canonicalPath }.getOrDefault(primary.absolutePath)
+            val companionFiles = collectCompanionCandidates(primary, scanRoot).filter {
+                runCatching { it.canonicalPath }.getOrDefault(it.absolutePath) != primaryCanon
+            }
             fun findSibling(vararg tokens: String): String? =
-                siblings.firstOrNull { sf ->
-                    sf.canonicalPath != primary.canonicalPath &&
-                        tokens.any { t -> sf.name.lowercase().contains(t) }
+                companionFiles.firstOrNull { sf ->
+                    val l = sf.name.lowercase()
+                    tokens.any { t -> l.contains(t) }
                 }?.absolutePath
             val lower = primary.name.lowercase()
-            val standalone = lower.contains("flux") || lower.contains("qwen-image") ||
+            val standalone = lower.contains("flux") || lower.contains("qwen-image") || lower.contains("qwen_image") ||
                 lower.contains("z-image") || lower.contains("z_image") || lower.contains("wan") || lower.contains("sd3")
+            val isQwen21 = lower.contains("qwen-image-2.1") || lower.contains("qwen_image_2.1")
+            val llmPath = when {
+                isQwen21 -> findSibling("qwen3vl", "qwen3-vl", "qwen3.5", "qwen_2.5_vl", "qwen2.5-vl", "qwen2_5_vl", "text_encoder")
+                lower.contains("qwen") -> findSibling("qwen_2.5_vl", "qwen2.5-vl", "qwen2_5_vl", "qwen3vl", "qwen3-vl", "text_encoder", "t5xxl", "umt5")
+                else -> findSibling("qwen", "text_encoder", "t5xxl", "umt5")
+            }
+            val vaePath = when {
+                isQwen21 -> findSibling("qwen_image_2.1_vae", "qwen-image-2.1-vae", "qwen_image_vae", "vae", "ae.safetensors", "ae.sft")
+                lower.contains("qwen") -> findSibling("qwen_image_vae", "qwen_image_2.1_vae", "vae", "ae.safetensors", "ae.sft")
+                else -> findSibling("vae", "ae.safetensors", "ae.sft")
+            }
             SdModelBundle(
                 name = primary.nameWithoutExtension,
                 primaryPath = primary.absolutePath,
                 isStandaloneDiffusion = standalone,
-                vaePath = findSibling("vae", "ae.safetensors", "ae.sft"),
-                llmPath = findSibling("qwen", "t5xxl", "umt5"),
+                vaePath = vaePath,
+                llmPath = llmPath,
                 clipLPath = findSibling("clip_l"),
-                t5xxlPath = findSibling("t5xxl"),
+                t5xxlPath = findSibling("t5xxl", "umt5"),
                 sizeBytes = primary.length(),
             )
         }
@@ -297,8 +360,16 @@ object SdParameterSelector {
         add("-t"); add(threads.coerceIn(2, 8).toString())
         val wantFa = if (safeFallback) false else (overrides.flashAttn ?: true)
         if (wantFa) {
-            if (capabilities.supportsDiffusionFa) add("--diffusion-fa")
-            else if (capabilities.supportsFlashAttn) add("--flash-attn")
+            when {
+                capabilities.supportsAttnType -> {
+                    add("--attn-type"); add("off,diffusion=flash")
+                }
+                capabilities.supportsDiffusionFa -> add("--diffusion-fa")
+                capabilities.supportsFlashAttn -> add("--flash-attn")
+            }
+        }
+        if (safeFallback && capabilities.supportsFlag("--backend")) {
+            add("--backend"); add("cpu")
         }
         val wantVaeTiling = if (safeFallback) true else (overrides.vaeTiling ?: lowRam)
         val wantMmap = if (safeFallback) true else (overrides.mmap ?: lowRam)
@@ -309,8 +380,49 @@ object SdParameterSelector {
         add("-o"); add(outputPath)
     }
 
-    private fun DiffusionCapabilities.supportsFlag(flag: String): Boolean =
-        isProbed && flag.lowercase() in supportedFlags
+    /** Returns a clear preflight error when a standalone DiT model lacks its required text encoder. */
+    fun validateStandalonePrerequisites(model: SdModelBundle, overrides: SdModelOverrides = SdModelOverrides()): String? {
+        val eff = applyCompanionOverrides(model, overrides)
+        if (!eff.isStandaloneDiffusion) return null
+        val hasEncoder = eff.llmPath != null || eff.clipLPath != null || eff.t5xxlPath != null
+        if (hasEncoder) return null
+        val lower = eff.name.lowercase()
+        val hint = when {
+            lower.contains("qwen-image-2.1") || lower.contains("qwen_image_2.1") ->
+                "推奨: unsloth/Qwen3-VL-8B-Instruct-GGUF (Q4_K_M 等 → --llm) と Comfy-Org/Qwen-Image-2.1 の vae/qwen_image_2.1_vae_bf16.safetensors (→ --vae)"
+            lower.contains("qwen-image") || lower.contains("qwen_image") ->
+                "推奨: unsloth/Qwen2.5-VL-7B-Instruct-GGUF (→ --llm) と Comfy-Org/Qwen-Image の qwen_image_vae.safetensors (→ --vae)"
+            lower.contains("flux") ->
+                "推奨: clip_l + t5xxl (テキストエンコーダ) と ae.safetensors (→ --vae)"
+            else ->
+                "テキストエンコーダ (--llm / --t5xxl / --clip_l) と VAE (--vae) が必要です"
+        }
+        val missing = buildList {
+            add("テキストエンコーダ (--llm / --t5xxl / --clip_l)")
+            if (eff.vaePath == null) add("VAE (--vae)")
+        }.joinToString("・")
+        return buildString {
+            appendLine("${eff.name} は DiT 単体モデルのため、$missing が必要です（未指定のため LLM 解放前に中断しました）。")
+            appendLine(hint)
+            append("チャット下部の Diffusion モデル選択 → ⚙️ 設定 からファイルパスを指定するか、Hugging Face モデル検索から同時ダウンロードしてください。")
+        }
+    }
+
+    internal fun buildErrorSummary(exitCode: Int, args: List<String>, logLines: Collection<String>): String {
+        val list = logLines.toList()
+        val criticalRegex = Regex("""(?i)\b(error|required|invalid|failed|cannot|missing|assert|abort)\b""")
+        val critical = list.filter { criticalRegex.containsMatchIn(it) }.takeLast(8)
+        val tail = list.takeLast(8)
+        val body = (critical + tail).distinct().joinToString("\n")
+        return buildString {
+            appendLine("exit=$exitCode")
+            if (critical.isNotEmpty()) {
+                appendLine("原因: ${critical.last().trim().take(260)}")
+            }
+            appendLine("args=${args.joinToString(" ").take(200)}")
+            if (body.isNotBlank()) append(body.takeLast(620))
+        }.trim()
+    }
 }
 
 class DiffusionRunner {
@@ -365,6 +477,14 @@ class DiffusionRunner {
             return@withContext SdGenerationResult(
                 ok = false,
                 error = "libsd_cli.so が見つかりません: ${engine.cliBinary.absolutePath}",
+                durationMs = System.currentTimeMillis() - startMs,
+                modelName = model.name,
+            )
+        }
+        SdParameterSelector.validateStandalonePrerequisites(model, overrides)?.let { preflightError ->
+            return@withContext SdGenerationResult(
+                ok = false,
+                error = preflightError,
                 durationMs = System.currentTimeMillis() - startMs,
                 modelName = model.name,
             )
@@ -455,8 +575,8 @@ class DiffusionRunner {
             redirectErrorStream(true)
             environment()["LD_LIBRARY_PATH"] = libDirs.joinToString(":")
             if (safeFallback) {
-                // Disable Vulkan device discovery on fallback to recover cleanly from driver/shader faults.
-                environment()["GGML_VK_VISIBLE_DEVICES"] = "-1"
+                // Clear GGML_VK_VISIBLE_DEVICES (never "-1", which ggml-vulkan parses as UINT64_MAX!).
+                environment()["GGML_VK_VISIBLE_DEVICES"] = ""
             } else {
                 hardware.extraEnv.forEach { (k, v) -> if (k.isNotBlank() && v.isNotBlank()) environment()[k] = v }
             }
@@ -500,7 +620,7 @@ class DiffusionRunner {
                 cfgScale = resolved.cfgScale,
                 seed = resolved.seed,
                 durationMs = System.currentTimeMillis() - startMs,
-                error = if (ok) null else "exit=$exitCode\nargs=${args.joinToString(" ").take(240)}\n${logTail.joinToString("\n")}".takeLast(900),
+                error = if (ok) null else SdParameterSelector.buildErrorSummary(exitCode, args, logTail),
                 modelName = model.name,
             )
         }.getOrElse { e ->

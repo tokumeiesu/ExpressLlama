@@ -234,6 +234,9 @@ fi
 if [ "$(cat /usr/share/droiddeck/kwin-compositor 2>/dev/null)" = opengl ]; then
   unset LIBGL_ALWAYS_SOFTWARE QT_QUICK_BACKEND
   export KWIN_COMPOSE=O2 MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink LIBGL_KOPPER_DRI2=true
+  if [ "${DD_PLASMA_QUICK_SOFTWARE:-0}" = 1 ]; then
+    export QT_QUICK_BACKEND=software
+  fi
   # On the system PowerVR driver, Firefox's hardware WebRender on zink leaves stale, half-drawn
   # frames; its software renderer draws correctly.
   [ "${DD_STEAM_GL_PRESENT:-}" = 1 ] || [ "${DD_FIREFOX_SOFTWARE_RENDER:-}" = 1 ] && export MOZ_ACCELERATED=0
@@ -271,7 +274,7 @@ KWIN
       kwin_loader_env='export XDG_CONFIG_DIRS="$XDG_RUNTIME_DIR/droiddeck-kwin-vulkan:${XDG_CONFIG_DIRS:-/etc/xdg}"'
       echo "== droiddeck-desktop: KWin uses MaliBridge; desktop applications use PanVK ($VK_DRIVER_FILES)"
     fi
-    printf '#!/bin/sh\n%s\nunset DD_XWAYLAND_PANVK_ROUTE\n%s\nPATH="/usr/local/libexec/droiddeck-kwin:$PATH" GALLIUM_THREAD=0 exec /usr/bin/kwin_wayland "$@"\n' "$xwayland_starts" "$kwin_loader_env" > /run/droiddeck/kwin/kwin_wayland
+    printf '#!/bin/sh\n%s\nunset DD_XWAYLAND_PANVK_ROUTE QT_QUICK_BACKEND\n%s\nPATH="/usr/local/libexec/droiddeck-kwin:$PATH" GALLIUM_THREAD=0 exec /usr/bin/kwin_wayland "$@"\n' "$xwayland_starts" "$kwin_loader_env" > /run/droiddeck/kwin/kwin_wayland
   fi
   chmod 755 /run/droiddeck/kwin/kwin_wayland
   export PATH=/run/droiddeck/kwin:$PATH
@@ -293,6 +296,13 @@ return_gaming=/run/droiddeck/return-gaming
 mkdir -p /run/droiddeck
 rm -f "$return_gaming"
 echo "== droiddeck-desktop: Plasma on $WAYLAND_DISPLAY"
+echo "== diag: KWIN_COMPOSE=${KWIN_COMPOSE:-} QT_QUICK_BACKEND=${QT_QUICK_BACKEND:-} GALLIUM_DRIVER=${GALLIUM_DRIVER:-} KWIN_RENDER_NODES=${KWIN_RENDER_NODES:-} VK_ICD_FILENAMES=${VK_ICD_FILENAMES:-} DD_VK_DRIVER=${DD_VK_DRIVER:-}"
+ls -la /dev/dri 2>&1 | sed 's/^/[dri] /'
+(
+  sleep 12
+  echo "== diag(+12s): active plasma/kwin processes =="
+  ps -eo pid,comm,stat 2>/dev/null | grep -E 'kwin|plasma|dbus|Xwayland' | sed 's/^/[ps] /'
+) &
 as_user=
 if [ "${DD_DESKTOP_USER:-}" = 1 ] && [ -n "${DDNATV_ROOT:-}" ]; then
   as_user=/usr/local/bin/droiddeck-user

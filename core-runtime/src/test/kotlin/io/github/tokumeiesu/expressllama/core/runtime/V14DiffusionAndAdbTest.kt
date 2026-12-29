@@ -53,6 +53,86 @@ class V14DiffusionAndAdbTest {
     }
 
     @Test
+    fun sdPrefersAttnTypeAndAddsCpuBackendOnSafeFallback() {
+        val hw = HardwareProfile(totalRamBytes = 15L * 1024 * 1024 * 1024, cpuCores = 8)
+        val model = SdModelBundle(
+            name = "qwen-image-2.1-step90000-Q4_0",
+            primaryPath = "/sd/qwen-image-2.1-step90000-Q4_0.gguf",
+            isStandaloneDiffusion = true,
+            vaePath = "/sd/qwen_image_2.1_vae_bf16.safetensors",
+            llmPath = "/sd/Qwen3-VL-8B-Instruct-Q4_K_M.gguf",
+            sizeBytes = 4L * 1024 * 1024 * 1024,
+        )
+        val caps = DiffusionCapabilities.parseHelpOutput(
+            helpText = "--attn-type MODE --diffusion-fa --backend NAME --vae-tiling --mmap --offload-to-cpu",
+            backends = setOf("vulkan", "cpu"),
+            hardwareVulkanOk = true,
+        )
+        assertTrue(caps.supportsAttnType)
+        val resolved = SdParameterSelector.resolve(SdGenerationParams(prompt = "kitten"), model, hw)
+        val normalArgs = SdParameterSelector.buildCliArgs(model, resolved, "/out.png", 6, lowRam = true, capabilities = caps, safeFallback = false)
+        assertTrue("--attn-type" in normalArgs)
+        assertTrue("off,diffusion=flash" in normalArgs)
+        assertFalse("--diffusion-fa" in normalArgs)
+        assertTrue("--llm" in normalArgs)
+        assertTrue("--vae" in normalArgs)
+
+        val fallbackArgs = SdParameterSelector.buildCliArgs(model, resolved, "/out.png", 6, lowRam = true, capabilities = caps, safeFallback = true)
+        assertFalse("--attn-type" in fallbackArgs)
+        assertFalse("--diffusion-fa" in fallbackArgs)
+        assertTrue("--backend" in fallbackArgs)
+        assertTrue("cpu" in fallbackArgs)
+    }
+
+    @Test
+    fun sdPreflightCatchesMissingEncoderAndErrorSummaryPreservesReason() {
+        val bare = SdModelBundle(
+            name = "qwen-image-2.1-step90000-Q4_0",
+            primaryPath = "/sd/qwen-image-2.1-step90000-Q4_0.gguf",
+            isStandaloneDiffusion = true,
+        )
+        val err = SdParameterSelector.validateStandalonePrerequisites(bare)
+        assertTrue(err != null && err.contains("Qwen3-VL-8B-Instruct-GGUF") && err.contains("qwen_image_2.1_vae_bf16"))
+        assertNull(SdParameterSelector.validateStandalonePrerequisites(bare, SdModelOverrides(llmPath = "/sd/qwen3vl.gguf")))
+
+        val summary = SdParameterSelector.buildErrorSummary(
+            exitCode = 1,
+            args = listOf("--diffusion-model", "/sd/qwen-image-2.1.gguf"),
+            logLines = listOf(
+                "error: a checkpoint or text encoder path is required",
+                "ggml_vulkan: Found 1 Vulkan devices:",
+                "ggml_vulkan: 0 = Adreno (TM) 830",
+            ) + (1..20).map { "verbose info line $it" },
+        )
+        assertTrue(summary.contains("a checkpoint or text encoder path is required"))
+    }
+
+    @Test
+    fun sdScannerFindsCompanionsInSubdirsAndSharedRootWithoutListingEncoders() {
+        val root = java.nio.file.Files.createTempDirectory("sd-scan-test").toFile()
+        try {
+            val modelDir = java.io.File(root, "chatrlabs__Qwen-Image-2.1").apply { mkdirs() }
+            val vaeDir = java.io.File(root, "vae").apply { mkdirs() }
+            val encDir = java.io.File(root, "text_encoders").apply { mkdirs() }
+            val big = ByteArray(1024)
+            val dit = java.io.File(modelDir, "qwen-image-2.1-step90000-Q4_0.gguf")
+            val vae = java.io.File(vaeDir, "qwen_image_2.1_vae_bf16.safetensors")
+            val llm = java.io.File(encDir, "Qwen3-VL-8B-Instruct-Q4_K_M.gguf")
+            java.io.RandomAccessFile(dit, "rw").use { it.setLength(160L * 1024 * 1024); it.write(big) }
+            java.io.RandomAccessFile(vae, "rw").use { it.setLength(160L * 1024 * 1024); it.write(big) }
+            java.io.RandomAccessFile(llm, "rw").use { it.setLength(160L * 1024 * 1024); it.write(big) }
+
+            val found = SdModelScanner.scan(listOf(root.absolutePath))
+            assertEquals(1, found.size)
+            assertEquals(dit.absolutePath, found[0].primaryPath)
+            assertEquals(vae.absolutePath, found[0].vaePath)
+            assertEquals(llm.absolutePath, found[0].llmPath)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
     fun androidControlParsesHostPortSafely() {
         assertEquals("127.0.0.1" to 37521, AndroidControlBridge.parseHostPort("127.0.0.1:37521"))
         assertNull(AndroidControlBridge.parseHostPort("127.0.0.1"))

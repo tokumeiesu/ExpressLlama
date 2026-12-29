@@ -319,7 +319,7 @@ private object DroidDeckDesktopHost {
             appendLine("--- bootError ---")
             appendLine(it)
         }
-        listOf("desktop.log", "session.log", "wayland.log").forEach { name ->
+        listOf("desktop.log", "desktop-console.log", "session.log", "wayland.log").forEach { name ->
             val tail = readLogTail(File(sharedDir, name), maxLines = 60)
             if (tail.isNotBlank()) {
                 appendLine("--- $name ---")

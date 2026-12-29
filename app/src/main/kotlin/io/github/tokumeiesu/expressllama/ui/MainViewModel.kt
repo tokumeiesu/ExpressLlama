@@ -1929,6 +1929,19 @@ class MainViewModel @Inject constructor(
         val sdModel = sdModelList.firstOrNull { it.primaryPath == preferredPath } ?: sdModelList.firstOrNull()
             ?: return SdGenerationResult(ok = false, error = "${StoragePaths.DEFAULT_SD_MODELS_DIR} に diffusion モデル (.safetensors / .gguf) が見つかりません。")
 
+        val sdOverrides = settings.value.sdModelOverrides[sdModel.primaryPath]
+            ?: io.github.tokumeiesu.expressllama.core.runtime.SdModelOverrides()
+        // Fail fast BEFORE unloading the LLM if a standalone DiT model lacks its required text encoder.
+        io.github.tokumeiesu.expressllama.core.runtime.SdParameterSelector
+            .validateStandalonePrerequisites(sdModel, sdOverrides)
+            ?.let { preflightError ->
+                return SdGenerationResult(
+                    ok = false,
+                    error = preflightError,
+                    modelName = sdModel.name,
+                )
+            }
+
         val savedModel = lastLoadedModel
         val savedEngine = lastLoadedEngine
         val savedConfig = lastLoadedConfig
@@ -1950,8 +1963,6 @@ class MainViewModel @Inject constructor(
 
             // ② Generate image via stable-diffusion.cpp (with automatic safe CPU fallback on failure)
             _agentSwapBanner.value = "diffusion.cpp (${sdModel.name}) で画像生成中…"
-            val sdOverrides = settings.value.sdModelOverrides[sdModel.primaryPath]
-                ?: io.github.tokumeiesu.expressllama.core.runtime.SdModelOverrides()
             diffusionRunner.generate(
                 engine = sdEng,
                 model = sdModel,
@@ -2323,7 +2334,7 @@ class MainViewModel @Inject constructor(
                     val bundles = client.groupDiffusionBundles(repoId, files)
                     val recommended = bundles.firstOrNull { it.primaryFile.sizeBytes <= _hardware.value.usableLlmRamBytes * 0.7 }
                         ?: bundles.firstOrNull()
-                    val plan = recommended?.let { client.resolveDiffusionDownloadPlan(repoId, it, files) }
+                    val plan = recommended?.let { client.resolveDiffusionDownloadPlanWithHub(repoId, it, files) }
                     val defaultUrls = plan?.companions
                         ?.filter { it.selectedByDefault }
                         ?.map { it.file.downloadUrl }
@@ -2385,13 +2396,29 @@ class MainViewModel @Inject constructor(
 
     fun selectExploreDiffusionBundle(bundle: DiffusionModelBundle) {
         val current = _exploreSheet.value ?: return
-        val plan = createHfClient().resolveDiffusionDownloadPlan(current.repoId, bundle, cachedDiffusionFiles)
-        val defaultUrls = plan.companions.filter { it.selectedByDefault }.map { it.file.downloadUrl }.toSet()
+        val localPlan = createHfClient().resolveDiffusionDownloadPlan(current.repoId, bundle, cachedDiffusionFiles)
+        val localDefaults = localPlan.companions.filter { it.selectedByDefault }.map { it.file.downloadUrl }.toSet()
         _exploreSheet.value = current.copy(
             selectedDiffusionBundle = bundle,
-            diffusionPlan = plan,
-            selectedSidecarPaths = defaultUrls,
+            diffusionPlan = localPlan,
+            selectedSidecarPaths = localDefaults,
+            isResolvingSidecars = bundle.isStandalone,
         )
+        if (bundle.isStandalone) {
+            viewModelScope.launch {
+                val resolved = runCatching {
+                    createHfClient().resolveDiffusionDownloadPlanWithHub(current.repoId, bundle, cachedDiffusionFiles)
+                }.getOrDefault(localPlan)
+                _exploreSheet.update { cur ->
+                    if (cur?.repoId != current.repoId || cur.selectedDiffusionBundle != bundle) cur
+                    else cur.copy(
+                        diffusionPlan = resolved,
+                        selectedSidecarPaths = resolved.companions.filter { it.selectedByDefault }.map { it.file.downloadUrl }.toSet(),
+                        isResolvingSidecars = false,
+                    )
+                }
+            }
+        }
     }
 
     fun selectExploreBundle(bundle: QuantBundle) {
@@ -2764,7 +2791,34 @@ class MainViewModel @Inject constructor(
                 appendLine("--- Recent llama-server logs ---")
                 logs.forEach { appendLine(it) }
             }
+            val linuxDiag = buildLinuxDiagnosticReport(maxLinesPerFile = 25)
+            if (linuxDiag.isNotBlank()) {
+                appendLine()
+                append(linuxDiag)
+            }
         }
+    }
+
+    fun buildLinuxDiagnosticReport(maxLinesPerFile: Int = 80): String {
+        val dir = linuxBridge.sharedLinuxDir()
+        val linux = _linuxStatus.value
+        val files = listOf("desktop.log", "desktop-console.log", "session.log", "wayland.log")
+        return buildString {
+            appendLine("=== ExpressLlama DroidDeck Linux Diagnostics ===")
+            appendLine("proot=${linux.prootReady} wayland=${linux.waylandReady} rootfs=${linux.rootfsInstalled} desktop=${linux.desktopInstalled} ver=${linux.installedVersion ?: "-"}")
+            appendLine("detail=${linux.statusDetail}")
+            appendLine("sharedDir=${dir.absolutePath}")
+            files.forEach { name ->
+                val f = File(dir, name)
+                if (f.isFile && f.length() > 0L) {
+                    val tail = runCatching { f.readLines().takeLast(maxLinesPerFile) }.getOrNull().orEmpty()
+                    if (tail.isNotEmpty()) {
+                        appendLine("--- $name (${f.length()} bytes) ---")
+                        tail.forEach { appendLine(it) }
+                    }
+                }
+            }
+        }.trim()
     }
 
     fun notify(message: String) {
