@@ -500,16 +500,15 @@ data class HardwareProfile(
 
     /**
      * Adaptive usable RAM budget for model + sidecar + KV cache.
-     * On >=14 GiB devices (e.g. 14.8 GB Snapdragon 8 Elite tablets), reserving 4 GiB unnecessarily
-     * capped resident memory at ~10.8 GB; using Mobiinfer-calibrated elastic watermarks (~2.2-2.8 GiB
-     * reserve) lets hot MoE experts and KV cache stay in RAM while leaving headroom above Android lmkd.
+     * On >=14 GiB devices (e.g. 14.8 GB Snapdragon 8 Elite tablets), reserving 3.2 GiB keeps
+     * hot MoE experts and KV cache in RAM while preventing Android lmkd/OOM kills on large models.
      */
     val usableLlmRamBytes: Long
         get() = if (totalRamBytes > 0L) {
             val gib = 1024L * 1024L * 1024L
             val reserve = when {
-                totalRamBytes >= 14L * gib -> (2.2 * gib).toLong()
-                totalRamBytes >= 10L * gib -> (2.5 * gib).toLong()
+                totalRamBytes >= 14L * gib -> (3.2 * gib).toLong()
+                totalRamBytes >= 10L * gib -> (3.0 * gib).toLong()
                 else -> (2.8 * gib).toLong()
             }
             (totalRamBytes - reserve).coerceAtLeast(gib)

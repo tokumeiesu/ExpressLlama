@@ -34,3 +34,9 @@ The distributed **ExpressLlama** application APK is licensed under the **GNU Gen
 - License: **MIT**
 - Pinned commit: `third_party/whisper.env` (automatically tracked at the same cadence as `llama.cpp`)
 - Build script: `scripts/build_embedded_whisper.sh` (compiled directly into `app/src/main/jniLibs/arm64-v8a/libwhisper_cli.so`)
+
+## 6. MobiInfer-Android (Non-Commercial Runtime Optimizations)
+- Upstream: <https://github.com/IPADS-SAI/Mobiinfer-Android>
+- Copyright 2026 Erhu Feng / IPADS-SAI
+- License: **Apache-2.0 + Non-Commercial Additional Terms** (ExpressLlama is distributed strictly for non-commercial personal/research/evaluation use; commercial use requires a separate agreement with the MobiInfer-Android copyright holder).
+- Incorporated runtime techniques: adaptive elastic MoE window/chunk-paging environment controls (`LLAMA_MOE_IO_THREADS`, `LLAMA_MOE_AUTO_WINDOW`, `LLAMA_MOE_DYNAMIC_WINDOW`, `LLAMA_MOE_CHUNK_PAGING`), cumulative speculative `p_min` pruning on lazy MoE models, `q8_0` KV cache policy on long contexts, `--direct-io` / `--no-repack` selection, and conservative RAM overflow budgeting.

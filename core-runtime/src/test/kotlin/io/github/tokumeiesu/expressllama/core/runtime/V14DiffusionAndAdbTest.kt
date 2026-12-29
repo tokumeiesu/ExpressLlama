@@ -133,6 +133,35 @@ class V14DiffusionAndAdbTest {
     }
 
     @Test
+    fun sdAutoAttachFindsDownloadedEncoderAndVaeFromSharedInventory() {
+        val root = java.nio.file.Files.createTempDirectory("sd-inv-test").toFile()
+        val otherDir = java.nio.file.Files.createTempDirectory("sd-llm-dir").toFile()
+        try {
+            val enc = java.io.File(otherDir, "Qwen3-VL-8B-Instruct-Q4_K_M.gguf")
+            val vae = java.io.File(root, "qwen_image_2.1_vae_bf16.safetensors")
+            java.io.RandomAccessFile(enc, "rw").use { it.setLength(20L * 1024 * 1024) }
+            java.io.RandomAccessFile(vae, "rw").use { it.setLength(20L * 1024 * 1024) }
+
+            val inventory = SdModelScanner.listCompanionAssets(listOf(root.absolutePath, otherDir.absolutePath))
+            assertTrue(enc.absolutePath in inventory.textEncoders)
+            assertTrue(vae.absolutePath in inventory.vaes)
+
+            val bare = SdModelBundle(
+                name = "qwen-image-2.1-step90000-Q4_0",
+                primaryPath = java.io.File(root, "qwen-image-2.1-step90000-Q4_0.gguf").absolutePath,
+                isStandaloneDiffusion = true,
+            )
+            val attached = SdParameterSelector.autoAttachDownloadedCompanions(bare, SdModelOverrides(), inventory)
+            assertEquals(enc.absolutePath, attached.llmPath)
+            assertEquals(vae.absolutePath, attached.vaePath)
+            assertNull(SdParameterSelector.validateStandalonePrerequisites(attached, SdModelOverrides()))
+        } finally {
+            root.deleteRecursively()
+            otherDir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun androidControlParsesHostPortSafely() {
         assertEquals("127.0.0.1" to 37521, AndroidControlBridge.parseHostPort("127.0.0.1:37521"))
         assertNull(AndroidControlBridge.parseHostPort("127.0.0.1"))

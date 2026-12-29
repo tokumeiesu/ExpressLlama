@@ -101,6 +101,7 @@ import io.github.tokumeiesu.expressllama.core.runtime.InstalledSdEngine
 import io.github.tokumeiesu.expressllama.core.runtime.InstalledWhisperEngine
 import io.github.tokumeiesu.expressllama.core.runtime.LinuxRuntimeBridge
 import io.github.tokumeiesu.expressllama.core.runtime.LinuxRuntimeStatus
+import io.github.tokumeiesu.expressllama.core.runtime.SdCompanionInventory
 import io.github.tokumeiesu.expressllama.core.runtime.SdEngineLocator
 import io.github.tokumeiesu.expressllama.core.runtime.SdGenerationParams
 import io.github.tokumeiesu.expressllama.core.runtime.SdGenerationResult
@@ -290,6 +291,9 @@ class MainViewModel @Inject constructor(
     private val _sdModels = MutableStateFlow<List<SdModelBundle>>(emptyList())
     val sdModels: StateFlow<List<SdModelBundle>> = _sdModels.asStateFlow()
 
+    private val _sdCompanionInventory = MutableStateFlow(SdCompanionInventory())
+    val sdCompanionInventory: StateFlow<SdCompanionInventory> = _sdCompanionInventory.asStateFlow()
+
     private val _selectedSdModelPath = MutableStateFlow<String?>(null)
     val selectedSdModelPath: StateFlow<String?> = _selectedSdModelPath.asStateFlow()
 
@@ -387,6 +391,9 @@ class MainViewModel @Inject constructor(
             engineCapabilities.collect { refreshActiveFeatures() }
         }
         refreshEnvironmentAndProbe()
+        EngineForegroundService.onAppTaskRemoved = {
+            unloadActiveModel(silent = true)
+        }
         viewModelScope.launch {
             val s = settingsStore.settingsFlow.first()
             UpdateCheckWorker.schedule(context, s.autoCheckUpdates)
@@ -515,6 +522,7 @@ class MainViewModel @Inject constructor(
             ) + settings.value.extraScanDirs
             val scanned = SdModelScanner.scan(dirs.distinct())
             _sdModels.value = scanned
+            _sdCompanionInventory.value = SdModelScanner.listCompanionAssets(dirs.distinct())
             if (_selectedSdModelPath.value == null || scanned.none { it.primaryPath == _selectedSdModelPath.value }) {
                 _selectedSdModelPath.value = scanned.firstOrNull()?.primaryPath
             }
@@ -621,25 +629,38 @@ class MainViewModel @Inject constructor(
         viewModelScope.launch {
             settingsStore.update { it.copy(linuxEnabled = enabled) }
             if (!enabled) {
-                io.github.tokumeiesu.expressllama.ui.screens.DroidDeckDesktopHost.stopGuestAndReleaseRam()
-                _statusMessage.value = "Linux をオフにしてメモリを解放しました"
+                val killed = withContext(Dispatchers.IO) {
+                    var count = 0
+                    io.github.tokumeiesu.expressllama.ui.screens.DroidDeckDesktopHost.stopGuestAndReleaseRam {
+                        count = linuxBridge.killAllGuestProcesses()
+                    }
+                    System.gc()
+                    count
+                }
+                _statusMessage.value = if (killed > 0) {
+                    "Linux をオフにしてプロセス ($killed) を終了・メモリ解放しました"
+                } else {
+                    "Linux をオフにしてメモリを解放しました"
+                }
             } else if (!reason.isNullOrBlank()) {
                 _statusMessage.value = "$reason のため Linux を自動で ON にしました"
             }
         }
     }
 
-    fun unloadActiveModel() {
+    fun unloadActiveModel(silent: Boolean = false) {
         val modelName = lastLoadedModel?.displayName
             ?: _models.value.firstOrNull { it.id == settings.value.activeModelId }?.displayName
         stopServer()
         lastLoadedModel = null
         lastLoadedEngine = null
         lastLoadedConfig = null
-        _statusMessage.value = if (modelName != null) {
-            "モデルをアンロードしました: $modelName"
-        } else {
-            "モデルをアンロードしました"
+        if (!silent) {
+            _statusMessage.value = if (modelName != null) {
+                "モデルをアンロードしました: $modelName"
+            } else {
+                "モデルをアンロードしました"
+            }
         }
     }
 
@@ -1029,6 +1050,11 @@ class MainViewModel @Inject constructor(
         if (model.hasMissingShards) {
             _statusMessage.value = "分割 GGUF が不足しています (${model.shardPaths.size}/${model.expectedShardCount})。全シャードを同じフォルダへ配置してください。"
             return false
+        }
+        // Always unload any currently running/starting model before loading another one to prevent OOM.
+        if (serverState.value !is ServerState.Stopped) {
+            unloadActiveModel(silent = true)
+            kotlinx.coroutines.delay(350L)
         }
         val freed = cleanupCachesBeforeModelLoad()
         if (freed >= 1024L * 1024L) {
@@ -1802,8 +1828,11 @@ class MainViewModel @Inject constructor(
     }
 
     private fun buildAgentSystemPrompt(activeModel: ModelAsset?): String = buildString {
-        appendLine(settings.value.systemPrompt)
-        appendLine()
+        val customSys = settings.value.systemPrompt.trim()
+        if (customSys.isNotEmpty()) {
+            appendLine(customSys)
+            appendLine()
+        }
         appendLine("【エージェント実行環境】")
         appendLine("- 権限モード: ${settings.value.agentPermissionMode.displayLabel}")
         appendLine("- ワークスペース: ${workspaceDir.absolutePath}")
@@ -1983,14 +2012,17 @@ class MainViewModel @Inject constructor(
 
         val sdOverrides = settings.value.sdModelOverrides[sdModel.primaryPath]
             ?: io.github.tokumeiesu.expressllama.core.runtime.SdModelOverrides()
+        val sdInventory = SdModelScanner.listCompanionAssets(dirs.distinct()).also { _sdCompanionInventory.value = it }
+        val effectiveSdModel = io.github.tokumeiesu.expressllama.core.runtime.SdParameterSelector
+            .autoAttachDownloadedCompanions(sdModel, sdOverrides, sdInventory)
         // Fail fast BEFORE unloading the LLM if a standalone DiT model lacks its required text encoder.
         io.github.tokumeiesu.expressllama.core.runtime.SdParameterSelector
-            .validateStandalonePrerequisites(sdModel, sdOverrides)
+            .validateStandalonePrerequisites(effectiveSdModel, sdOverrides)
             ?.let { preflightError ->
                 return SdGenerationResult(
                     ok = false,
                     error = preflightError,
-                    modelName = sdModel.name,
+                    modelName = effectiveSdModel.name,
                 )
             }
 
@@ -2014,10 +2046,10 @@ class MainViewModel @Inject constructor(
             }
 
             // ② Generate image via stable-diffusion.cpp (with automatic safe CPU fallback on failure)
-            _agentSwapBanner.value = "diffusion.cpp (${sdModel.name}) で画像生成中…"
+            _agentSwapBanner.value = "diffusion.cpp (${effectiveSdModel.name}) で画像生成中…"
             diffusionRunner.generate(
                 engine = sdEng,
-                model = sdModel,
+                model = effectiveSdModel,
                 rawParams = params,
                 hardware = _hardware.value,
                 outputDir = generatedImagesDir,
@@ -2259,6 +2291,9 @@ class MainViewModel @Inject constructor(
         viewModelScope.launch {
             settingsStore.update { it.copy(failureHistory = emptyList(), speedHistory = emptyList()) }
             refreshEnvironmentAndProbe()
+        EngineForegroundService.onAppTaskRemoved = {
+            unloadActiveModel(silent = true)
+        }
             _models.value.firstOrNull { it.id == settings.value.activeModelId }?.let { loadModel(it) }
             _statusMessage.value = "最速バックエンドと最新 llama.cpp / diffusion.cpp 最適化を再検出しています…"
         }
@@ -2713,6 +2748,9 @@ class MainViewModel @Inject constructor(
         val grantedNow = hasAllFilesAccess()
         _allFilesAccessGranted.value = grantedNow
         refreshEnvironmentAndProbe()
+        EngineForegroundService.onAppTaskRemoved = {
+            unloadActiveModel(silent = true)
+        }
         scanModels()
         refreshSdModels()
         refreshModelDirObserver(settings.value.modelsDir)

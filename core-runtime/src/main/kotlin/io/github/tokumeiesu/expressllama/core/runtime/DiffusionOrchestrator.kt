@@ -76,6 +76,13 @@ data class InstalledSdEngine(
     val isEmbedded: Boolean = true,
 )
 
+data class SdCompanionInventory(
+    val vaes: List<String> = emptyList(),
+    val textEncoders: List<String> = emptyList(),
+    val clipLs: List<String> = emptyList(),
+    val t5xxls: List<String> = emptyList(),
+)
+
 data class SdModelBundle(
     val name: String,
     val primaryPath: String,
@@ -214,6 +221,43 @@ object SdModelScanner {
             addDir(grandParent, recursive = true)
         }
         return seen.values.toList()
+    }
+
+    fun listCompanionAssets(dirs: List<String>): SdCompanionInventory {
+        val seen = linkedMapOf<String, File>()
+        for (dirPath in dirs) {
+            val dir = File(dirPath)
+            if (!dir.isDirectory) continue
+            dir.walkTopDown().maxDepth(4).forEach { f ->
+                if (!f.isFile) return@forEach
+                val lower = f.name.lowercase()
+                val extOk = lower.endsWith(".safetensors") || lower.endsWith(".gguf") ||
+                    lower.endsWith(".ckpt") || lower.endsWith(".sft")
+                if (!extOk || f.length() < 16L * 1024 * 1024) return@forEach
+                val key = runCatching { f.canonicalPath }.getOrDefault(f.absolutePath)
+                seen.putIfAbsent(key, f)
+            }
+        }
+        val files = seen.values.sortedBy { it.name.lowercase() }
+        val vaes = files.filter {
+            val l = it.name.lowercase(); val p = it.parentFile?.name?.lowercase().orEmpty()
+            l.contains("vae") || l == "ae.safetensors" || l == "ae.sft" || p == "vae"
+        }.map { it.absolutePath }
+        val clipLs = files.filter { it.name.lowercase().contains("clip_l") }.map { it.absolutePath }
+        val t5xxls = files.filter {
+            val l = it.name.lowercase()
+            l.contains("t5xxl") || l.contains("umt5")
+        }.map { it.absolutePath }
+        val textEncoders = files.filter {
+            val l = it.name.lowercase(); val p = it.parentFile?.name?.lowercase().orEmpty()
+            !l.contains("qwen-image") && !l.contains("qwen_image") && !l.contains("mmproj") &&
+                (l.contains("qwen3vl") || l.contains("qwen3-vl") || l.contains("qwen3.5") ||
+                    l.contains("qwen2.5-vl") || l.contains("qwen_2.5_vl") || l.contains("qwen2_5_vl") ||
+                    l.contains("text_encoder") || p.contains("text_encoder") ||
+                    l.contains("t5xxl") || l.contains("umt5") ||
+                    (l.endsWith(".gguf") && (l.contains("qwen") || l.contains("gemma") || l.contains("llama"))))
+        }.map { it.absolutePath }
+        return SdCompanionInventory(vaes = vaes, textEncoders = textEncoders, clipLs = clipLs, t5xxls = t5xxls)
     }
 
     fun scan(dirs: List<String>): List<SdModelBundle> {
@@ -378,6 +422,46 @@ object SdParameterSelector {
         if (wantMmap && capabilities.supportsMmap) add("--mmap")
         if (wantOffload && capabilities.supportsOffloadToCpu) add("--offload-to-cpu")
         add("-o"); add(outputPath)
+    }
+
+    /**
+     * Automatically attaches the best matching downloaded text encoder / VAE when a standalone
+     * DiT model is missing one (searching across all shared model/sd directories).
+     */
+    fun autoAttachDownloadedCompanions(
+        model: SdModelBundle,
+        overrides: SdModelOverrides,
+        inventory: SdCompanionInventory,
+    ): SdModelBundle {
+        val eff = applyCompanionOverrides(model, overrides)
+        if (!eff.isStandaloneDiffusion) return eff
+        val lower = eff.name.lowercase()
+        val pickedVae = eff.vaePath ?: when {
+            lower.contains("qwen-image-2.1") || lower.contains("qwen_image_2.1") ->
+                inventory.vaes.firstOrNull { it.contains("2.1", ignoreCase = true) && it.contains("qwen", ignoreCase = true) }
+            lower.contains("qwen") ->
+                inventory.vaes.firstOrNull { it.contains("qwen", ignoreCase = true) }
+            else -> null
+        } ?: inventory.vaes.firstOrNull()
+        val pickedLlm = eff.llmPath ?: when {
+            lower.contains("qwen-image-2.1") || lower.contains("qwen_image_2.1") ->
+                inventory.textEncoders.firstOrNull {
+                    val n = it.lowercase()
+                    n.contains("qwen3vl") || n.contains("qwen3-vl") || n.contains("qwen3.5")
+                } ?: inventory.textEncoders.firstOrNull { it.contains("qwen", ignoreCase = true) }
+            lower.contains("qwen") ->
+                inventory.textEncoders.firstOrNull {
+                    val n = it.lowercase()
+                    n.contains("qwen2.5-vl") || n.contains("qwen_2.5_vl") || n.contains("qwen")
+                }
+            else -> null
+        } ?: if (eff.clipLPath == null && eff.t5xxlPath == null) inventory.textEncoders.firstOrNull() else null
+        return eff.copy(
+            vaePath = pickedVae,
+            llmPath = pickedLlm,
+            clipLPath = eff.clipLPath ?: if (lower.contains("flux") || lower.contains("sd3")) inventory.clipLs.firstOrNull() else null,
+            t5xxlPath = eff.t5xxlPath ?: if (lower.contains("flux") || lower.contains("sd3")) inventory.t5xxls.firstOrNull() else null,
+        )
     }
 
     /** Returns a clear preflight error when a standalone DiT model lacks its required text encoder. */

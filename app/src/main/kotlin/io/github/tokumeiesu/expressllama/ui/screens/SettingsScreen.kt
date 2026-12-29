@@ -99,8 +99,6 @@ fun SettingsScreen(
     val activeModelLazyBytes = models.firstOrNull { it.id == settings.activeModelId }?.lazyDiskBytes ?: 0L
     @Suppress("DEPRECATION")
     val clipboard = LocalClipboardManager.current
-    var modelsDirInput by remember(settings.modelsDir) { mutableStateOf(settings.modelsDir) }
-    var extraDirInput by remember { mutableStateOf("") }
     var githubRepoInput by remember(settings.githubRepo) { mutableStateOf(settings.githubRepo) }
     var hfTokenInput by remember(settings.hfToken) { mutableStateOf(settings.hfToken) }
     val extraScanDirPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
@@ -129,7 +127,7 @@ fun SettingsScreen(
                         Text(
                             if (systemMetrics.ramTotalBytes > 0L) {
                                 "${formatBytes(systemMetrics.ramUsedBytes)} / ${formatBytes(systemMetrics.ramTotalBytes)} (${systemMetrics.ramPercent}%)"
-                            } else "計測中…",
+                            } else strings["monitor.measuring"],
                             style = MaterialTheme.typography.labelMedium,
                         )
                     }
@@ -149,7 +147,7 @@ fun SettingsScreen(
                     }
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                         Text("CPU" + if (systemMetrics.cpuSource.isNotBlank()) " (${systemMetrics.cpuSource})" else "", style = MaterialTheme.typography.labelLarge)
-                        Text(systemMetrics.cpuPercent?.let { "$it%" } ?: "取得不可", style = MaterialTheme.typography.labelMedium)
+                        Text(systemMetrics.cpuPercent?.let { "$it%" } ?: strings["monitor.unavailable"], style = MaterialTheme.typography.labelMedium)
                     }
                     LinearProgressIndicator(progress = { (systemMetrics.cpuPercent ?: 0) / 100f }, modifier = Modifier.fillMaxWidth())
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -159,7 +157,7 @@ fun SettingsScreen(
                         )
                         Text(
                             buildString {
-                                append(systemMetrics.gpuPercent?.let { "$it%" } ?: if (systemMetrics.gpuClockMhz != null) "動作中" else "取得不可")
+                                append(systemMetrics.gpuPercent?.let { "$it%" } ?: if (systemMetrics.gpuClockMhz != null) strings["monitor.running"] else strings["monitor.unavailable"])
                                 systemMetrics.gpuClockMhz?.let { append(" · $it MHz") }
                             },
                             style = MaterialTheme.typography.labelMedium,
@@ -168,7 +166,7 @@ fun SettingsScreen(
                     LinearProgressIndicator(progress = { (systemMetrics.gpuPercent ?: 0) / 100f }, modifier = Modifier.fillMaxWidth())
                     systemMetrics.temperatureCelsius?.let { temp ->
                         Text(
-                            "温度: ${"%.1f".format(Locale.US, temp)} °C",
+                            strings.format("settings.temp_label", "%.1f".format(Locale.US, temp)),
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -181,15 +179,15 @@ fun SettingsScreen(
         item {
             ElevatedCard(shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("エンジンと更新（GitHub Releases）", style = MaterialTheme.typography.titleMedium)
+                    Text(strings["settings.engine_section"], style = MaterialTheme.typography.titleMedium)
                     Text(
-                        "本体: v${BuildConfig.VERSION_NAME} / 端末: ${hardware.socModel} (${hardware.gpuName}) · RAM ${formatBytes(hardware.totalRamBytes)}",
+                        strings.format("settings.engine_summary", BuildConfig.VERSION_NAME, hardware.socModel, hardware.gpuName, formatBytes(hardware.totalRamBytes)),
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Text(
                         buildString {
-                            append("検出: ")
+                            append(strings["settings.detected"])
                             if (hardware.hexagonProbeOk) append("Hexagon ${hardware.htpArch ?: "NPU"} ")
                             if (hardware.openClProbeOk) append("OpenCL ")
                             if (hardware.vulkanProbeOk) append("Vulkan ")
@@ -200,7 +198,7 @@ fun SettingsScreen(
                     )
                     if (hardware.isSnapdragon && !hardware.hexagonProbeOk && installedEngines.isNotEmpty()) {
                         Text(
-                            "Hexagon NPU が検出されませんでした。端末の FastRPC / 権限状況は下の「診断レポートをコピー」から確認できます。",
+                            strings["settings.hexagon_missing"],
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.tertiary,
                         )
@@ -209,11 +207,11 @@ fun SettingsScreen(
                         onClick = { viewModel.reoptimizeSpeed() },
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Text("最速バックエンド・最新 llama.cpp と diffusion.cpp 最適化を再検出")
+                        Text(strings["settings.reoptimize"])
                     }
                     if (settings.speedHistory.isNotEmpty()) {
                         Text(
-                            "実測速度履歴: " + settings.speedHistory.takeLast(4).joinToString(" / ") {
+                            strings["settings.speed_history"] + settings.speedHistory.takeLast(4).joinToString(" / ") {
                                 "${it.backend.name}: ${"%.1f".format(it.tokensPerSecond)} tok/s"
                             },
                             style = MaterialTheme.typography.labelSmall,
@@ -223,25 +221,34 @@ fun SettingsScreen(
                     if (engineCapabilities.isProbed) {
                         val memCaps = buildList {
                             if (engineCapabilities.supportsFit) add("--fit")
-                            if (engineCapabilities.supportsLazyMode) add("UFS遅延")
-                            if (engineCapabilities.supportsMoeCacheFit) add("MoEキャッシュ")
+                            if (engineCapabilities.supportsLazyMode) add("UFS lazy")
+                            if (engineCapabilities.supportsMoeCacheFit) add("MoE cache")
                         }.joinToString(" / ")
                         Text(
-                            "llama.cpp 検出機能: ${engineCapabilities.displaySummary()}${if (memCaps.isNotBlank()) " · $memCaps" else ""} (${engineCapabilities.supportedFlags.size} flags)",
+                            strings.format(
+                                "settings.llama_caps",
+                                engineCapabilities.displaySummary() + if (memCaps.isNotBlank()) " · $memCaps" else "",
+                                engineCapabilities.supportedFlags.size,
+                            ),
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                     if (sdEngine != null) {
                         Text(
-                            "diffusion.cpp 検出機能: ${diffusionCapabilities.displaySummary()} (${sdEngine.versionTag} / ${diffusionCapabilities.supportedFlags.size} flags)",
+                            strings.format("settings.sd_caps", diffusionCapabilities.displaySummary(), sdEngine.versionTag, diffusionCapabilities.supportedFlags.size),
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
+                    Text(
+                        strings["settings.mobiinfer_note"],
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.secondary,
+                    )
                     if (installedEngines.isEmpty()) {
                         Text(
-                            "エンジン Plugin APK がまだ未インストールです。下の「更新を確認」から導入してください。",
+                            strings["settings.no_engine"],
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.tertiary,
                         )
@@ -254,33 +261,33 @@ fun SettingsScreen(
                                     modifier = Modifier.weight(1f),
                                 )
                                 OutlinedButton(onClick = { viewModel.rollbackEnginePlugin(eng.variant) }) {
-                                    Text("Plugin削除")
+                                    Text(strings["settings.remove_plugin"])
                                 }
                             }
                         }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(onClick = { viewModel.checkForUpdates(silent = false) }, modifier = Modifier.weight(1f)) {
-                            Text("更新を確認")
+                            Text(strings["settings.check_updates"])
                         }
                         if (updates.isNotEmpty()) {
                             Button(onClick = { viewModel.startUpdate(updates.first()) }, modifier = Modifier.weight(1f)) {
-                                Text("${updates.first().versionName} を更新")
+                                Text("${updates.first().versionName} ${strings["update.now"]}")
                             }
                         }
                     }
                     OutlinedButton(onClick = { viewModel.refreshSidecarIndexFromGitHub() }, modifier = Modifier.fillMaxWidth()) {
-                        Text("エンジン機能定義・索引を最新化")
+                        Text(strings["settings.refresh_index"])
                     }
                     OutlinedTextField(
                         value = githubRepoInput,
                         onValueChange = { githubRepoInput = it },
-                        label = { Text("GitHub リポジトリ (owner/repo)") },
+                        label = { Text(strings["settings.github_repo"]) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
                     OutlinedButton(onClick = { viewModel.updateSettings { it.copy(githubRepo = githubRepoInput.trim()) } }) {
-                        Text("リポジトリ設定を保存")
+                        Text(strings["settings.save_repo"])
                     }
                 }
             }
@@ -290,77 +297,69 @@ fun SettingsScreen(
         item {
             ElevatedCard(shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("モデル保存先（共有フォルダ）", style = MaterialTheme.typography.titleMedium)
+                    Text(strings["settings.storage_section"], style = MaterialTheme.typography.titleMedium)
                     Text(
-                        "root 不要でファイラ・Termux・他アプリからもアクセスできる場所に保存します。",
+                        strings["settings.storage_desc"],
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     if (!viewModel.hasAllFilesAccess()) {
                         Button(onClick = { ctx.startActivity(viewModel.createAllFilesAccessIntent()) }) {
-                            Text("すべてのファイルへのアクセスを許可")
+                            Text(strings["settings.grant_all_files"])
                         }
                     }
-                    OutlinedTextField(
-                        value = modelsDirInput,
-                        onValueChange = { modelsDirInput = it },
-                        label = { Text("保存ディレクトリ") },
-                        singleLine = true,
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainer,
                         modifier = Modifier.fillMaxWidth(),
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                        OutlinedButton(
-                            onClick = { viewModel.updateSettings { it.copy(modelsDir = modelsDirInput.trim()) } },
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Text("保存先を更新")
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(strings["settings.models_dir"], style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(settings.modelsDir, style = MaterialTheme.typography.bodyMedium)
                         }
-                        Button(
-                            onClick = { modelsDirPicker.launch(null) },
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Text("保存先を変更")
-                        }
+                    }
+                    Button(
+                        onClick = { modelsDirPicker.launch(null) },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(strings["common.change_folder"])
                     }
 
-                    if (settings.extraScanDirs.isNotEmpty()) {
-                        Text("追加スキャンフォルダ", style = MaterialTheme.typography.labelLarge)
+                    Text(strings["settings.extra_dirs"], style = MaterialTheme.typography.labelLarge)
+                    if (settings.extraScanDirs.isEmpty()) {
+                        Text(
+                            strings["settings.extra_dirs_empty"],
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    } else {
                         settings.extraScanDirs.forEach { dir ->
-                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                                Text(dir, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
-                                IconButton(onClick = { viewModel.removeExtraScanDir(dir) }) {
-                                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "削除")
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainer,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp),
+                                ) {
+                                    Text(dir, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                                    IconButton(onClick = { viewModel.removeExtraScanDir(dir) }) {
+                                        Icon(Icons.Rounded.DeleteOutline, contentDescription = strings["common.delete"])
+                                    }
                                 }
                             }
                         }
                     }
-                    OutlinedTextField(
-                        value = extraDirInput,
-                        onValueChange = { extraDirInput = it },
-                        label = { Text("追加スキャン先（例: /storage/emulated/0/Models）") },
-                        singleLine = true,
+                    OutlinedButton(
+                        onClick = { extraScanDirPicker.launch(null) },
                         modifier = Modifier.fillMaxWidth(),
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                        OutlinedButton(
-                            onClick = {
-                                viewModel.addExtraScanDir(extraDirInput)
-                                extraDirInput = ""
-                            },
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Text("パスで追加")
-                        }
-                        Button(
-                            onClick = { extraScanDirPicker.launch(null) },
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Text("フォルダを追加")
-                        }
+                    ) {
+                        Text(strings["common.add_folder"])
                     }
 
                     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                        Text("Wi-Fi 接続時のみダウンロード", modifier = Modifier.weight(1f))
+                        Text(strings["settings.wifi_only"], modifier = Modifier.weight(1f))
                         Switch(
                             checked = settings.wifiOnlyDownloads,
                             onCheckedChange = { checked -> viewModel.updateSettings { it.copy(wifiOnlyDownloads = checked) } },
@@ -374,9 +373,9 @@ fun SettingsScreen(
         item {
             ElevatedCard(shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("OpenAI 互換ローカルサーバー", style = MaterialTheme.typography.titleMedium)
+                    Text(strings["settings.server_section"], style = MaterialTheme.typography.titleMedium)
                     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                        Text("LAN 内の他端末から接続を許可", modifier = Modifier.weight(1f))
+                        Text(strings["settings.expose_lan"], modifier = Modifier.weight(1f))
                         Switch(
                             checked = settings.exposeLanApi,
                             onCheckedChange = { checked -> viewModel.updateSettings { it.copy(exposeLanApi = checked) } },
@@ -397,10 +396,10 @@ fun SettingsScreen(
                             IconButton(
                                 onClick = {
                                     clipboard.setText(AnnotatedString(settings.lanApiKey))
-                                    viewModel.notify("API キーをコピーしました")
+                                    viewModel.notify(strings["common.copied"])
                                 },
                             ) {
-                                Icon(Icons.Rounded.ContentCopy, contentDescription = "コピー")
+                                Icon(Icons.Rounded.ContentCopy, contentDescription = strings["common.copy"])
                             }
                         }
                     }
@@ -421,9 +420,9 @@ fun SettingsScreen(
             }
             ElevatedCard(shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("アクセラレーション既定値（任意）", style = MaterialTheme.typography.titleMedium)
+                    Text(strings["settings.accel_section"], style = MaterialTheme.typography.titleMedium)
                     Text(
-                        "通常は「AUTO」のままにすると、端末と導入済みエンジン（${engineCapabilities.displaySummary()}）から最適な構成を自動選択します。",
+                        strings.format("settings.accel_desc", engineCapabilities.displaySummary()),
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -436,7 +435,7 @@ fun SettingsScreen(
                             )
                         }
                     }
-                    Text("投機デコード方式（エンジン検出リスト）", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(strings["settings.spec_list"], style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         dynamicSpecChoices.forEach { (id, label) ->
                             FilterChip(
@@ -454,14 +453,14 @@ fun SettingsScreen(
         item {
             ElevatedCard(shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("内蔵ランタイム（Linux・diffusion.cpp・whisper.cpp）", style = MaterialTheme.typography.titleMedium)
+                    Text(strings["settings.embedded_section"], style = MaterialTheme.typography.titleMedium)
                     Text(
-                        "DroidDeck Linux デスクトップ（GPL-3.0 内蔵）: ${linuxStatus.statusDetail}",
+                        strings.format("settings.linux_runtime", linuxStatus.statusDetail),
                         style = MaterialTheme.typography.labelLarge,
                         color = MaterialTheme.colorScheme.secondary,
                     )
                     Text(
-                        "サイドバーの「Linux」を開くと即座に DroidDeck ハードウェア描画デスクトップが起動します。共有フォルダ: ${StoragePaths.DEFAULT_LINUX_DIR}",
+                        strings.format("settings.linux_desc", StoragePaths.DEFAULT_LINUX_DIR),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -469,35 +468,35 @@ fun SettingsScreen(
                         onClick = { viewModel.refreshDroidDeckDrivers() },
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Text("DroidDeck 最新 GPU ドライバを確認・自動更新")
+                        Text(strings["settings.refresh_drivers"])
                     }
-                    Text("Linux 操作モード（マウス接続は常時自動対応）", style = MaterialTheme.typography.labelMedium)
+                    Text(strings["settings.linux_input_mode"], style = MaterialTheme.typography.labelMedium)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         LinuxInputMode.entries.forEach { mode ->
                             FilterChip(
                                 selected = settings.linuxInputMode == mode,
                                 onClick = { viewModel.setLinuxInputMode(mode) },
-                                label = { Text(mode.label) },
+                                label = { Text(strings["enum.linux_input.${mode.name.lowercase()}"]) },
                             )
                         }
                     }
                     Text(
-                        "diffusion.cpp（MIT 内蔵）: ${sdEngine?.let { "${it.versionTag} · ${diffusionCapabilities.displaySummary()}" } ?: "CI リリース版で自動内蔵"}",
+                        strings.format("settings.sd_runtime", sdEngine?.let { "${it.versionTag} · ${diffusionCapabilities.displaySummary()}" } ?: strings["chat.sd_preparing"]),
                         style = MaterialTheme.typography.labelLarge,
                         color = MaterialTheme.colorScheme.secondary,
                     )
                     Text(
-                        "diffusion.cpp は本体アプリに完全内蔵されており、llama.cpp と同じ更新周期（1日2回）で最新コミットを自動追従します。",
+                        strings["settings.sd_desc"],
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Text(
-                        "whisper.cpp（MIT 内蔵）: ${whisperEngine?.let { "${it.versionTag} · モデル ${whisperModels.size}件" } ?: "CI リリース版で自動内蔵"}",
+                        strings.format("settings.whisper_runtime", whisperEngine?.let { "${it.versionTag} · ${whisperModels.size}" } ?: strings["chat.sd_preparing"]),
                         style = MaterialTheme.typography.labelLarge,
                         color = MaterialTheme.colorScheme.secondary,
                     )
                     Text(
-                        "音声入力モデル保存先: ${StoragePaths.DEFAULT_WHISPER_MODELS_DIR}（初回マイク押下時に ggml-base.bin を自動取得）",
+                        strings.format("settings.whisper_desc", StoragePaths.DEFAULT_WHISPER_MODELS_DIR),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -511,9 +510,9 @@ fun SettingsScreen(
             var mcpUrl by remember { mutableStateOf("") }
             ElevatedCard(shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("MCP サーバー設定", style = MaterialTheme.typography.titleMedium)
+                    Text(strings["settings.mcp_section"], style = MaterialTheme.typography.titleMedium)
                     Text(
-                        "HTTP JSON-RPC 2.0 MCP サーバーを追加すると、エージェントの call_mcp_tool から自動連携できます。",
+                        strings["settings.mcp_desc"],
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -524,12 +523,12 @@ fun SettingsScreen(
                                 Text(s.url, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                             IconButton(onClick = { viewModel.removeMcpServer(s.id) }) {
-                                Icon(Icons.Rounded.DeleteOutline, contentDescription = "削除")
+                                Icon(Icons.Rounded.DeleteOutline, contentDescription = strings["common.delete"])
                             }
                         }
                     }
-                    OutlinedTextField(value = mcpName, onValueChange = { mcpName = it }, label = { Text("サーバー名") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = mcpUrl, onValueChange = { mcpUrl = it }, label = { Text("URL (http/https)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = mcpName, onValueChange = { mcpName = it }, label = { Text(strings["settings.mcp_name"]) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = mcpUrl, onValueChange = { mcpUrl = it }, label = { Text(strings["settings.mcp_url"]) }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     Button(
                         onClick = {
                             if (mcpName.isNotBlank() && mcpUrl.isNotBlank()) {
@@ -538,7 +537,7 @@ fun SettingsScreen(
                             }
                         },
                         modifier = Modifier.fillMaxWidth(),
-                    ) { Text("MCP サーバーを追加") }
+                    ) { Text(strings["settings.mcp_add"]) }
                 }
             }
         }
@@ -558,12 +557,6 @@ fun SettingsScreen(
             var modelMenuExpanded by remember { mutableStateOf(false) }
             val selectedModel = models.firstOrNull { it.id == selectedModelId }
             val perModelOverride = selectedModel?.id?.let { settings.modelOverrides[it] } ?: ModelLaunchOverrides()
-            val sliderMax = viewModel.maxTokensLimitFor(selectedModel).coerceAtLeast(128)
-            val initialMaxTokens = if (selectedModel != null) {
-                (perModelOverride.maxTokens.takeIf { it > 0 } ?: settings.maxTokens).coerceIn(64, sliderMax)
-            } else {
-                settings.maxTokens.coerceIn(64, sliderMax)
-            }
             val initialTemp = if (selectedModel != null) {
                 perModelOverride.temperature ?: settings.temperature
             } else {
@@ -571,19 +564,10 @@ fun SettingsScreen(
             }
 
             var tempSlider by remember(selectedModelId, initialTemp) { mutableFloatStateOf(initialTemp) }
-            var maxTokensSlider by remember(selectedModelId, initialMaxTokens, sliderMax) {
-                mutableFloatStateOf(initialMaxTokens.toFloat())
-            }
-
-            LaunchedEffect(sliderMax) {
-                if (maxTokensSlider > sliderMax.toFloat()) {
-                    maxTokensSlider = sliderMax.toFloat()
-                }
-            }
 
             ElevatedCard(shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("生成パラメータ・モデル別設定", style = MaterialTheme.typography.titleMedium)
+                    Text(strings["settings.gen_section"], style = MaterialTheme.typography.titleMedium)
 
                     Box(modifier = Modifier.fillMaxWidth()) {
                         Surface(
@@ -598,19 +582,19 @@ fun SettingsScreen(
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = if (selectedModel != null) "対象モデル" else "対象範囲",
+                                        text = if (selectedModel != null) strings["settings.target_model"] else strings["settings.target_scope"],
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                     Text(
-                                        text = selectedModel?.displayName ?: "全体既定（モデル未導入）",
+                                        text = selectedModel?.displayName ?: strings["settings.global_default_empty"],
                                         style = MaterialTheme.typography.titleSmall,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                 }
                                 Spacer(Modifier.width(8.dp))
-                                Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = "モデル選択")
+                                Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = strings["chat.model_select"])
                             }
                         }
                         DropdownMenu(
@@ -618,7 +602,7 @@ fun SettingsScreen(
                             onDismissRequest = { modelMenuExpanded = false },
                         ) {
                             DropdownMenuItem(
-                                text = { Text("全体既定（全モデル共通）") },
+                                text = { Text(strings["settings.global_default"]) },
                                 onClick = {
                                     selectedModelId = null
                                     modelMenuExpanded = false
@@ -627,7 +611,7 @@ fun SettingsScreen(
                             models.forEach { m ->
                                 val cap = viewModel.maxTokensLimitFor(m)
                                 DropdownMenuItem(
-                                    text = { Text("${m.displayName} (上限 ${"%,d".format(Locale.US, cap)})") },
+                                    text = { Text("${m.displayName} (${"%,d".format(Locale.US, cap)})") },
                                     onClick = {
                                         selectedModelId = m.id
                                         modelMenuExpanded = false
@@ -638,7 +622,7 @@ fun SettingsScreen(
                     }
 
                     Text(
-                        "最大出力トークン数とコンテキスト上限は、チャット入力欄の「使用量 / 上限」ピルからいつでも一括変更できます。",
+                        strings["settings.max_tokens_moved"],
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -653,7 +637,7 @@ fun SettingsScreen(
                     OutlinedTextField(
                         value = sysPromptInput,
                         onValueChange = { sysPromptInput = it },
-                        label = { Text("システムプロンプト（共通）") },
+                        label = { Text(strings["settings.sys_prompt"]) },
                         minLines = 2,
                         maxLines = 4,
                         modifier = Modifier.fillMaxWidth(),
@@ -668,7 +652,7 @@ fun SettingsScreen(
                                         perModelOverride.copy(temperature = tempSlider),
                                     )
                                     viewModel.updateSettings { it.copy(systemPrompt = sysPromptInput) }
-                                    viewModel.notify("${selectedModel.displayName} の生成設定を保存しました")
+                                    viewModel.notify(strings["common.save"])
                                 } else {
                                     viewModel.updateSettings {
                                         it.copy(
@@ -676,12 +660,12 @@ fun SettingsScreen(
                                             temperature = tempSlider,
                                         )
                                     }
-                                    viewModel.notify("全体既定の生成設定を保存しました")
+                                    viewModel.notify(strings["common.save"])
                                 }
                             },
                             modifier = Modifier.weight(1f),
                         ) {
-                            Text(if (selectedModel != null) "このモデルの設定を保存" else "生成設定を保存")
+                            Text(if (selectedModel != null) strings["settings.save_model_gen"] else strings["settings.save_gen"])
                         }
                         if (selectedModel != null && (perModelOverride.maxTokens > 0 || perModelOverride.temperature != null)) {
                             OutlinedButton(
@@ -690,10 +674,9 @@ fun SettingsScreen(
                                         selectedModel.id,
                                         perModelOverride.copy(maxTokens = 0, temperature = null),
                                     )
-                                    viewModel.notify("全体既定値に戻しました")
                                 },
                             ) {
-                                Text("既定に戻す")
+                                Text(strings["settings.reset_default"])
                             }
                         }
                     }
@@ -705,9 +688,9 @@ fun SettingsScreen(
         item {
             ElevatedCard(shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("診断・トラブルシューティング", style = MaterialTheme.typography.titleMedium)
+                    Text(strings["settings.diag_section"], style = MaterialTheme.typography.titleMedium)
                     Text(
-                        "記録済みフォールバック履歴: ${settings.failureHistory.size}件（エンジン更新時に自動リセットされます）",
+                        strings.format("settings.diag_count", settings.failureHistory.size),
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -715,27 +698,27 @@ fun SettingsScreen(
                         OutlinedButton(
                             onClick = {
                                 clipboard.setText(AnnotatedString(viewModel.buildDiagnosticReport()))
-                                viewModel.notify("診断レポートをコピーしました（トークン除外済）")
+                                viewModel.notify(strings["common.copied"])
                             },
                             modifier = Modifier.weight(1f),
                         ) {
-                            Text("診断レポートをコピー")
+                            Text(strings["settings.diag_copy"])
                         }
                         OutlinedButton(
                             onClick = { viewModel.clearFailureHistory() },
                             modifier = Modifier.weight(1f),
                         ) {
-                            Text("履歴リセット")
+                            Text(strings["settings.diag_reset"])
                         }
                     }
                     OutlinedButton(
                         onClick = {
                             clipboard.setText(AnnotatedString(viewModel.buildLinuxDiagnosticReport()))
-                            viewModel.notify("Linux 診断ログをコピーしました")
+                            viewModel.notify(strings["linux.log_copied"])
                         },
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Text("Linux 診断ログをコピー")
+                        Text(strings["settings.linux_diag_copy"])
                     }
                 }
             }
@@ -747,7 +730,7 @@ fun SettingsScreen(
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(strings["settings.android_control"], style = MaterialTheme.typography.titleMedium)
                     Text(
-                        "ワイヤレスデバッグ（ADB）・Shizuku・Root のいずれかを使って AI エージェントが画面取得・タップ・入力・アプリ起動を行えるようにします。",
+                        strings["settings.android_control_desc"],
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -783,7 +766,7 @@ fun SettingsScreen(
                                         )
                                     }
                                 },
-                                label = { Text(ct.label) },
+                                label = { Text(strings["enum.color_theme.${ct.name.lowercase()}"]) },
                             )
                         }
                     }
@@ -796,7 +779,7 @@ fun SettingsScreen(
                             FilterChip(
                                 selected = settings.themeMode == mode,
                                 onClick = { viewModel.updateSettings { it.copy(themeMode = mode) } },
-                                label = { Text(mode.label) },
+                                label = { Text(strings["enum.theme_mode.${mode.name.lowercase()}"]) },
                             )
                         }
                     }
@@ -821,15 +804,15 @@ fun SettingsScreen(
                     OutlinedTextField(
                         value = hfTokenInput,
                         onValueChange = { hfTokenInput = it },
-                        label = { Text("Hugging Face トークン（Gatedモデル用・任意）") },
+                        label = { Text(strings["settings.hf_token"]) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
                     OutlinedButton(onClick = { viewModel.updateSettings { it.copy(hfToken = hfTokenInput.trim()) } }) {
-                        Text("トークンを保存")
+                        Text(strings["settings.save_token"])
                     }
                     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                        Text("バックグラウンドで更新を定期通知", modifier = Modifier.weight(1f))
+                        Text(strings["settings.auto_update_notif"], modifier = Modifier.weight(1f))
                         Switch(
                             checked = settings.autoCheckUpdates,
                             onCheckedChange = { checked -> viewModel.updateSettings { it.copy(autoCheckUpdates = checked) } },

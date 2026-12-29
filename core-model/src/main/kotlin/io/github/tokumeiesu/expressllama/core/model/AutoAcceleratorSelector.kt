@@ -79,14 +79,19 @@ object AutoAcceleratorSelector {
         val deviceArg = buildDeviceArg(backend, model, hardware, overrides)
         val (loadMode, lazyMode) = chooseLoadModes(backend, model, overrides)
         val residentBytes = model.estimatedResidentBytes
+        val heavyOverflow = residentBytes > (hardware.usableLlmRamBytes * 0.85).toLong()
         val fitAuto = backend != BackendType.CPU &&
             engineCapabilities.supportsFit &&
-            (residentBytes > (hardware.usableLlmRamBytes * 0.70).toLong() ||
-                (model.isMoe && residentBytes > (hardware.usableLlmRamBytes * 0.60).toLong()))
-        val contextSize = chooseContextSize(hardware, model, overrides)
+            (residentBytes > (hardware.usableLlmRamBytes * 0.55).toLong() ||
+                (model.isMoe && residentBytes > (hardware.usableLlmRamBytes * 0.45).toLong()))
+        val baseContextSize = chooseContextSize(hardware, model, overrides)
+        val contextSize = if (overrides.contextSize > 0) baseContextSize
+        else if (residentBytes > hardware.usableLlmRamBytes) minOf(baseContextSize, 2048)
+        else if (heavyOverflow) minOf(baseContextSize, 4096)
+        else baseContextSize
         val threads = chooseThreads(hardware, backend)
         val threadsBatch = chooseThreadsBatch(hardware, backend, threads)
-        val (batchSize, ubatchSize) = chooseBatchSizes(hardware, backend)
+        val (batchSize, ubatchSize) = if (heavyOverflow) (256 to 128) else chooseBatchSizes(hardware, backend)
         val flashAttn = if (overrides.flashAttention != "auto") {
             overrides.flashAttention
         } else {
@@ -138,12 +143,12 @@ object AutoAcceleratorSelector {
 
         val fitTargetMiB = if (fitAuto && (backend == BackendType.OPENCL_ADRENO || backend == BackendType.VULKAN)) {
             val osReserveMiB = ((hardware.totalRamBytes - hardware.usableLlmRamBytes) / (1024L * 1024L)).toInt()
-            // OpenCL already subtracts 1 GiB from global_mem_size; use tighter adaptive reserve so
-            // >=14 GiB devices actually utilize RAM instead of idling around ~10.8 GB.
+            // Keep ample headroom for Android OS, Compose UI, KV cache, and compute spikes so large
+            // models overflow gracefully instead of hitting LMK/OOM kills (~14.1G / 14.8G).
             if (backend == BackendType.OPENCL_ADRENO) {
-                (osReserveMiB - 1024).coerceIn(1024, 2048)
+                (osReserveMiB - 512).coerceIn(2048, 3072)
             } else {
-                osReserveMiB.coerceIn(1792, 2816)
+                osReserveMiB.coerceIn(2560, 3584)
             }
         } else {
             null
@@ -541,6 +546,17 @@ object AutoAcceleratorSelector {
         if (backend == BackendType.VULKAN && hardware.vulkanCoopmatDisabled) {
             put("GGML_VK_DISABLE_COOPMAT", "1")
         }
+        // MobiInfer-Android runtime controls (Apache-2.0 non-commercial): harmlessly ignored by stock
+        // llama.cpp while enabling elastic MoE slab window, auto chunk paging, and LMK headroom on
+        // MobiInfer-compatible builds.
+        if (model.isMoe) {
+            put("LLAMA_MOE_IO_THREADS", "4")
+            put("LLAMA_MOE_AUTO_WINDOW", "1")
+            put("LLAMA_MOE_DYNAMIC_WINDOW", "1")
+            if (model.lazyDiskBytes > 0L || model.estimatedResidentBytes > (hardware.usableLlmRamBytes * 0.70).toLong()) {
+                put("LLAMA_MOE_CHUNK_PAGING", "1")
+            }
+        }
     }
 
     private fun buildCompanionArgs(
@@ -706,13 +722,17 @@ object AutoAcceleratorSelector {
         if (deviceArg != null) {
             add("--device"); add(deviceArg)
         }
+        // Avoid mlock pinning when RAM headroom is tight (prevents Android LMK crashes).
+        if (engineCapabilities.supportsFlag("--no-mlock")) {
+            add("--no-mlock")
+        }
         if (fitAuto) {
             add("--fit"); add("on")
             if (fitTargetMiB != null && engineCapabilities.supportsFitTarget) {
                 add("--fit-target"); add(fitTargetMiB.toString())
             }
             if (!explicitContextOverride && engineCapabilities.supportsFitCtx) {
-                add("--fit-ctx"); add(fitCtxSize.toString())
+                add("--fit-ctx"); add(minOf(contextSize, fitCtxSize).toString())
             }
         } else {
             add("-ngl"); add(if (backend == BackendType.CPU) "0" else "99")

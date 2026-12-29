@@ -117,7 +117,7 @@ class LinuxRuntimeBridge(private val context: Context) {
     fun stageDroidDeckOverlay(force: Boolean = false) {
         val root = rootfsDir()
         if (!root.isDirectory) return
-        val stamp = File(root, ".expressllama-overlay-v6")
+        val stamp = File(root, ".expressllama-overlay-v7")
         if (!force && stamp.isFile &&
             File(root, "usr/local/bin/droiddeck-session").isFile &&
             File(root, "usr/local/bin/droiddeck-desktop").isFile
@@ -525,6 +525,64 @@ class LinuxRuntimeBridge(private val context: Context) {
             }.apply { isDaemon = true; start() }
             proc
         }.getOrNull()
+    }
+
+    /**
+     * Aggressively terminates PRoot and any detached KDE Plasma / Wayland / PipeWire / D-Bus
+     * guest processes belonging to this app UID so toggling Linux OFF actually frees RAM.
+     */
+    fun killAllGuestProcesses(): Int {
+        val myPid = android.os.Process.myPid()
+        val matchTokens = listOf(
+            "libproot.so",
+            "droiddeck-session",
+            "droiddeck-desktop",
+            "droiddeck-login1",
+            "droiddeck-pipewire",
+            "droiddeck-pad-defaults",
+            "startplasma-wayland",
+            "plasma_session",
+            "kwin_wayland",
+            "plasmashell",
+            "plasma-welcome",
+            "kded6",
+            "ksmserver",
+            "kglobalacceld",
+            "krunner",
+            "Xwayland",
+            "pipewire",
+            "wireplumber",
+            "dbus-daemon",
+            "/linuxfs",
+        )
+        val targets = mutableListOf<Int>()
+        runCatching {
+            File("/proc").listFiles { f -> f.isDirectory && f.name.all(Char::isDigit) }?.forEach { procDir ->
+                val pid = procDir.name.toIntOrNull() ?: return@forEach
+                if (pid <= 1 || pid == myPid) return@forEach
+                val cmdline = runCatching { File(procDir, "cmdline").readBytes().toString(Charsets.UTF_8) }.getOrDefault("")
+                if (cmdline.isNotEmpty() && matchTokens.any { cmdline.contains(it) }) {
+                    targets += pid
+                }
+            }
+        }
+        targets.forEach { pid -> runCatching { Os.kill(pid, 15) } } // SIGTERM
+        if (targets.isNotEmpty()) {
+            runCatching { Thread.sleep(350L) }
+            targets.forEach { pid -> runCatching { Os.kill(pid, 9) } } // SIGKILL survivors
+        }
+        // Remove stale runtime sockets/shm temp files (preserving keymap.xkb and proot/ dir).
+        runCatching {
+            val rt = guestRuntimeDir()
+            rt.listFiles()?.forEach { child ->
+                when (child.name) {
+                    "keymap.xkb", "wayland-0", "wayland-0.lock", "proot", "drm", "xkb" -> Unit
+                    "shm" -> child.listFiles()?.forEach { runCatching { it.deleteRecursively() } }
+                    else -> runCatching { child.deleteRecursively() }
+                }
+            }
+        }
+        return targets.size
     }
 
     suspend fun runLinuxCommand(

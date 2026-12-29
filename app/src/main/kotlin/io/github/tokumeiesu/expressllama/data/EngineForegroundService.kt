@@ -51,10 +51,19 @@ class EngineForegroundService : Service() {
             .build()
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        runCatching { onAppTaskRemoved?.invoke() }
+        stopSelf()
+        super.onTaskRemoved(rootIntent)
+    }
+
     companion object {
         private const val CHANNEL_ID = "express_llama_engine"
         private const val NOTIFICATION_ID = 1001
         private const val EXTRA_LABEL = "label"
+
+        @Volatile
+        var onAppTaskRemoved: (() -> Unit)? = null
 
         fun start(context: Context, label: String) {
             val intent = Intent(context, EngineForegroundService::class.java).putExtra(EXTRA_LABEL, label)

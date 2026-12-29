@@ -93,6 +93,7 @@ import io.github.tokumeiesu.expressllama.core.model.ModelLaunchOverrides
 import io.github.tokumeiesu.expressllama.core.model.RamFitLevel
 import io.github.tokumeiesu.expressllama.core.model.SidecarKind
 import io.github.tokumeiesu.expressllama.core.model.StoragePaths
+import io.github.tokumeiesu.expressllama.core.runtime.SdCompanionInventory
 import io.github.tokumeiesu.expressllama.core.runtime.SdModelBundle
 import io.github.tokumeiesu.expressllama.data.AppSettings
 import io.github.tokumeiesu.expressllama.data.DownloadStatus
@@ -118,6 +119,7 @@ fun ExploreScreen(
     modelsDir: String,
     localModels: List<ModelAsset>,
     sdModels: List<SdModelBundle>,
+    sdCompanionInventory: SdCompanionInventory = SdCompanionInventory(),
     selectedSdModelPath: String?,
     settings: AppSettings,
     downloads: List<DownloadTaskState>,
@@ -154,7 +156,7 @@ fun ExploreScreen(
                             contentColor = MaterialTheme.colorScheme.onSurface,
                         ),
                     ) {
-                        Icon(Icons.Rounded.Menu, contentDescription = "メニューを開く")
+                        Icon(Icons.Rounded.Menu, contentDescription = strings["nav.open_sidebar"])
                     }
                 }
                 Text(
@@ -212,7 +214,7 @@ fun ExploreScreen(
                         shape = RoundedCornerShape(24.dp),
                         trailingIcon = {
                             IconButton(onClick = { viewModel.searchHuggingFace() }) {
-                                Icon(Icons.Rounded.Search, contentDescription = "検索")
+                                Icon(Icons.Rounded.Search, contentDescription = strings["common.search"])
                             }
                         },
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
@@ -233,7 +235,7 @@ fun ExploreScreen(
                             ) {
                                 Icon(Icons.Rounded.SwapVert, null, Modifier.size(17.dp))
                                 Text(
-                                    "Sort: ${sortOption.label}",
+                                    strings.format("explore.sort_prefix", sortOption.label),
                                     style = MaterialTheme.typography.labelLarge,
                                     maxLines = 1,
                                 )
@@ -270,7 +272,7 @@ fun ExploreScreen(
                         FilterChip(
                             selected = selectedFeatureFilterId == null,
                             onClick = { viewModel.selectHfFeatureFilter(null) },
-                            label = { Text("すべて") },
+                            label = { Text(strings["common.all"]) },
                         )
                         filterChips.forEach { feat ->
                             FilterChip(
@@ -292,10 +294,10 @@ fun ExploreScreen(
             ) {
                 Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                        Text("ダウンロード (${downloads.size})", style = MaterialTheme.typography.labelLarge, modifier = Modifier.weight(1f))
+                        Text(strings.format("explore.downloads_title", downloads.size), style = MaterialTheme.typography.labelLarge, modifier = Modifier.weight(1f))
                         if (downloads.any { it.status == DownloadStatus.COMPLETED || it.status == DownloadStatus.FAILED }) {
                             Text(
-                                "完了分を消去",
+                                strings["common.clear_done"],
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.primary,
                                 modifier = Modifier.clickable { viewModel.clearFinishedDownloads() },
@@ -318,11 +320,11 @@ fun ExploreScreen(
                                     )
                                     Text(
                                         text = when (dl.status) {
-                                            DownloadStatus.QUEUED -> "${dl.label} · 待機中"
+                                            DownloadStatus.QUEUED -> "${dl.label} · ${strings["explore.dl_queued"]}"
                                             DownloadStatus.DOWNLOADING -> "${dl.label} · ${formatBytes(dl.downloadedBytes)} / ${formatBytes(dl.totalBytes)} ($pct%)"
-                                            DownloadStatus.PAUSED -> "${dl.label} · 一時停止 ($pct%)"
-                                            DownloadStatus.COMPLETED -> "${dl.label} · 完了 (${formatBytes(dl.totalBytes)})"
-                                            DownloadStatus.FAILED -> "${dl.label} · エラー: ${dl.error.orEmpty()}"
+                                            DownloadStatus.PAUSED -> "${dl.label} · ${strings["explore.dl_paused"]} ($pct%)"
+                                            DownloadStatus.COMPLETED -> "${dl.label} · ${strings["explore.dl_done"]} (${formatBytes(dl.totalBytes)})"
+                                            DownloadStatus.FAILED -> "${dl.label} · ${strings.format("explore.dl_error", dl.error.orEmpty())}"
                                         },
                                         style = MaterialTheme.typography.labelSmall,
                                         color = if (dl.status == DownloadStatus.FAILED) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
@@ -333,18 +335,18 @@ fun ExploreScreen(
                                 when (dl.status) {
                                     DownloadStatus.DOWNLOADING, DownloadStatus.QUEUED -> {
                                         IconButton(onClick = { viewModel.pauseDownload(dl.id) }, modifier = Modifier.size(30.dp)) {
-                                            Icon(Icons.Rounded.Pause, contentDescription = "一時停止", modifier = Modifier.size(16.dp))
+                                            Icon(Icons.Rounded.Pause, contentDescription = strings["common.pause"], modifier = Modifier.size(16.dp))
                                         }
                                     }
                                     DownloadStatus.PAUSED, DownloadStatus.FAILED -> {
                                         IconButton(onClick = { viewModel.resumeOrRetryDownload(dl.id) }, modifier = Modifier.size(30.dp)) {
-                                            Icon(Icons.Rounded.PlayArrow, contentDescription = "再開", modifier = Modifier.size(16.dp))
+                                            Icon(Icons.Rounded.PlayArrow, contentDescription = strings["common.resume"], modifier = Modifier.size(16.dp))
                                         }
                                     }
                                     DownloadStatus.COMPLETED -> Unit
                                 }
                                 IconButton(onClick = { viewModel.removeDownload(dl.id) }, modifier = Modifier.size(30.dp)) {
-                                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "削除", modifier = Modifier.size(16.dp))
+                                    Icon(Icons.Rounded.DeleteOutline, contentDescription = strings["common.delete"], modifier = Modifier.size(16.dp))
                                 }
                             }
                             if (dl.status == DownloadStatus.DOWNLOADING || dl.status == DownloadStatus.QUEUED || dl.status == DownloadStatus.PAUSED) {
@@ -377,13 +379,13 @@ fun ExploreScreen(
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     Icon(Icons.Rounded.Security, null, tint = MaterialTheme.colorScheme.onErrorContainer, modifier = Modifier.size(18.dp))
                                     Text(
-                                        "すべてのファイルへのアクセスが未許可です",
+                                        strings["explore.all_files_title"],
                                         style = MaterialTheme.typography.titleSmall,
                                         color = MaterialTheme.colorScheme.onErrorContainer,
                                     )
                                 }
                                 Text(
-                                    "アプリの再インストール後は Android の仕様で共有フォルダ（Download/ExpressLlama/models）の読取権限がリセットされます。下のボタンから許可すると、保存済みモデルが即座に一覧表示されます。",
+                                    strings["explore.all_files_desc"],
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onErrorContainer,
                                 )
@@ -391,7 +393,7 @@ fun ExploreScreen(
                                     onClick = { ctx.startActivity(viewModel.createAllFilesAccessIntent()) },
                                     modifier = Modifier.fillMaxWidth(),
                                 ) {
-                                    Text("すべてのファイルへのアクセスを許可")
+                                    Text(strings["settings.grant_all_files"])
                                 }
                             }
                         }
@@ -413,12 +415,12 @@ fun ExploreScreen(
                             viewModel.scanModels()
                             viewModel.refreshSdModels()
                         }) {
-                            Icon(Icons.Rounded.Refresh, contentDescription = "再スキャン")
+                            Icon(Icons.Rounded.Refresh, contentDescription = strings["common.rescan"])
                         }
                     }
                 }
                 item {
-                    Text("LLM モデル (${localModels.size})", style = MaterialTheme.typography.titleMedium)
+                    Text(strings.format("explore.llm_models", localModels.size), style = MaterialTheme.typography.titleMedium)
                 }
                 if (localModels.isEmpty()) {
                     item {
@@ -428,7 +430,7 @@ fun ExploreScreen(
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Text(
-                                "ダウンロード済み LLM モデルはありません。「LLM (GGUF)」タブから追加できます。",
+                                strings["explore.llm_empty"],
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.padding(14.dp),
@@ -450,13 +452,13 @@ fun ExploreScreen(
                                         modifier = Modifier.weight(1f),
                                     )
                                     if (isActive) {
-                                        Icon(Icons.Rounded.Check, contentDescription = "選択中", tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                                        Icon(Icons.Rounded.Check, contentDescription = strings["common.selected"], tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
                                     }
                                 }
                                 Text(
                                     buildString {
                                         append(formatBytes(model.totalSizeBytes))
-                                        if (model.lazyDiskBytes > 0L) append(" (UFS遅延 ${formatBytes(model.lazyDiskBytes)})")
+                                        if (model.lazyDiskBytes > 0L) append(" (${strings.format("chat.lazy_ufs", formatBytes(model.lazyDiskBytes))})")
                                         if (model.quantLabel.isNotBlank()) append(" · ${model.quantLabel}")
                                     },
                                     style = MaterialTheme.typography.labelMedium,
@@ -471,7 +473,7 @@ fun ExploreScreen(
                                 )
                                 if (model.hasMissingShards) {
                                     Text(
-                                        "分割ファイル不足 (${model.shardPaths.size}/${model.expectedShardCount})",
+                                        "${strings["explore.missing_shards"]} (${model.shardPaths.size}/${model.expectedShardCount})",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.error,
                                     )
@@ -480,10 +482,10 @@ fun ExploreScreen(
                                     modifier = Modifier.horizontalScroll(rememberScrollState()),
                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
-                                    if (preview != null) ModelTagChip("自動: ${preview.badgeLabel}")
+                                    if (preview != null) ModelTagChip(strings.format("chat.auto_prefix", preview.badgeLabel))
                                     if (model.isMoe) ModelTagChip("MoE")
-                                    if (model.hasPerLayerEmbeddingsOrEngram) ModelTagChip("UFS遅延")
-                                    if (model.hasEmbeddedMtp) ModelTagChip("同梱MTP")
+                                    if (model.hasPerLayerEmbeddingsOrEngram) ModelTagChip("UFS")
+                                    if (model.hasEmbeddedMtp) ModelTagChip("MTP")
                                     model.sidecars.groupBy { it.kind }.forEach { (kind, list) ->
                                         ModelTagChip(if (list.size > 1) "${kind.name} ×${list.size}" else kind.name)
                                     }
@@ -499,7 +501,7 @@ fun ExploreScreen(
                                     ) {
                                         Icon(Icons.Rounded.PlayArrow, null, Modifier.size(18.dp))
                                         Spacer(Modifier.width(6.dp))
-                                        Text("使う")
+                                        Text(strings["explore.use_model"])
                                     }
                                     OutlinedButton(
                                         onClick = { editingModel = model },
@@ -507,10 +509,10 @@ fun ExploreScreen(
                                     ) {
                                         Icon(Icons.Rounded.Tune, null, Modifier.size(18.dp))
                                         Spacer(Modifier.width(4.dp))
-                                        Text("設定")
+                                        Text(strings["common.settings"])
                                     }
                                     IconButton(onClick = { pendingDeleteLlm = model }) {
-                                        Icon(Icons.Rounded.DeleteOutline, contentDescription = "削除", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        Icon(Icons.Rounded.DeleteOutline, contentDescription = strings["common.delete"], tint = MaterialTheme.colorScheme.onSurfaceVariant)
                                     }
                                 }
                             }
@@ -519,7 +521,7 @@ fun ExploreScreen(
                 }
                 item {
                     Spacer(Modifier.height(6.dp))
-                    Text("Diffusion モデル (${sdModels.size})", style = MaterialTheme.typography.titleMedium)
+                    Text(strings.format("explore.sd_models", sdModels.size), style = MaterialTheme.typography.titleMedium)
                 }
                 if (sdModels.isEmpty()) {
                     item {
@@ -529,7 +531,7 @@ fun ExploreScreen(
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Text(
-                                "ダウンロード済み Diffusion モデルはありません。「Diffusion (画像生成)」タブから追加できます（${StoragePaths.DEFAULT_SD_MODELS_DIR}）。",
+                                strings.format("explore.sd_empty", StoragePaths.DEFAULT_SD_MODELS_DIR),
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.padding(14.dp),
@@ -560,15 +562,15 @@ fun ExploreScreen(
                                 }
                                 Button(onClick = {
                                     viewModel.selectSdModel(sd.primaryPath)
-                                    viewModel.notify("画像生成モデルを選択しました: ${sd.name}")
+                                    viewModel.notify(sd.name)
                                 }) {
-                                    Text(if (isSelected) "選択中" else "選択")
+                                    Text(if (isSelected) strings["common.selected"] else strings["common.select"])
                                 }
                                 IconButton(onClick = { editingSdModel = sd }) {
-                                    Icon(Icons.Rounded.Tune, contentDescription = "設定", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Icon(Icons.Rounded.Tune, contentDescription = strings["common.settings"], tint = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
                                 IconButton(onClick = { pendingDeleteSd = sd }) {
-                                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "削除", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Icon(Icons.Rounded.DeleteOutline, contentDescription = strings["common.delete"], tint = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
                             }
                         }
@@ -627,7 +629,7 @@ fun ExploreScreen(
             onSave = { updated ->
                 viewModel.saveModelOverride(model.id, updated)
                 editingModel = null
-                viewModel.notify("${model.displayName} の詳細オプションを保存しました")
+                viewModel.notify(strings["common.save"])
             },
             onDismiss = { editingModel = null },
         )
@@ -637,14 +639,14 @@ fun ExploreScreen(
         val files = (listOf(model.primaryFilePath) + model.shardPaths + model.sidecars.map { it.filePath }).distinct()
         AlertDialog(
             onDismissRequest = { pendingDeleteLlm = null },
-            title = { Text("LLM モデルを削除しますか？") },
+            title = { Text(strings["explore.delete_llm_title"]) },
             text = {
                 Text(
                     buildString {
-                        appendLine("「${model.displayName}」(${formatBytes(model.totalSizeBytes)}) と以下のファイルが端末から完全に削除されます。この操作は取り消せません。")
+                        appendLine(strings.format("explore.delete_llm_body", model.displayName, formatBytes(model.totalSizeBytes)))
                         appendLine()
                         files.take(6).forEach { appendLine("• ${it.substringAfterLast('/')}") }
-                        if (files.size > 6) appendLine("…ほか ${files.size - 6} 件")
+                        if (files.size > 6) appendLine("…+${files.size - 6}")
                     }.trim(),
                 )
             },
@@ -659,12 +661,12 @@ fun ExploreScreen(
                         contentColor = MaterialTheme.colorScheme.onError,
                     ),
                 ) {
-                    Text("ファイルごと削除")
+                    Text(strings["explore.delete_confirm"])
                 }
             },
             dismissButton = {
                 TextButton(onClick = { pendingDeleteLlm = null }) {
-                    Text("キャンセル")
+                    Text(strings["common.cancel"])
                 }
             },
         )
@@ -674,11 +676,11 @@ fun ExploreScreen(
         val files = listOfNotNull(sd.primaryPath, sd.vaePath, sd.llmPath, sd.clipLPath, sd.t5xxlPath).distinct()
         AlertDialog(
             onDismissRequest = { pendingDeleteSd = null },
-            title = { Text("Diffusion モデルを削除しますか？") },
+            title = { Text(strings["explore.delete_sd_title"]) },
             text = {
                 Text(
                     buildString {
-                        appendLine("「${sd.name}」(${formatBytes(sd.sizeBytes)}) と関連ファイルが端末から完全に削除されます。この操作は取り消せません。")
+                        appendLine(strings.format("explore.delete_sd_body", sd.name, formatBytes(sd.sizeBytes)))
                         appendLine()
                         files.forEach { appendLine("• ${it.substringAfterLast('/')}") }
                     }.trim(),
@@ -695,12 +697,12 @@ fun ExploreScreen(
                         contentColor = MaterialTheme.colorScheme.onError,
                     ),
                 ) {
-                    Text("ファイルごと削除")
+                    Text(strings["explore.delete_confirm"])
                 }
             },
             dismissButton = {
                 TextButton(onClick = { pendingDeleteSd = null }) {
-                    Text("キャンセル")
+                    Text(strings["common.cancel"])
                 }
             },
         )
@@ -723,7 +725,7 @@ fun ExploreScreen(
                 Text(exploreSheet.repoId, style = MaterialTheme.typography.titleLarge)
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    "保存先: ${if (exploreSheet.isDiffusion) StoragePaths.DEFAULT_SD_MODELS_DIR else modelsDir}",
+                    strings.format("explore.dest_prefix", if (exploreSheet.isDiffusion) StoragePaths.DEFAULT_SD_MODELS_DIR else modelsDir),
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
@@ -731,8 +733,8 @@ fun ExploreScreen(
                 )
                 Spacer(Modifier.height(10.dp))
                 PrimaryTabRow(selectedTabIndex = sheetTab) {
-                    Tab(selected = sheetTab == 0, onClick = { sheetTab = 0 }, text = { Text("ファイル") })
-                    Tab(selected = sheetTab == 1, onClick = { sheetTab = 1 }, text = { Text("README") })
+                    Tab(selected = sheetTab == 0, onClick = { sheetTab = 0 }, text = { Text(strings["explore.tab_files"]) })
+                    Tab(selected = sheetTab == 1, onClick = { sheetTab = 1 }, text = { Text(strings["explore.tab_readme"]) })
                 }
                 Spacer(Modifier.height(12.dp))
 
@@ -742,7 +744,7 @@ fun ExploreScreen(
                             LoadingIndicator(modifier = Modifier.size(32.dp))
                         }
                         exploreSheet.readmeMarkdown.isNullOrBlank() -> Text(
-                            "README.md を取得できませんでした。",
+                            strings["explore.readme_failed"],
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -760,15 +762,15 @@ fun ExploreScreen(
                     }
 
                     exploreSheet.error != null -> Text(
-                        "取得エラー: ${exploreSheet.error}",
+                        strings.format("explore.fetch_error", exploreSheet.error.orEmpty()),
                         color = MaterialTheme.colorScheme.error,
                     )
 
                     exploreSheet.isDiffusion -> {
-                        Text("メインモデル / 量子化を選択", style = MaterialTheme.typography.labelLarge)
+                        Text(strings["explore.select_sd_quant"], style = MaterialTheme.typography.labelLarge)
                         Spacer(Modifier.height(6.dp))
                         if (exploreSheet.diffusionBundles.isEmpty()) {
-                            Text("対応ファイルが見つかりませんでした。", style = MaterialTheme.typography.bodyMedium)
+                            Text(strings["explore.no_files"], style = MaterialTheme.typography.bodyMedium)
                         } else {
                             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 exploreSheet.diffusionBundles.forEach { bundle ->
@@ -811,10 +813,10 @@ fun ExploreScreen(
                                 Spacer(Modifier.height(6.dp))
                                 Text(
                                     text = when (fit) {
-                                        RamFitLevel.COMFORTABLE -> "この端末で余裕を持って動作します"
-                                        RamFitLevel.RECOMMENDED -> "この端末で快適〜推奨サイズです"
-                                        RamFitLevel.TIGHT -> "メモリ上限付近です（解像度自動制限あり）"
-                                        RamFitLevel.EXCEEDS -> "この端末のメモリを超える可能性があります"
+                                        RamFitLevel.COMFORTABLE -> strings["explore.fit_comfortable"]
+                                        RamFitLevel.RECOMMENDED -> strings["explore.fit_recommended"]
+                                        RamFitLevel.TIGHT -> strings["explore.fit_tight"]
+                                        RamFitLevel.EXCEEDS -> strings["explore.fit_exceeds"]
                                     },
                                     style = MaterialTheme.typography.labelMedium,
                                     color = if (fit == RamFitLevel.EXCEEDS) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.secondary,
@@ -825,13 +827,13 @@ fun ExploreScreen(
                             HorizontalDivider()
                             Spacer(Modifier.height(10.dp))
 
-                            Text("自動検出された同時ダウンロード・アダプタ", style = MaterialTheme.typography.labelLarge)
+                            Text(strings["explore.companions_title"], style = MaterialTheme.typography.labelLarge)
                             Spacer(Modifier.height(6.dp))
 
                             val dPlan = exploreSheet.diffusionPlan
                             if (dPlan == null || dPlan.companions.isEmpty()) {
                                 Text(
-                                    "追加の VAE・テキストエンコーダ・アダプタは見つかりませんでした。",
+                                    strings["explore.sd_companions_empty"],
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -859,14 +861,14 @@ fun ExploreScreen(
                             ) {
                                 Icon(Icons.Rounded.Download, null, Modifier.size(18.dp))
                                 Spacer(Modifier.width(8.dp))
-                                Text("まとめてダウンロード (${formatBytes(totalBytes)})")
+                                Text(strings.format("explore.download_bundle", formatBytes(totalBytes)))
                             }
                         }
                     }
 
                     exploreSheet.bundles.isEmpty() && exploreSheet.companionOnlyItems.isNotEmpty() -> {
                         Text(
-                            "アダプタ / 追加ファイル単体リポジトリ",
+                            strings["explore.companion_repo"],
                             style = MaterialTheme.typography.labelLarge,
                             color = MaterialTheme.colorScheme.primary,
                         )
@@ -891,17 +893,17 @@ fun ExploreScreen(
                         ) {
                             Icon(Icons.Rounded.Download, null, Modifier.size(18.dp))
                             Spacer(Modifier.width(8.dp))
-                            Text("選択ファイルをダウンロード (${formatBytes(totalBytes)})")
+                            Text(strings.format("explore.download_selected", formatBytes(totalBytes)))
                         }
                     }
 
                     else -> {
-                        Text("量子化 / ファイルを選択（全 ${exploreSheet.bundles.size} 件）", style = MaterialTheme.typography.labelLarge)
+                        Text(strings.format("explore.select_quant", exploreSheet.bundles.size), style = MaterialTheme.typography.labelLarge)
                         Spacer(Modifier.height(6.dp))
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             exploreSheet.bundles.forEach { bundle ->
                                 val selected = exploreSheet.selectedBundle?.primaryFile?.path == bundle.primaryFile.path
-                                val shardSuffix = if (bundle.shardFiles.size > 1) " · ${bundle.shardFiles.size}分割" else ""
+                                val shardSuffix = if (bundle.shardFiles.size > 1) " · ${bundle.shardFiles.size}p" else ""
                                 val fit = hardware.estimateRamFit(bundle.totalSizeBytes)
                                 Surface(
                                     onClick = { viewModel.selectExploreBundle(bundle) },
@@ -924,7 +926,7 @@ fun ExploreScreen(
                                                 color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
                                             )
                                             Text(
-                                                "${formatBytes(bundle.totalSizeBytes)}$shardSuffix · ${if (fit == RamFitLevel.EXCEEDS) "メモリ注意" else if (fit == RamFitLevel.TIGHT) "上限付近" else "動作可能"}",
+                                                "${formatBytes(bundle.totalSizeBytes)}$shardSuffix",
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = if (fit == RamFitLevel.EXCEEDS) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                                             )
@@ -942,10 +944,10 @@ fun ExploreScreen(
                             Spacer(Modifier.height(6.dp))
                             Text(
                                 text = when (fit) {
-                                    RamFitLevel.COMFORTABLE -> "この端末で余裕を持って動作します"
-                                    RamFitLevel.RECOMMENDED -> "この端末で快適〜推奨サイズです"
-                                    RamFitLevel.TIGHT -> "メモリ上限付近です（長文時に注意）"
-                                    RamFitLevel.EXCEEDS -> "この端末のメモリを超える可能性があります"
+                                    RamFitLevel.COMFORTABLE -> strings["explore.fit_comfortable"]
+                                    RamFitLevel.RECOMMENDED -> strings["explore.fit_recommended"]
+                                    RamFitLevel.TIGHT -> strings["explore.fit_tight"]
+                                    RamFitLevel.EXCEEDS -> strings["explore.fit_exceeds"]
                                 },
                                 style = MaterialTheme.typography.labelMedium,
                                 color = if (fit == RamFitLevel.EXCEEDS) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.secondary,
@@ -956,13 +958,13 @@ fun ExploreScreen(
                         HorizontalDivider()
                         Spacer(Modifier.height(10.dp))
 
-                        Text("自動検出された同時ダウンロード・アダプタ", style = MaterialTheme.typography.labelLarge)
+                        Text(strings["explore.companions_title"], style = MaterialTheme.typography.labelLarge)
                         Spacer(Modifier.height(6.dp))
 
                         if (exploreSheet.isResolvingSidecars) {
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                 LoadingIndicator(modifier = Modifier.size(22.dp))
-                                Text("対応ファイル（${engineCapabilities.displaySummary()}）を探索中…", style = MaterialTheme.typography.bodyMedium)
+                                Text(strings.format("explore.resolving_sidecars", engineCapabilities.displaySummary()), style = MaterialTheme.typography.bodyMedium)
                             }
                         } else {
                             val plan = exploreSheet.downloadPlan
@@ -970,12 +972,12 @@ fun ExploreScreen(
                                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 4.dp)) {
                                     Icon(Icons.Rounded.Bolt, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.secondary)
                                     Spacer(Modifier.width(8.dp))
-                                    Text("本体に MTP が同梱されています（追加DL不要）", style = MaterialTheme.typography.bodyMedium)
+                                    Text(strings["explore.mtp_embedded"], style = MaterialTheme.typography.bodyMedium)
                                 }
                             }
                             if (plan != null && plan.sidecars.isEmpty() && !plan.hasEmbeddedMtp) {
                                 Text(
-                                    "追加のサイドカー・アダプタは見つかりませんでした。",
+                                    strings["explore.companions_empty"],
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -1005,7 +1007,7 @@ fun ExploreScreen(
                         ) {
                             Icon(Icons.Rounded.Download, null, Modifier.size(18.dp))
                             Spacer(Modifier.width(8.dp))
-                            Text("まとめてダウンロード (${formatBytes(totalBytes)})")
+                            Text(strings.format("explore.download_bundle", formatBytes(totalBytes)))
                         }
                     }
                 }
@@ -1016,6 +1018,7 @@ fun ExploreScreen(
     editingSdModel?.let { targetSd ->
         DiffusionModelOptionsSheet(
             model = targetSd,
+            companionInventory = sdCompanionInventory,
             initial = settings.sdModelOverrides[targetSd.primaryPath]
                 ?: io.github.tokumeiesu.expressllama.core.runtime.SdModelOverrides(),
             onSave = { ov -> viewModel.saveSdModelOverrides(targetSd.primaryPath, ov) },
@@ -1032,6 +1035,7 @@ private fun CompanionDownloadRow(
     supported: Boolean,
     onToggle: () -> Unit,
 ) {
+    val strings = LocalStrings.current
     val fileName = sc.file.path.substringAfterLast('/')
     val icon = when (sc.kind) {
         SidecarKind.MMPROJ -> Icons.Rounded.Image
@@ -1065,10 +1069,10 @@ private fun CompanionDownloadRow(
                     modifier = Modifier.weight(1f, fill = false),
                 )
                 if (isCrossRepo) {
-                    MiniBadge("別リポ・任意")
+                    MiniBadge(strings["explore.cross_repo"])
                 }
                 if (!supported) {
-                    MiniBadge("エンジン未対応")
+                    MiniBadge(strings["explore.unsupported_flag"])
                 } else if (!sc.cliFlag.isNullOrBlank()) {
                     MiniBadge(sc.cliFlag!!)
                 }

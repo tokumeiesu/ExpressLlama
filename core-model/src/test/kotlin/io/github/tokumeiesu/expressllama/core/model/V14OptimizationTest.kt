@@ -19,9 +19,9 @@ class V14OptimizationTest {
             openClProbeOk = true,
             supportsOpenCl = true,
         )
-        // Must give >12 GiB instead of the old ~10.8 GiB cap!
-        assertTrue(hw.usableLlmRamBytes > 12L * gib)
-        assertTrue(hw.usableLlmRamBytes < 13L * gib)
+        // Tighter OS reserve (3.2 GiB on >=14 GiB) prevents LMK/OOM kills on TB322FC while keeping >11 GiB.
+        assertTrue(hw.usableLlmRamBytes > 11L * gib)
+        assertTrue(hw.usableLlmRamBytes < 12.5 * gib)
     }
 
     @Test
@@ -41,7 +41,7 @@ class V14OptimizationTest {
             displayName = "Qwen4-35B-A3B-IQ2_XXS",
             repoId = "AtomicChat/Qwen4",
             primaryFilePath = "/tmp/qwen4.gguf",
-            totalSizeBytes = 19L * gib,
+            totalSizeBytes = 17L * gib,
             lazyDiskBytes = 10L * gib,
             quantLabel = "IQ2_XXS",
             quantKind = GgufQuantKind.I_QUANT,
@@ -66,9 +66,13 @@ class V14OptimizationTest {
         val fitIdx = cfg.cliArgs.indexOf("--fit-target")
         assertTrue(fitIdx >= 0)
         val targetMiB = cfg.cliArgs[fitIdx + 1].toInt()
-        assertTrue("Expected tighter fit-target <= 2048 MiB, got $targetMiB", targetMiB in 1024..2048)
+        assertTrue("Expected safe OOM-preventing fit-target 2048..3072 MiB, got $targetMiB", targetMiB in 2048..3072)
         assertEquals(0.25f, cfg.draftPMin)
         assertTrue("--direct-io" in cfg.cliArgs)
+        assertEquals("4", cfg.env["LLAMA_MOE_IO_THREADS"])
+        assertEquals("1", cfg.env["LLAMA_MOE_AUTO_WINDOW"])
+        assertEquals("1", cfg.env["LLAMA_MOE_DYNAMIC_WINDOW"])
+        assertEquals("1", cfg.env["LLAMA_MOE_CHUNK_PAGING"])
     }
 
     @Test

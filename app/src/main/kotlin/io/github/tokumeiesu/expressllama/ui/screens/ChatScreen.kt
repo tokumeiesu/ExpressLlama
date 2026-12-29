@@ -137,7 +137,11 @@ import io.github.tokumeiesu.expressllama.core.runtime.InstalledSdEngine
 import io.github.tokumeiesu.expressllama.core.runtime.InstalledWhisperEngine
 import io.github.tokumeiesu.expressllama.core.runtime.LinuxRuntimeStatus
 import io.github.tokumeiesu.expressllama.core.runtime.RuntimeTelemetry
+import io.github.tokumeiesu.expressllama.core.runtime.SdCompanionInventory
 import io.github.tokumeiesu.expressllama.core.runtime.SdModelBundle
+import io.github.tokumeiesu.expressllama.ui.i18n.LocalStrings
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import io.github.tokumeiesu.expressllama.core.runtime.ServerProps
 import io.github.tokumeiesu.expressllama.core.runtime.ServerState
 import io.github.tokumeiesu.expressllama.data.AppSettings
@@ -202,6 +206,7 @@ fun ChatScreen(
     voiceStatusText: String?,
     diffusionCapabilities: DiffusionCapabilities,
     sdModels: List<SdModelBundle>,
+    sdCompanionInventory: SdCompanionInventory = SdCompanionInventory(),
     selectedSdModelPath: String?,
     pendingApproval: AgentPendingApproval?,
     pendingQuestion: AgentUserQuestion?,
@@ -233,6 +238,9 @@ fun ChatScreen(
     var editingModelOptions by remember { mutableStateOf<ModelAsset?>(null) }
     var isListeningVoice by remember { mutableStateOf(false) }
     val ctx = LocalContext.current
+    val strings = LocalStrings.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val focusManager = LocalFocusManager.current
     val speechRecognizer = remember(ctx) {
         if (SpeechRecognizer.isRecognitionAvailable(ctx)) {
             runCatching { SpeechRecognizer.createSpeechRecognizer(ctx) }.getOrNull()
@@ -251,11 +259,11 @@ fun ChatScreen(
             runCatching {
                 val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ja-JP")
-                    putExtra(RecognizerIntent.EXTRA_PROMPT, "話してください…")
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.forLanguageTag(strings.languageCode).toLanguageTag())
+                    putExtra(RecognizerIntent.EXTRA_PROMPT, strings["chat.voice_start"])
                 }
                 voiceIntentLauncher.launch(intent)
-            }.onFailure { viewModel.notify("音声入力が利用できません") }
+            }.onFailure { viewModel.notify(strings["chat.voice_unavailable"]) }
             return
         }
         val baseInput = input
@@ -291,7 +299,7 @@ fun ChatScreen(
             sr.startListening(intent)
         }.onFailure {
             isListeningVoice = false
-            viewModel.notify("音声入力の開始に失敗しました")
+            viewModel.notify(strings["chat.voice_failed"])
         }
     }
     val micPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -304,7 +312,7 @@ fun ChatScreen(
                 startVoiceRecognition()
             }
         } else {
-            viewModel.notify("音声入力にはマイク権限が必要です")
+            viewModel.notify(strings["chat.voice_perm"])
         }
     }
     DisposableEffect(speechRecognizer) {
@@ -377,7 +385,7 @@ fun ChatScreen(
                         contentColor = MaterialTheme.colorScheme.onSurface,
                     ),
                 ) {
-                    Icon(Icons.Rounded.Menu, contentDescription = "サイドバーを開く")
+                    Icon(Icons.Rounded.Menu, contentDescription = strings["nav.open_sidebar"])
                 }
             }
             when (serverState) {
@@ -431,7 +439,7 @@ fun ChatScreen(
                     "RAM ${"%.1f".format(Locale.US, systemMetrics.ramUsedBytes / (1024.0 * 1024.0 * 1024.0))}G"
                 } else null
                 val tpsText = if (isGenerating) (liveTokensPerSecond ?: telemetry.tokensPerSecond)?.let { "${"%.1f".format(Locale.US, it)} tok/s" } else null
-                val summary = listOfNotNull(tpsText, cpuText, gpuText, ramText).joinToString(" · ").ifBlank { "モニター" }
+                val summary = listOfNotNull(tpsText, cpuText, gpuText, ramText).joinToString(" · ").ifBlank { strings["chat.monitor_btn"] }
                 Row(
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -451,7 +459,7 @@ fun ChatScreen(
                 AssistChip(
                     onClick = { showToolsSheet = true },
                     leadingIcon = { Icon(Icons.Rounded.CheckCircle, null, Modifier.size(15.dp)) },
-                    label = { Text("計画 $doneCount/${planSteps.size}") },
+                    label = { Text(strings.format("chat.plan_pill", doneCount, planSteps.size)) },
                 )
             }
         }
@@ -494,7 +502,7 @@ fun ChatScreen(
                         LoadingIndicator(modifier = Modifier.size(26.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "読み込み中 · ${serverState.badgeLabel}",
+                                text = strings.format("chat.loading_model", serverState.badgeLabel),
                                 style = MaterialTheme.typography.labelLarge,
                                 color = MaterialTheme.colorScheme.onSecondaryContainer,
                             )
@@ -535,7 +543,7 @@ fun ChatScreen(
                             )
                         }
                         Text(
-                            text = "タップして詳細ログ・コピーを表示",
+                            text = strings["chat.tap_for_logs"],
                             color = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.72f),
                             style = MaterialTheme.typography.labelSmall,
                         )
@@ -568,13 +576,13 @@ fun ChatScreen(
                     }
                     Spacer(Modifier.height(14.dp))
                     Text(
-                        text = if (models.isEmpty()) "はじめましょう" else "何でも聞いてください",
+                        text = if (models.isEmpty()) strings["chat.empty_start"] else strings["chat.empty_ask"],
                         style = MaterialTheme.typography.headlineSmall,
                     )
                     if (models.isEmpty()) {
                         Spacer(Modifier.height(8.dp))
                         Text(
-                            text = "左上のメニュー →「モデル検索」から Hugging Face のモデルと対応ファイル（${engineCapabilities.displaySummary()}）を取得できます。",
+                            text = strings.format("chat.empty_desc", engineCapabilities.displaySummary()),
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -585,7 +593,7 @@ fun ChatScreen(
                             color = MaterialTheme.colorScheme.primary,
                         ) {
                             Text(
-                                text = "モデルを探す",
+                                text = strings["chat.browse_models"],
                                 color = MaterialTheme.colorScheme.onPrimary,
                                 style = MaterialTheme.typography.labelLarge,
                                 modifier = Modifier.padding(horizontal = 22.dp, vertical = 12.dp),
@@ -617,7 +625,7 @@ fun ChatScreen(
                         onDismissMenu = { actionTargetMsg = null },
                         onCopy = {
                             clipboard.setText(AnnotatedString(msg.text))
-                            viewModel.notify("コピーしました")
+                            viewModel.notify(strings["common.copied"])
                             actionTargetMsg = null
                         },
                         onSelectText = {
@@ -650,7 +658,7 @@ fun ChatScreen(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
             ) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("ツール実行の確認: ${req.displayName}", style = MaterialTheme.typography.titleSmall)
+                    Text(strings.format("chat.approval_title", req.displayName), style = MaterialTheme.typography.titleSmall)
                     Text(
                         req.argumentsPreview,
                         style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
@@ -658,8 +666,8 @@ fun ChatScreen(
                         overflow = TextOverflow.Ellipsis,
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(onClick = { viewModel.denyPendingTool() }, modifier = Modifier.weight(1f)) { Text("拒否") }
-                        Button(onClick = { viewModel.approvePendingTool() }, modifier = Modifier.weight(1f)) { Text("許可して実行") }
+                        OutlinedButton(onClick = { viewModel.denyPendingTool() }, modifier = Modifier.weight(1f)) { Text(strings["chat.deny"]) }
+                        Button(onClick = { viewModel.approvePendingTool() }, modifier = Modifier.weight(1f)) { Text(strings["chat.approve_run"]) }
                     }
                 }
             }
@@ -687,7 +695,7 @@ fun ChatScreen(
                             OutlinedTextField(
                                 value = questionText,
                                 onValueChange = { questionText = it },
-                                placeholder = { Text("自由に回答…") },
+                                placeholder = { Text(strings["chat.ask_placeholder"]) },
                                 singleLine = true,
                                 modifier = Modifier.weight(1f),
                             )
@@ -696,7 +704,7 @@ fun ChatScreen(
                                     viewModel.answerPendingQuestion(questionText.trim())
                                     questionText = ""
                                 }
-                            }) { Text("送信") }
+                            }) { Text(strings["common.send"]) }
                         }
                     }
                 }
@@ -743,7 +751,7 @@ fun ChatScreen(
                 if (pendingAttachment != null) {
                     AssistChip(
                         onClick = { viewModel.clearAttachment() },
-                        label = { Text("画像を添付中") },
+                        label = { Text(strings["chat.attaching_image"]) },
                         leadingIcon = { Icon(Icons.Rounded.Image, null, Modifier.size(16.dp)) },
                         trailingIcon = { Icon(Icons.Rounded.Close, null, Modifier.size(16.dp)) },
                     )
@@ -786,7 +794,7 @@ fun ChatScreen(
                     onValueChange = { input = it },
                     placeholder = {
                         Text(
-                            if (serverState is ServerState.Running) "ExpressLlama に相談…" else "モデルをロードして開始...",
+                            if (serverState is ServerState.Running) strings["chat.placeholder_ready"] else strings["chat.placeholder_idle"],
                             color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f),
                         )
                     },
@@ -821,7 +829,7 @@ fun ChatScreen(
                             modifier = Modifier.size(34.dp),
                         ) {
                             Box(contentAlignment = Alignment.Center) {
-                                Icon(Icons.Rounded.Add, contentDescription = "添付", modifier = Modifier.size(18.dp))
+                                Icon(Icons.Rounded.Add, contentDescription = strings["chat.attach"], modifier = Modifier.size(18.dp))
                             }
                         }
 
@@ -829,7 +837,7 @@ fun ChatScreen(
                         ComposerPill(onClick = { showModelPicker = true }) {
                             Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(dotColor))
                             Text(
-                                text = (activeModel?.displayName ?: "モデルを選択").take(16).let {
+                                text = (activeModel?.displayName ?: strings["chat.model_select"]).take(16).let {
                                     if ((activeModel?.displayName?.length ?: 0) > 16) "$it…" else it
                                 },
                                 style = MaterialTheme.typography.labelMedium,
@@ -848,7 +856,7 @@ fun ChatScreen(
                                 tint = if (sdEngine != null && activeSd != null) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                             Text(
-                                text = (activeSd?.name ?: "Diffusion").take(14).let {
+                                text = (activeSd?.name ?: strings["chat.sd_label"]).take(14).let {
                                     if ((activeSd?.name?.length ?: 0) > 14) "$it…" else it
                                 },
                                 style = MaterialTheme.typography.labelMedium,
@@ -927,7 +935,7 @@ fun ChatScreen(
                             Box(contentAlignment = Alignment.Center) {
                                 Icon(
                                     Icons.Rounded.TravelExplore,
-                                    contentDescription = "Web検索切替",
+                                    contentDescription = strings["chat.web_toggle"],
                                     modifier = Modifier.size(17.dp),
                                     tint = if (settings.webSearchEnabled) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -937,14 +945,14 @@ fun ChatScreen(
                         // 6. [🔌 ツール N] Tools & Skills pill
                         ComposerPill(onClick = { showToolsSheet = true }) {
                             Icon(Icons.Rounded.Extension, null, Modifier.size(14.dp))
-                            Text("ツール $enabledToolCount", style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                            Text(strings.format("chat.tools_pill", enabledToolCount), style = MaterialTheme.typography.labelMedium, maxLines = 1)
                         }
 
                         // 7. [🛡 コンピューター全体・自動] Permission mode pill
                         Box {
                             ComposerPill(onClick = { showPermissionMenu = true }) {
                                 Icon(Icons.Rounded.Security, null, Modifier.size(14.dp), tint = MaterialTheme.colorScheme.primary)
-                                Text(settings.agentPermissionMode.shortLabel, style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                                Text(strings["enum.perm_short.${settings.agentPermissionMode.id}"], style = MaterialTheme.typography.labelMedium, maxLines = 1)
                             }
                             DropdownMenu(
                                 expanded = showPermissionMenu,
@@ -953,7 +961,7 @@ fun ChatScreen(
                                 AgentPermissionMode.entries.forEach { mode ->
                                     val selected = settings.agentPermissionMode == mode
                                     DropdownMenuItem(
-                                        text = { Text(mode.displayLabel, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal) },
+                                        text = { Text(strings["enum.perm.${mode.id}"], fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal) },
                                         trailingIcon = if (selected) {
                                             { Icon(Icons.Rounded.Check, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.primary) }
                                         } else null,
@@ -1005,7 +1013,7 @@ fun ChatScreen(
                             } else {
                                 Icon(
                                     imageVector = if (voiceActive) Icons.Rounded.MicOff else Icons.Rounded.Mic,
-                                    contentDescription = if (voiceActive) "音声入力停止" else "音声入力",
+                                    contentDescription = if (voiceActive) strings["chat.voice_stop"] else strings["chat.voice_start"],
                                     modifier = Modifier.size(18.dp),
                                     tint = if (voiceActive) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -1019,6 +1027,8 @@ fun ChatScreen(
                             if (isGenerating) {
                                 viewModel.stopGeneration()
                             } else {
+                                keyboardController?.hide()
+                                focusManager.clearFocus()
                                 val text = input
                                 input = ""
                                 viewModel.sendMessage(text)
@@ -1033,7 +1043,7 @@ fun ChatScreen(
                         AnimatedContent(targetState = isGenerating, label = "sendStop") { generating ->
                             Icon(
                                 imageVector = if (generating) Icons.Rounded.Stop else Icons.Rounded.ArrowUpward,
-                                contentDescription = if (generating) "停止" else "送信",
+                                contentDescription = if (generating) strings["common.stop"] else strings["common.send"],
                                 modifier = Modifier.size(18.dp),
                             )
                         }
@@ -1088,6 +1098,7 @@ fun ChatScreen(
     editingSdModel?.let { targetSd ->
         DiffusionModelOptionsSheet(
             model = targetSd,
+            companionInventory = sdCompanionInventory,
             initial = settings.sdModelOverrides[targetSd.primaryPath]
                 ?: io.github.tokumeiesu.expressllama.core.runtime.SdModelOverrides(),
             onSave = { ov -> viewModel.saveSdModelOverrides(targetSd.primaryPath, ov) },
@@ -1111,11 +1122,11 @@ fun ChatScreen(
                     .imePadding()
                     .padding(bottom = 28.dp),
             ) {
-                Text("Diffusion モデルを選択", style = MaterialTheme.typography.titleLarge)
+                Text(strings["chat.sd_select"], style = MaterialTheme.typography.titleLarge)
                 Spacer(Modifier.height(12.dp))
                 if (sdModels.isEmpty()) {
                     Text(
-                        "保存済み Diffusion モデルがまだありません。「モデル検索」の Diffusion タブからダウンロードできます（保存先: ${StoragePaths.DEFAULT_SD_MODELS_DIR}）。",
+                        strings.format("chat.sd_none", StoragePaths.DEFAULT_SD_MODELS_DIR),
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -1129,10 +1140,10 @@ fun ChatScreen(
                     ) {
                         Icon(Icons.Rounded.Download, null, Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
-                        Text("モデル検索で Diffusion モデルを探す")
+                        Text(strings["chat.sd_explore"])
                     }
                 } else {
-                    val backendBadge = if (sdEngine != null) diffusionCapabilities.displaySummary() else "内蔵準備中"
+                    val backendBadge = if (sdEngine != null) diffusionCapabilities.displaySummary() else strings["chat.sd_preparing"]
                     sdModels.forEach { m ->
                         val selected = m.primaryPath == selectedSdModelPath
                         ElevatedCard(
@@ -1141,7 +1152,7 @@ fun ChatScreen(
                                 .padding(vertical = 5.dp)
                                 .clickable {
                                     viewModel.selectSdModel(m.primaryPath)
-                                    viewModel.notify("画像生成モデルを選択しました: ${m.name}")
+                                    viewModel.notify(m.name)
                                     showSdModelPicker = false
                                 },
                         ) {
@@ -1166,7 +1177,7 @@ fun ChatScreen(
                                 }
                                 if (selected) Icon(Icons.Rounded.Check, null, tint = MaterialTheme.colorScheme.primary)
                                 IconButton(onClick = { editingSdModel = m }) {
-                                    Icon(Icons.Rounded.Tune, contentDescription = "設定", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Icon(Icons.Rounded.Tune, contentDescription = strings["common.settings"], tint = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
                             }
                         }
@@ -1179,7 +1190,7 @@ fun ChatScreen(
     selectingTextMsg?.let { target ->
         AlertDialog(
             onDismissRequest = { selectingTextMsg = null },
-            title = { Text("テキストを選択") },
+            title = { Text(strings["chat.select_text_title"]) },
             text = {
                 Box(modifier = Modifier.verticalScroll(rememberScrollState())) {
                     SelectionContainer {
@@ -1190,12 +1201,12 @@ fun ChatScreen(
             confirmButton = {
                 TextButton(onClick = {
                     clipboard.setText(AnnotatedString(target.text))
-                    viewModel.notify("全文をコピーしました")
+                    viewModel.notify(strings["common.copied"])
                     selectingTextMsg = null
-                }) { Text("全文コピー") }
+                }) { Text(strings["chat.copy_all"]) }
             },
             dismissButton = {
-                TextButton(onClick = { selectingTextMsg = null }) { Text("閉じる") }
+                TextButton(onClick = { selectingTextMsg = null }) { Text(strings["common.close"]) }
             },
         )
     }
@@ -1203,7 +1214,7 @@ fun ChatScreen(
     editingMsg?.let { target ->
         AlertDialog(
             onDismissRequest = { editingMsg = null },
-            title = { Text("メッセージを編集して再実行") },
+            title = { Text(strings["chat.edit_rerun_title"]) },
             text = {
                 OutlinedTextField(
                     value = editDraft,
@@ -1217,10 +1228,10 @@ fun ChatScreen(
                 Button(onClick = {
                     viewModel.editAndResendMessage(target.id, editDraft)
                     editingMsg = null
-                }) { Text("再実行") }
+                }) { Text(strings["chat.menu_rerun"]) }
             },
             dismissButton = {
-                TextButton(onClick = { editingMsg = null }) { Text("キャンセル") }
+                TextButton(onClick = { editingMsg = null }) { Text(strings["common.cancel"]) }
             },
         )
     }
@@ -1238,7 +1249,7 @@ fun ChatScreen(
                     .padding(bottom = 24.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text("ファイル・スキルを追加", style = MaterialTheme.typography.titleLarge)
+                Text(strings["chat.attach_title"], style = MaterialTheme.typography.titleLarge)
                 Spacer(Modifier.height(4.dp))
                 ElevatedCard(
                     modifier = Modifier.fillMaxWidth().clickable {
@@ -1250,10 +1261,10 @@ fun ChatScreen(
                         Icon(Icons.Rounded.Image, null, tint = MaterialTheme.colorScheme.primary)
                         Spacer(Modifier.width(12.dp))
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("画像を追加", style = MaterialTheme.typography.titleMedium)
+                            Text(strings["chat.attach_image"], style = MaterialTheme.typography.titleMedium)
                             Text(
-                                if (activeModel?.hasMmproj == true) "mmproj 連携済み — 画像を読み取って回答します"
-                                else "Vision 応答には mmproj 同梱モデルが必要です",
+                                if (activeModel?.hasMmproj == true) strings["chat.attach_image_ok"]
+                                else strings["chat.attach_image_no_mmproj"],
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -1270,9 +1281,9 @@ fun ChatScreen(
                         Icon(Icons.Rounded.AttachFile, null, tint = MaterialTheme.colorScheme.primary)
                         Spacer(Modifier.width(12.dp))
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("テキスト・コード・GGUF を追加", style = MaterialTheme.typography.titleMedium)
+                            Text(strings["chat.attach_doc"], style = MaterialTheme.typography.titleMedium)
                             Text(
-                                "テキスト/コードは会話へ添付（最大 256 KB）、.gguf はモデル/LoRA フォルダへ取り込みます",
+                                strings["chat.attach_doc_desc"],
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -1289,9 +1300,9 @@ fun ChatScreen(
                         Icon(Icons.Rounded.Extension, null, tint = MaterialTheme.colorScheme.primary)
                         Spacer(Modifier.width(12.dp))
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("SKILL.md をインポート", style = MaterialTheme.typography.titleMedium)
+                            Text(strings["chat.attach_skill"], style = MaterialTheme.typography.titleMedium)
                             Text(
-                                "エージェント手順書スキルを追加して即座に利用可能にします",
+                                strings["chat.attach_skill_desc"],
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -1318,11 +1329,11 @@ fun ChatScreen(
                     .imePadding()
                     .padding(bottom = 28.dp),
             ) {
-                Text("モデルを選択", style = MaterialTheme.typography.titleLarge)
+                Text(strings["chat.model_select"], style = MaterialTheme.typography.titleLarge)
                 Spacer(Modifier.height(12.dp))
                 if (models.isEmpty()) {
                     Text(
-                        "保存済みモデルがまだありません。「モデル検索」からダウンロードできます。",
+                        strings["chat.model_none"],
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -1348,15 +1359,15 @@ fun ChatScreen(
                                     Text(
                                         buildString {
                                             append(formatBytes(model.totalSizeBytes))
-                                            if (model.lazyDiskBytes > 0L) append(" (UFS遅延 ${formatBytes(model.lazyDiskBytes)})")
-                                            if (preview != null) append(" · 自動: ${preview.badgeLabel}")
+                                            if (model.lazyDiskBytes > 0L) append(" (${strings.format("chat.lazy_ufs", formatBytes(model.lazyDiskBytes))})")
+                                            if (preview != null) append(" · ${strings.format("chat.auto_prefix", preview.badgeLabel)}")
                                         },
                                         style = MaterialTheme.typography.labelMedium,
                                         color = MaterialTheme.colorScheme.secondary,
                                     )
                                 }
                                 IconButton(onClick = { editingModelOptions = model }) {
-                                    Icon(Icons.Rounded.Tune, contentDescription = "モデル設定", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Icon(Icons.Rounded.Tune, contentDescription = strings["chat.model_settings"], tint = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
                                 IconButton(
                                     onClick = { viewModel.unloadActiveModel() },
@@ -1364,7 +1375,7 @@ fun ChatScreen(
                                 ) {
                                     Icon(
                                         Icons.Rounded.PowerSettingsNew,
-                                        contentDescription = "アンロード",
+                                        contentDescription = strings["chat.unload"],
                                         tint = if (isLoaded) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.3f),
                                     )
                                 }
@@ -1384,7 +1395,7 @@ fun ChatScreen(
             onSave = { updated ->
                 viewModel.saveModelOverride(model.id, updated)
                 editingModelOptions = null
-                viewModel.notify("${model.displayName} の詳細オプションを保存しました")
+                viewModel.notify(strings["common.save"])
             },
             onDismiss = { editingModelOptions = null },
         )
@@ -1404,7 +1415,7 @@ fun ChatScreen(
                     .padding(bottom = 28.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Text("起動エラーの詳細", style = MaterialTheme.typography.titleLarge)
+                Text(strings["chat.error_detail_title"], style = MaterialTheme.typography.titleLarge)
                 Text("${serverState.message} (${serverState.failureKind.name})", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.error)
                 serverState.conciseError?.takeIf { it.isNotBlank() }?.let { errLine ->
                     Text(errLine, style = MaterialTheme.typography.bodyMedium)
@@ -1412,13 +1423,13 @@ fun ChatScreen(
                 OutlinedButton(
                     onClick = {
                         clipboard.setText(AnnotatedString(viewModel.buildDiagnosticReport()))
-                        viewModel.notify("診断レポート（ログ含む）をコピーしました")
+                        viewModel.notify(strings["common.copied"])
                     },
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Icon(Icons.Rounded.ContentCopy, null, Modifier.size(18.dp))
                     Spacer(Modifier.width(8.dp))
-                    Text("診断レポートとログをコピー")
+                    Text(strings["chat.copy_diagnostics"])
                 }
                 if (serverState.lastLogs.isNotEmpty()) {
                     Surface(shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.surfaceContainerLow, modifier = Modifier.fillMaxWidth()) {
@@ -1471,10 +1482,12 @@ private fun ChatBubble(
     onToggleReasoning: () -> Unit,
     onLongPress: () -> Unit,
 ) {
+    val strings = LocalStrings.current
     val contentColor = if (msg.isUser) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
-    val timestampLabel = remember(msg.createdAtMs) {
+    val timestampLabel = remember(msg.createdAtMs, strings.languageCode) {
         runCatching {
-            SimpleDateFormat("M月d日, H:mm", Locale.JAPAN).format(Date(msg.createdAtMs))
+            val locale = Locale.forLanguageTag(strings.languageCode)
+            SimpleDateFormat("MMM d, H:mm", locale).format(Date(msg.createdAtMs))
         }.getOrDefault("")
     }
 
@@ -1537,9 +1550,9 @@ private fun ChatBubble(
                             } else ""
                             Text(
                                 text = when {
-                                    msg.isThinkingInProgress -> "思考中…$liveSuffix"
-                                    reasoningExpanded -> "思考を隠す"
-                                    else -> "思考を表示"
+                                    msg.isThinkingInProgress -> strings.format("chat.thinking", liveSuffix)
+                                    reasoningExpanded -> strings["chat.thinking_hide"]
+                                    else -> strings["chat.thinking_show"]
                                 },
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.primary,
@@ -1587,7 +1600,7 @@ private fun ChatBubble(
                         if (bitmap != null) {
                             Image(
                                 bitmap = bitmap,
-                                contentDescription = "生成画像",
+                                contentDescription = strings["chat.generated_image"],
                                 contentScale = ContentScale.FillWidth,
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -1612,7 +1625,7 @@ private fun ChatBubble(
                             LoadingIndicator(modifier = Modifier.size(22.dp))
                             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Text(
-                                    text = if (waitSec >= 2) "プロンプト処理中・応答待機中… (${waitSec}秒)" else "応答を生成中…",
+                                    text = if (waitSec >= 2) strings.format("chat.waiting_response", waitSec) else strings["chat.generating"],
                                     style = MaterialTheme.typography.labelMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -1634,7 +1647,7 @@ private fun ChatBubble(
                     val shownTps = if (msg.isStreaming) liveTokensPerSecond else msg.tokensPerSecond
                     if (shownTps != null) {
                         Spacer(Modifier.height(6.dp))
-                        val accept = if (!msg.isStreaming) msg.draftAcceptancePercent?.let { " · 採用 ${it.toInt()}%" }.orEmpty() else ""
+                        val accept = if (!msg.isStreaming) msg.draftAcceptancePercent?.let { " · ${strings.format("chat.draft_accept", it.toInt())}" }.orEmpty() else ""
                         Text(
                             text = "${"%.1f".format(Locale.US, shownTps)} tok/s$accept",
                             style = MaterialTheme.typography.labelSmall,
@@ -1668,6 +1681,7 @@ private fun MessageContextMenu(
     onEdit: () -> Unit,
     onRerun: () -> Unit,
 ) {
+    val strings = LocalStrings.current
     DropdownMenu(
         expanded = expanded,
         onDismissRequest = onDismiss,
@@ -1684,23 +1698,23 @@ private fun MessageContextMenu(
         }
         DropdownMenuItem(
             leadingIcon = { Icon(Icons.Rounded.ContentCopy, null, Modifier.size(18.dp)) },
-            text = { Text("コピー") },
+            text = { Text(strings["common.copy"]) },
             onClick = onCopy,
         )
         DropdownMenuItem(
             leadingIcon = { Icon(Icons.Rounded.SelectAll, null, Modifier.size(18.dp)) },
-            text = { Text("テキストを選択") },
+            text = { Text(strings["chat.menu_select_text"]) },
             onClick = onSelectText,
         )
         if (isUser) {
             DropdownMenuItem(
                 leadingIcon = { Icon(Icons.Rounded.Edit, null, Modifier.size(18.dp)) },
-                text = { Text("メッセージを編集") },
+                text = { Text(strings["chat.menu_edit"]) },
                 onClick = onEdit,
             )
             DropdownMenuItem(
                 leadingIcon = { Icon(Icons.Rounded.Refresh, null, Modifier.size(18.dp)) },
-                text = { Text("再実行") },
+                text = { Text(strings["chat.menu_rerun"]) },
                 onClick = onRerun,
             )
         }

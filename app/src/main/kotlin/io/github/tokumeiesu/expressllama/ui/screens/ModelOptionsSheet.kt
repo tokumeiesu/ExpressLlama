@@ -60,6 +60,7 @@ import io.github.tokumeiesu.expressllama.core.model.SidecarKind
 import io.github.tokumeiesu.expressllama.core.model.SpeculativeMode
 import io.github.tokumeiesu.expressllama.core.model.StoragePaths
 import io.github.tokumeiesu.expressllama.ui.formatBytes
+import io.github.tokumeiesu.expressllama.ui.i18n.LocalStrings
 import java.util.Locale
 
 /**
@@ -96,6 +97,7 @@ fun ModelOptionsSheet(
         mutableStateMapOf<String, Float>().apply { putAll(existing.sidecarScales) }
     }
     val ctx = LocalContext.current
+    val strings = LocalStrings.current
     val extraFilePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         if (uri != null) {
             val docId = runCatching { DocumentsContract.getDocumentId(uri) }.getOrNull()
@@ -144,7 +146,7 @@ fun ModelOptionsSheet(
                 .imePadding()
                 .padding(bottom = 28.dp),
         ) {
-            Text("モデル詳細オプション", style = MaterialTheme.typography.titleLarge)
+            Text(strings["model.options_title"], style = MaterialTheme.typography.titleLarge)
             Spacer(Modifier.height(2.dp))
             Text(
                 model.displayName,
@@ -155,7 +157,7 @@ fun ModelOptionsSheet(
             )
             Spacer(Modifier.height(4.dp))
             Text(
-                "通常は「自動」のままで最適な NPU / GPU と DFlash2・MTP・Repair LoRA を連携します。",
+                strings["model.options_desc"],
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -163,7 +165,7 @@ fun ModelOptionsSheet(
             Spacer(Modifier.height(14.dp))
             HorizontalDivider()
             Spacer(Modifier.height(10.dp))
-            Text("同梱ファイル・アダプタ連携（ドラフト / mmproj / LoRA）", style = MaterialTheme.typography.labelLarge)
+            Text(strings["model.sidecars_title"], style = MaterialTheme.typography.labelLarge)
             Spacer(Modifier.height(4.dp))
             if (model.sidecars.isNotEmpty()) {
                 model.sidecars.forEach { sc ->
@@ -172,6 +174,8 @@ fun ModelOptionsSheet(
                         checked = sc.filePath in enabledPaths,
                         supported = engineCapabilities.supportsSidecar(sc.kind, sc.cliFlag),
                         scale = scalesMap[sc.filePath] ?: 1.0f,
+                        unsupportedLabel = strings["explore.unsupported_flag"],
+                        scaleLabel = strings.format("model.scale", "%.2f".format(Locale.US, scalesMap[sc.filePath] ?: 1.0f)),
                         onCheckedChange = { on ->
                             enabledPaths = if (on) enabledPaths + sc.filePath else enabledPaths - sc.filePath
                         },
@@ -180,14 +184,14 @@ fun ModelOptionsSheet(
                 }
             } else {
                 Text(
-                    "自動検出された同梱ファイルはありません。下のボタンからファイル名またはディレクトリ単位で追加できます。",
+                    strings["model.sidecars_empty"],
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
             if (extraSidecarPaths.isNotEmpty()) {
                 Spacer(Modifier.height(6.dp))
-                Text("追加ファイル指定", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.secondary)
+                Text(strings["model.extra_files"], style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.secondary)
                 extraSidecarPaths.forEach { p ->
                     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                         Text(
@@ -198,14 +202,14 @@ fun ModelOptionsSheet(
                             modifier = Modifier.weight(1f),
                         )
                         IconButton(onClick = { extraSidecarPaths = extraSidecarPaths - p; enabledPaths = enabledPaths - p }, modifier = Modifier.size(30.dp)) {
-                            Icon(Icons.Rounded.DeleteOutline, contentDescription = "削除", modifier = Modifier.size(16.dp))
+                            Icon(Icons.Rounded.DeleteOutline, contentDescription = strings["common.delete"], modifier = Modifier.size(16.dp))
                         }
                     }
                 }
             }
             if (extraSidecarDirs.isNotEmpty()) {
                 Spacer(Modifier.height(4.dp))
-                Text("追加ディレクトリ指定", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.secondary)
+                Text(strings["model.extra_dirs"], style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.secondary)
                 extraSidecarDirs.forEach { d ->
                     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                         Text(
@@ -216,7 +220,7 @@ fun ModelOptionsSheet(
                             modifier = Modifier.weight(1f),
                         )
                         IconButton(onClick = { extraSidecarDirs = extraSidecarDirs - d }, modifier = Modifier.size(30.dp)) {
-                            Icon(Icons.Rounded.DeleteOutline, contentDescription = "削除", modifier = Modifier.size(16.dp))
+                            Icon(Icons.Rounded.DeleteOutline, contentDescription = strings["common.delete"], modifier = Modifier.size(16.dp))
                         }
                     }
                 }
@@ -229,7 +233,7 @@ fun ModelOptionsSheet(
                 ) {
                     Icon(Icons.Rounded.AttachFile, null, Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text("ファイル追加")
+                    Text(strings["common.add_file"])
                 }
                 OutlinedButton(
                     onClick = { extraDirPicker.launch(null) },
@@ -237,28 +241,28 @@ fun ModelOptionsSheet(
                 ) {
                     Icon(Icons.Rounded.FolderOpen, null, Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text("フォルダ追加")
+                    Text(strings["common.add_folder"])
                 }
             }
 
             Spacer(Modifier.height(14.dp))
             HorizontalDivider()
             Spacer(Modifier.height(10.dp))
-            Text("バックエンド", style = MaterialTheme.typography.labelLarge)
+            Text(strings["model.backend"], style = MaterialTheme.typography.labelLarge)
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 BackendType.entries.forEach { b ->
                     FilterChip(selected = backend == b, onClick = { backend = b }, label = { Text(b.name) })
                 }
             }
             Spacer(Modifier.height(8.dp))
-            Text("高速化（投機デコード）", style = MaterialTheme.typography.labelLarge)
+            Text(strings["model.speculative"], style = MaterialTheme.typography.labelLarge)
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 SpeculativeMode.entries.forEach { sm ->
                     FilterChip(selected = spec == sm, onClick = { spec = sm }, label = { Text(sm.name) })
                 }
             }
             Spacer(Modifier.height(8.dp))
-            Text("読み込み方式 (--load-mode)", style = MaterialTheme.typography.labelLarge)
+            Text(strings["model.load_mode"], style = MaterialTheme.typography.labelLarge)
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 LoadMode.entries.forEach { lm ->
                     FilterChip(selected = loadMode == lm, onClick = { loadMode = lm }, label = { Text(lm.cliValue) })
@@ -268,7 +272,7 @@ fun ModelOptionsSheet(
             OutlinedTextField(
                 value = customArgs,
                 onValueChange = { customArgs = it },
-                label = { Text("追加引数（任意）") },
+                label = { Text(strings["model.custom_args"]) },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
@@ -291,7 +295,7 @@ fun ModelOptionsSheet(
                 shape = RoundedCornerShape(22.dp),
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Text("保存")
+                Text(strings["common.save"])
             }
         }
     }
@@ -303,6 +307,8 @@ private fun CompanionToggleRow(
     checked: Boolean,
     supported: Boolean,
     scale: Float,
+    unsupportedLabel: String,
+    scaleLabel: String,
     onCheckedChange: (Boolean) -> Unit,
     onScaleChange: (Float) -> Unit,
 ) {
@@ -323,7 +329,7 @@ private fun CompanionToggleRow(
                     text = buildString {
                         append(sc.fileName)
                         if (!sc.cliFlag.isNullOrBlank()) append(" · ${sc.cliFlag}")
-                        if (!supported) append(" (エンジン未対応)")
+                        if (!supported) append(" ($unsupportedLabel)")
                     },
                     style = MaterialTheme.typography.labelSmall,
                     color = if (supported) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error,
@@ -338,7 +344,7 @@ private fun CompanionToggleRow(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = "適用強度 ${"%.2f".format(Locale.US, scale)}",
+                    text = scaleLabel,
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.width(86.dp),

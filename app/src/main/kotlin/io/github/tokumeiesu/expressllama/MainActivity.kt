@@ -103,6 +103,10 @@ import io.github.tokumeiesu.expressllama.ui.i18n.LocalStrings
 import io.github.tokumeiesu.expressllama.ui.i18n.LocalizedStrings
 import io.github.tokumeiesu.expressllama.data.AppThemeMode
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.platform.LocalView
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import kotlinx.coroutines.launch
 
 import androidx.activity.SystemBarStyle
@@ -160,6 +164,13 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         viewModel.onActivityResumed()
     }
+
+    override fun onDestroy() {
+        if (isFinishing) {
+            viewModel.unloadActiveModel(silent = true)
+        }
+        super.onDestroy()
+    }
 }
 
 @Composable
@@ -197,6 +208,7 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
     val voiceStatusText by viewModel.voiceStatusText.collectAsState()
     val diffusionCapabilities by viewModel.diffusionCapabilities.collectAsState()
     val sdModels by viewModel.sdModels.collectAsState()
+    val sdCompanionInventory by viewModel.sdCompanionInventory.collectAsState()
     val selectedSdModelPath by viewModel.selectedSdModelPath.collectAsState()
     val exploreMode by viewModel.exploreMode.collectAsState()
     val pendingApproval by viewModel.pendingApproval.collectAsState()
@@ -217,16 +229,26 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
     val exploreSheet by viewModel.exploreSheet.collectAsState()
     val statusMessage by viewModel.statusMessage.collectAsState()
 
+    val strings = LocalStrings.current
     val snackbarHostState = remember { SnackbarHostState() }
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     var selectedTab by remember { mutableIntStateOf(0) }
     var tabletSidebarOpen by remember { mutableStateOf(false) }
+    val hostView = LocalView.current
 
     LaunchedEffect(statusMessage) {
         statusMessage?.let {
             snackbarHostState.showSnackbar(it)
             viewModel.dismissStatusMessage()
+        }
+    }
+
+    DisposableEffect(hostView) {
+        onDispose {
+            val activity = hostView.context as? ComponentActivity ?: return@onDispose
+            WindowCompat.getInsetsController(activity.window, hostView)
+                .show(WindowInsetsCompat.Type.systemBars())
         }
     }
 
@@ -236,6 +258,19 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
             .background(MaterialTheme.colorScheme.background),
     ) {
         val isWideScreen = maxWidth >= 720.dp
+        val linuxFullscreen = selectedTab == 3 &&
+            (if (isWideScreen) !tabletSidebarOpen else drawerState.isClosed)
+
+        LaunchedEffect(linuxFullscreen, hostView) {
+            val activity = hostView.context as? ComponentActivity ?: return@LaunchedEffect
+            val controller = WindowCompat.getInsetsController(activity.window, hostView)
+            if (linuxFullscreen) {
+                controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                controller.hide(WindowInsetsCompat.Type.systemBars())
+            } else {
+                controller.show(WindowInsetsCompat.Type.systemBars())
+            }
+        }
 
         val openOrToggleSidebar: () -> Unit = {
             if (isWideScreen) {
@@ -322,13 +357,13 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
                                         contentColor = MaterialTheme.colorScheme.onSurface,
                                     ),
                                 ) {
-                                    Icon(Icons.Rounded.Menu, contentDescription = "メニューを開く")
+                                    Icon(Icons.Rounded.Menu, contentDescription = strings["nav.open_sidebar"])
                                 }
                             }
                             Text(
                                 text = when (selectedTab) {
-                                    3 -> "Linux デスクトップ"
-                                    else -> "設定"
+                                    3 -> strings["linux.title"]
+                                    else -> strings["settings.title"]
                                 },
                                 style = MaterialTheme.typography.titleMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -351,16 +386,16 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
                                 ) {
                                     Icon(Icons.Rounded.SystemUpdate, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onTertiaryContainer)
                                     Text(
-                                        "${first.label} ${first.versionName} が利用可能です",
+                                        strings.format("update.available", first.label, first.versionName),
                                         style = MaterialTheme.typography.labelLarge,
                                         color = MaterialTheme.colorScheme.onTertiaryContainer,
                                         modifier = Modifier.weight(1f),
                                     )
                                     TextButton(onClick = { viewModel.dismissUpdateBanner() }) {
-                                        Text("後で")
+                                        Text(strings["update.later"])
                                     }
                                     Button(onClick = { viewModel.startUpdate(first) }) {
-                                        Text("更新")
+                                        Text(strings["update.now"])
                                     }
                                 }
                                 updateProgress?.let { p ->
@@ -403,6 +438,7 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
                                 voiceStatusText = voiceStatusText,
                                 diffusionCapabilities = diffusionCapabilities,
                                 sdModels = sdModels,
+                                sdCompanionInventory = sdCompanionInventory,
                                 selectedSdModelPath = selectedSdModelPath,
                                 pendingApproval = pendingApproval,
                                 pendingQuestion = pendingQuestion,
@@ -435,6 +471,7 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
                                 modelsDir = settings.modelsDir,
                                 localModels = models,
                                 sdModels = sdModels,
+                                sdCompanionInventory = sdCompanionInventory,
                                 selectedSdModelPath = selectedSdModelPath,
                                 settings = settings,
                                 downloads = downloads,
@@ -529,20 +566,18 @@ private fun ExpressLlamaRoot(viewModel: MainViewModel) {
     if (permissionUpdate != null) {
         AlertDialog(
             onDismissRequest = { viewModel.dismissPermissionDialog() },
-            title = { Text("アプリの更新許可が必要です") },
+            title = { Text(strings["update.perm_title"]) },
             text = {
-                Text(
-                    "GitHub Releases から取得した ${permissionUpdate!!.label}（${permissionUpdate!!.versionName}）をインストールするため、次の設定画面で「この提供元のアプリを許可」をオンにしてください。戻ると自動で続行します。",
-                )
+                Text(strings.format("update.perm_desc", permissionUpdate!!.label, permissionUpdate!!.versionName))
             },
             confirmButton = {
                 Button(onClick = { viewModel.openUnknownSourcesPermission() }) {
-                    Text("設定を開く")
+                    Text(strings["update.open_settings"])
                 }
             },
             dismissButton = {
                 TextButton(onClick = { viewModel.dismissPermissionDialog() }) {
-                    Text("キャンセル")
+                    Text(strings["common.cancel"])
                 }
             },
         )
@@ -566,6 +601,7 @@ private fun ExpressLlamaSidebarContent(
     onSelectConversation: (String) -> Unit,
     onDeleteConversation: (String) -> Unit,
 ) {
+    val strings = LocalStrings.current
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -590,11 +626,10 @@ private fun ExpressLlamaSidebarContent(
                 modifier = Modifier.weight(1f),
             )
             IconButton(onClick = onCollapse, modifier = Modifier.size(36.dp)) {
-                Icon(Icons.AutoMirrored.Rounded.MenuOpen, contentDescription = "サイドバーを閉じる")
+                Icon(Icons.AutoMirrored.Rounded.MenuOpen, contentDescription = strings["nav.close_sidebar"])
             }
         }
 
-        val strings = LocalStrings.current
         // Everything below the header scrolls together like Google Gemini (new chat, nav, divider, history).
         LazyColumn(
             modifier = Modifier.weight(1f).fillMaxWidth(),
@@ -742,7 +777,7 @@ private fun ExpressLlamaSidebarContent(
                             onDismissRequest = { menuExpanded = false },
                         ) {
                             DropdownMenuItem(
-                                text = { Text("削除", color = MaterialTheme.colorScheme.error) },
+                                text = { Text(strings["common.delete"], color = MaterialTheme.colorScheme.error) },
                                 leadingIcon = {
                                     Icon(
                                         Icons.Rounded.DeleteOutline,
@@ -768,7 +803,7 @@ private fun ExpressLlamaSidebarContent(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                val engineLabel = installedEngines.firstOrNull()?.let { "${it.variant.id} ${it.llamaTag}" } ?: "エンジン未導入"
+                val engineLabel = installedEngines.firstOrNull()?.let { "${it.variant.id} ${it.llamaTag}" } ?: strings["nav.engine_not_installed"]
                 Text(
                     text = hardware.socModel.ifBlank { hardware.gpuName.ifBlank { "ARM64" } },
                     style = MaterialTheme.typography.labelLarge,
@@ -786,7 +821,7 @@ private fun ExpressLlamaSidebarContent(
             IconButton(onClick = { onSelectTab(4) }) {
                 Icon(
                     Icons.Rounded.Settings,
-                    contentDescription = "設定",
+                    contentDescription = strings["nav.settings"],
                     tint = if (selectedTab == 4) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }

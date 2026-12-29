@@ -59,6 +59,7 @@ import io.github.tokumeiesu.expressllama.core.model.ContextSettings
 import io.github.tokumeiesu.expressllama.core.runtime.RuntimeTelemetry
 import io.github.tokumeiesu.expressllama.data.SystemMetrics
 import io.github.tokumeiesu.expressllama.ui.formatBytes
+import io.github.tokumeiesu.expressllama.ui.i18n.LocalStrings
 import java.text.NumberFormat
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -97,6 +98,7 @@ fun ContextControlSheet(
     onCompactNow: () -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val strings = LocalStrings.current
     val ratio = ContextManager.usageRatio(usedTokens, currentLimit).coerceIn(0f, 1f)
     val presets = ContextManager.availablePresets(modelMaxContext)
     val outputMax = maxOf(currentLimit, modelMaxContext.takeIf { it > 0 } ?: 16384).coerceAtLeast(128)
@@ -120,7 +122,7 @@ fun ContextControlSheet(
                 .padding(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text("コンテキスト・出力上限", style = MaterialTheme.typography.titleLarge)
+            Text(strings["ctx.title"], style = MaterialTheme.typography.titleLarge)
             Surface(
                 shape = RoundedCornerShape(16.dp),
                 color = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -142,7 +144,7 @@ fun ContextControlSheet(
                     LinearProgressIndicator(progress = { ratio }, modifier = Modifier.fillMaxWidth())
                     if (modelMaxContext > 0) {
                         Text(
-                            "モデル上限: ${fmtNum(modelMaxContext)} tokens（ツール定義込みで計測）",
+                            strings.format("ctx.model_max", fmtNum(modelMaxContext)),
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -161,7 +163,11 @@ fun ContextControlSheet(
             val snappedCtx = ((ctxSlider / 1024f).roundToInt() * 1024).coerceIn(2048, ctxMax)
 
             Text(
-                "コンテキスト上限: ${if (contextSettings.selectedContextSize == 0) "自動 (${fmtNum(currentLimit)})" else fmtNum(snappedCtx)} / ${fmtNum(ctxMax)}",
+                strings.format(
+                    "ctx.limit_label",
+                    if (contextSettings.selectedContextSize == 0) "${strings["common.auto"]} (${fmtNum(currentLimit)})" else fmtNum(snappedCtx),
+                    fmtNum(ctxMax),
+                ),
                 style = MaterialTheme.typography.labelLarge,
             )
             Slider(
@@ -177,7 +183,7 @@ fun ContextControlSheet(
                 FilterChip(
                     selected = contextSettings.selectedContextSize == 0,
                     onClick = { onSelectContextSize(0) },
-                    label = { Text("自動") },
+                    label = { Text(strings["common.auto"]) },
                 )
                 presets.forEach { preset ->
                     FilterChip(
@@ -192,7 +198,7 @@ fun ContextControlSheet(
 
             val snappedOutput = snapOutputTokens(outputSlider, outputMax)
             Text(
-                "最大出力トークン数: ${fmtNum(snappedOutput)} / ${fmtNum(outputMax)}",
+                strings.format("ctx.max_output", fmtNum(snappedOutput), fmtNum(outputMax)),
                 style = MaterialTheme.typography.labelLarge,
             )
             Slider(
@@ -206,16 +212,16 @@ fun ContextControlSheet(
 
             Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text("上限付近で自動拡張", style = MaterialTheme.typography.titleSmall)
-                    Text("82% 到達時にモデル上限・RAM余裕の範囲内で自動増設", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(strings["ctx.auto_expand"], style = MaterialTheme.typography.titleSmall)
+                    Text(strings["ctx.auto_expand_desc"], style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 Switch(checked = contextSettings.autoExpand, onCheckedChange = onToggleAutoExpand)
             }
 
             Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text("上限到達時に自動圧縮", style = MaterialTheme.typography.titleSmall)
-                    Text("これ以上拡張できない時、古い会話を自動要約して枠を確保", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(strings["ctx.auto_compact"], style = MaterialTheme.typography.titleSmall)
+                    Text(strings["ctx.auto_compact_desc"], style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 Switch(checked = contextSettings.autoCompact, onCheckedChange = onToggleAutoCompact)
             }
@@ -227,7 +233,7 @@ fun ContextControlSheet(
             ) {
                 Icon(Icons.Rounded.Compress, null, Modifier.size(18.dp))
                 Spacer(Modifier.width(8.dp))
-                Text(if (isCompacting) "圧縮中…" else "今すぐ会話を圧縮要約")
+                Text(if (isCompacting) strings["ctx.compacting"] else strings["ctx.compact_now"])
             }
         }
     }
@@ -250,6 +256,7 @@ fun ToolsAndSkillsSheet(
     onImportSkillFile: () -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val strings = LocalStrings.current
     var tab by remember { mutableIntStateOf(0) }
     var newSkillName by remember { mutableStateOf("") }
     var newSkillDesc by remember { mutableStateOf("") }
@@ -266,14 +273,14 @@ fun ToolsAndSkillsSheet(
                 .imePadding(),
         ) {
             Text(
-                "ツール・スキル",
+                strings["tools.title"],
                 style = MaterialTheme.typography.titleLarge,
                 modifier = Modifier.padding(horizontal = 20.dp),
             )
             Spacer(Modifier.height(8.dp))
             PrimaryTabRow(selectedTabIndex = tab) {
-                Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text("ツール") })
-                Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("スキル") })
+                Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text(strings["tools.tab_tools"]) })
+                Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text(strings["tools.tab_skills"]) })
             }
             Column(
                 modifier = Modifier
@@ -294,9 +301,9 @@ fun ToolsAndSkillsSheet(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
-                                    Text("必要に応じてツールを自動選択（高速）", style = MaterialTheme.typography.titleSmall)
+                                    Text(strings["tools.smart_title"], style = MaterialTheme.typography.titleSmall)
                                     Text(
-                                        "通常会話で不要な4,000トークン超のツール定義送信を省き、応答開始を大幅に高速化します。",
+                                        strings["tools.smart_desc"],
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
@@ -310,7 +317,7 @@ fun ToolsAndSkillsSheet(
                         ToolCategory.entries.forEach { cat ->
                             val tools = AgentToolRegistry.ALL_TOOLS.filter { it.category == cat }
                             if (tools.isEmpty()) return@forEach
-                            Text(cat.displayName, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                            Text(strings["enum.tool_cat.${cat.name.lowercase()}"], style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
                             tools.forEach { tool ->
                                 val enabled = tool.id !in disabledToolIds
                                 Row(
@@ -332,7 +339,7 @@ fun ToolsAndSkillsSheet(
                         OutlinedButton(onClick = onImportSkillFile, modifier = Modifier.fillMaxWidth()) {
                             Icon(Icons.Rounded.Add, null, Modifier.size(18.dp))
                             Spacer(Modifier.width(8.dp))
-                            Text("SKILL.md ファイルを取り込む")
+                            Text(strings["tools.import_skill"])
                         }
                         skills.forEach { sk ->
                             ElevatedCard(modifier = Modifier.fillMaxWidth()) {
@@ -346,17 +353,17 @@ fun ToolsAndSkillsSheet(
                                     Switch(checked = sk.enabled, onCheckedChange = { onToggleSkill(sk.name, it) })
                                     if (sk.source != "builtin") {
                                         IconButton(onClick = { onDeleteSkill(sk.name) }) {
-                                            Icon(Icons.Rounded.DeleteOutline, "削除", Modifier.size(18.dp))
+                                            Icon(Icons.Rounded.DeleteOutline, strings["common.delete"], Modifier.size(18.dp))
                                         }
                                     }
                                 }
                             }
                         }
                         HorizontalDivider()
-                        Text("新しいスキルを追加", style = MaterialTheme.typography.labelLarge)
-                        OutlinedTextField(value = newSkillName, onValueChange = { newSkillName = it }, label = { Text("スキル名（英数字）") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
-                        OutlinedTextField(value = newSkillDesc, onValueChange = { newSkillDesc = it }, label = { Text("説明") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
-                        OutlinedTextField(value = newSkillBody, onValueChange = { newSkillBody = it }, label = { Text("手順本文 (Markdown)") }, modifier = Modifier.fillMaxWidth(), minLines = 2)
+                        Text(strings["tools.add_skill"], style = MaterialTheme.typography.labelLarge)
+                        OutlinedTextField(value = newSkillName, onValueChange = { newSkillName = it }, label = { Text(strings["tools.skill_name"]) }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+                        OutlinedTextField(value = newSkillDesc, onValueChange = { newSkillDesc = it }, label = { Text(strings["tools.skill_desc"]) }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+                        OutlinedTextField(value = newSkillBody, onValueChange = { newSkillBody = it }, label = { Text(strings["tools.skill_body"]) }, modifier = Modifier.fillMaxWidth(), minLines = 2)
                         Button(
                             onClick = {
                                 if (newSkillName.isNotBlank() && newSkillBody.isNotBlank()) {
@@ -365,7 +372,7 @@ fun ToolsAndSkillsSheet(
                                 }
                             },
                             modifier = Modifier.fillMaxWidth(),
-                        ) { Text("スキルを保存") }
+                        ) { Text(strings["tools.save_skill"]) }
                     }
                 }
             }
@@ -381,6 +388,7 @@ fun SystemMonitorSheet(
     activeModelLazyBytes: Long = 0L,
     onDismiss: () -> Unit,
 ) {
+    val strings = LocalStrings.current
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
@@ -393,13 +401,13 @@ fun SystemMonitorSheet(
                 .padding(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text("システムリソースモニター", style = MaterialTheme.typography.titleLarge)
+            Text(strings["monitor.title"], style = MaterialTheme.typography.titleLarge)
 
             MonitorMetricRow(
-                title = "RAM 使用量（全体）",
+                title = strings["monitor.ram_total"],
                 valueLabel = if (metrics.ramTotalBytes > 0L) {
                     "${formatBytes(metrics.ramUsedBytes)} / ${formatBytes(metrics.ramTotalBytes)} (${metrics.ramPercent}%)"
-                } else "計測中…",
+                } else strings["monitor.measuring"],
                 ratio = metrics.ramPercent / 100f,
                 isAlert = metrics.ramPercent >= 88,
             )
@@ -411,14 +419,14 @@ fun SystemMonitorSheet(
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("メモリ配置内訳 (${metrics.processLabel})", style = MaterialTheme.typography.labelLarge)
+                    Text(strings.format("monitor.mem_breakdown", metrics.processLabel), style = MaterialTheme.typography.labelLarge)
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text("RAM に載っている量 (RSS)", style = MaterialTheme.typography.bodySmall)
+                        Text(strings["monitor.ram_resident"], style = MaterialTheme.typography.bodySmall)
                         Text(formatBytes(metrics.processRssBytes), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
                     }
                     val totalOverflow = metrics.processSwapBytes + activeModelLazyBytes
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text("RAM からはみ出ている量 (合計)", style = MaterialTheme.typography.bodySmall)
+                        Text(strings["monitor.ram_overflow_total"], style = MaterialTheme.typography.bodySmall)
                         Text(
                             formatBytes(totalOverflow),
                             style = MaterialTheme.typography.labelMedium,
@@ -426,16 +434,16 @@ fun SystemMonitorSheet(
                         )
                     }
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text("  ├ UFS 遅延読込モデル (mmap)", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text("  ├ ${strings["monitor.ufs_lazy"]}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         Text(formatBytes(activeModelLazyBytes), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text("  └ Swap/ZRAM 退避 (プロセス)", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text("  └ ${strings["monitor.swap_proc"]}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         Text(formatBytes(metrics.processSwapBytes), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     if (metrics.swapTotalBytes > 0L) {
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            Text("端末全体 Swap/ZRAM", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(strings["monitor.swap_device"], style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             Text(
                                 "${formatBytes(metrics.swapUsedBytes)} / ${formatBytes(metrics.swapTotalBytes)} (${metrics.swapPercent}%)",
                                 style = MaterialTheme.typography.labelSmall,
@@ -447,8 +455,8 @@ fun SystemMonitorSheet(
             }
 
             MonitorMetricRow(
-                title = "CPU 使用率" + if (metrics.cpuSource.isNotBlank()) " (${metrics.cpuSource})" else "",
-                valueLabel = metrics.cpuPercent?.let { "$it%" } ?: "取得不可",
+                title = strings["monitor.cpu"] + if (metrics.cpuSource.isNotBlank()) " (${metrics.cpuSource})" else "",
+                valueLabel = metrics.cpuPercent?.let { "$it%" } ?: strings["monitor.unavailable"],
                 ratio = (metrics.cpuPercent ?: 0) / 100f,
                 isAlert = (metrics.cpuPercent ?: 0) >= 90,
             )
@@ -458,12 +466,12 @@ fun SystemMonitorSheet(
                 " · $cur$max"
             }.orEmpty()
             val gpuTitle = buildString {
-                append("GPU 使用率 (Adreno)")
+                append(strings["monitor.gpu"])
                 if (metrics.gpuSource.isNotBlank()) append(" (${metrics.gpuSource})")
             }
             MonitorMetricRow(
                 title = gpuTitle,
-                valueLabel = (metrics.gpuPercent?.let { "$it%" } ?: if (metrics.gpuClockMhz != null) "動作中" else "取得不可") + gpuClockSuffix,
+                valueLabel = (metrics.gpuPercent?.let { "$it%" } ?: if (metrics.gpuClockMhz != null) strings["monitor.running"] else strings["monitor.unavailable"]) + gpuClockSuffix,
                 ratio = (metrics.gpuPercent ?: 0) / 100f,
                 isAlert = (metrics.gpuPercent ?: 0) >= 95,
             )
@@ -479,7 +487,7 @@ fun SystemMonitorSheet(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text("端末温度", style = MaterialTheme.typography.labelLarge)
+                        Text(strings["monitor.temp"], style = MaterialTheme.typography.labelLarge)
                         Text(
                             "${"%.1f".format(Locale.US, temp)} °C",
                             style = MaterialTheme.typography.titleSmall,
@@ -498,17 +506,17 @@ fun SystemMonitorSheet(
                 ) {
                     Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(
-                            if (liveTokensPerSecond != null) "LLM 推論速度 (リアルタイム)" else "LLM 推論速度",
+                            if (liveTokensPerSecond != null) strings["monitor.speed_live"] else strings["monitor.speed"],
                             style = MaterialTheme.typography.labelLarge,
                         )
                         shownDecodeTps?.let {
-                            Text("生成: ${"%.1f".format(Locale.US, it)} tok/s", style = MaterialTheme.typography.bodyMedium)
+                            Text(strings.format("monitor.decode", "%.1f".format(Locale.US, it)), style = MaterialTheme.typography.bodyMedium)
                         }
                         telemetry.promptTokensPerSecond?.let {
-                            Text("プロンプト処理: ${"%.1f".format(Locale.US, it)} tok/s", style = MaterialTheme.typography.bodyMedium)
+                            Text(strings.format("monitor.prefill", "%.1f".format(Locale.US, it)), style = MaterialTheme.typography.bodyMedium)
                         }
                         telemetry.draftAcceptancePercent?.let {
-                            Text("投機採用率: ${it.toInt()}%", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(strings.format("monitor.spec_accept", it.toInt()), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
                 }

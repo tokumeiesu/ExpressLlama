@@ -81,7 +81,7 @@ data class AppSettings(
     val failureHistory: List<AccelerationFailureRecord> = emptyList(),
     val speedHistory: List<SpeedBenchmarkRecord> = emptyList(),
     val activeModelId: String? = null,
-    val systemPrompt: String = "あなたは親切で正確なAIアシスタントです。日本語で分かりやすく回答してください。",
+    val systemPrompt: String = "",
     val temperature: Float = 0.7f,
     val maxTokens: Int = 2048,
     val lastSeenEngineBuild: Int = 0,
@@ -252,8 +252,7 @@ class AppSettingsStore @Inject constructor(
         failureHistory = decode(p[Keys.FAILURE_HISTORY], emptyList()),
         speedHistory = decode(p[Keys.SPEED_HISTORY], emptyList()),
         activeModelId = p[Keys.ACTIVE_MODEL_ID],
-        systemPrompt = p[Keys.SYSTEM_PROMPT]
-            ?: "あなたは親切で正確なAIアシスタントです。日本語で分かりやすく回答してください。",
+        systemPrompt = p[Keys.SYSTEM_PROMPT] ?: "",
         temperature = p[Keys.TEMPERATURE] ?: 0.7f,
         maxTokens = p[Keys.MAX_TOKENS] ?: 2048,
         lastSeenEngineBuild = p[Keys.LAST_SEEN_ENGINE_BUILD] ?: 0,

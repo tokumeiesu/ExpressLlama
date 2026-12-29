@@ -50,6 +50,7 @@ import androidx.compose.ui.unit.dp
 import io.github.tokumeiesu.expressllama.core.runtime.AndroidControlBackend
 import io.github.tokumeiesu.expressllama.core.runtime.AndroidControlBridge
 import io.github.tokumeiesu.expressllama.data.WirelessPairingReceiver
+import io.github.tokumeiesu.expressllama.ui.i18n.LocalStrings
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -62,6 +63,7 @@ fun AndroidControlSetupSheet(
     onDismiss: () -> Unit,
 ) {
     val ctx = LocalContext.current
+    val strings = LocalStrings.current
     val scope = rememberCoroutineScope()
     val bridge = remember(ctx) { AndroidControlBridge(ctx) }
     var targetInput by remember(adbTarget) { mutableStateOf(adbTarget.ifBlank { "127.0.0.1:5555" }) }
@@ -73,7 +75,7 @@ fun AndroidControlSetupSheet(
     DisposableEffect(Unit) {
         val permListener = Shizuku.OnRequestPermissionResultListener { _, _ ->
             status = bridge.probeStatus(targetInput.trim())
-            testResult = "Shizuku 権限状態が更新されました: ${status.detail}"
+            testResult = "Shizuku: ${status.detail}"
         }
         runCatching { Shizuku.addRequestPermissionResultListener(permListener) }
         onDispose { runCatching { Shizuku.removeRequestPermissionResultListener(permListener) } }
@@ -93,9 +95,9 @@ fun AndroidControlSetupSheet(
                 .padding(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text("Android 操作セットアップ", style = MaterialTheme.typography.titleLarge)
+            Text(strings["adb.title"], style = MaterialTheme.typography.titleLarge)
             Text(
-                "Shizuku（公式 API・rish 不要） / Root / ワイヤレスデバッグ通知ペア設定 のいずれかでワンタップ有効化できます。",
+                strings["adb.desc"],
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -107,23 +109,23 @@ fun AndroidControlSetupSheet(
             ) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     StatusBadgeRow(
-                        "Shizuku (公式 API)",
+                        "Shizuku (API)",
                         status.shizukuBinderAlive && status.shizukuPermissionGranted,
                         when {
-                            status.shizukuBinderAlive && status.shizukuPermissionGranted -> "許可済み（すぐ利用可）"
-                            status.shizukuBinderAlive -> "起動中（未許可）"
-                            status.shizukuInstalled -> "導入済（未起動）"
-                            else -> "未インストール"
+                            status.shizukuBinderAlive && status.shizukuPermissionGranted -> strings["adb.shizuku_granted"]
+                            status.shizukuBinderAlive -> strings["adb.shizuku_alive"]
+                            status.shizukuInstalled -> strings["adb.shizuku_stopped"]
+                            else -> strings["adb.shizuku_missing"]
                         },
                     )
-                    StatusBadgeRow("Root (su)", status.rootAvailable, if (status.rootAvailable) "利用可" else "未検出")
+                    StatusBadgeRow("Root (su)", status.rootAvailable, if (status.rootAvailable) strings["adb.available"] else strings["adb.not_detected"])
                     StatusBadgeRow(
                         "Wireless Debugging / ADB",
                         status.adbConnected,
-                        if (status.adbConnected) "接続中 (${status.adbTarget})" else if (status.adbBinaryAvailable) "未接続" else "adb未検出",
+                        if (status.adbConnected) strings.format("adb.connected", status.adbTarget) else if (status.adbBinaryAvailable) strings["adb.disconnected"] else strings["adb.no_adb"],
                     )
                     Text(
-                        "現在の経路: ${status.activeBackend.name} — ${status.detail}",
+                        strings.format("adb.current_path", status.activeBackend.name, status.detail),
                         style = MaterialTheme.typography.labelSmall,
                         color = if (status.activeBackend != AndroidControlBackend.NONE) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.tertiary,
                     )
@@ -142,7 +144,7 @@ fun AndroidControlSetupSheet(
             ) {
                 Icon(Icons.Rounded.Security, null, Modifier.size(18.dp))
                 Spacer(Modifier.width(8.dp))
-                Text("Shizuku 権限を付与（1タップ）")
+                Text(strings["adb.grant_shizuku"])
             }
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
@@ -160,7 +162,7 @@ fun AndroidControlSetupSheet(
                     ) {
                         Icon(Icons.AutoMirrored.Rounded.OpenInNew, null, Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("Shizuku を開く")
+                        Text(strings["adb.open_shizuku"])
                     }
                 }
                 OutlinedButton(
@@ -174,7 +176,7 @@ fun AndroidControlSetupSheet(
                     modifier = Modifier.weight(1f),
                     shape = RoundedCornerShape(14.dp),
                 ) {
-                    Text("Root 権限を要求")
+                    Text(strings["adb.request_root"])
                 }
             }
 
@@ -186,7 +188,7 @@ fun AndroidControlSetupSheet(
                         WirelessPairingReceiver.showPairingNotification(ctx, port, targetInput.trim())
                     }
                     WirelessPairingReceiver.showPairingNotification(ctx, detectedPairPort, targetInput.trim())
-                    testResult = "通知欄に6桁ペアリングコード入力通知を表示しました。開発者向けオプションの「ペア設定コードによるデバイスのペア設定」でコードを確認し、通知から入力してください。"
+                    testResult = strings["adb.pair_notif"]
                     runCatching {
                         ctx.startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                     }
@@ -196,7 +198,7 @@ fun AndroidControlSetupSheet(
             ) {
                 Icon(Icons.Rounded.NotificationsActive, null, Modifier.size(18.dp))
                 Spacer(Modifier.width(8.dp))
-                Text("通知でワイヤレスデバッグをペア設定")
+                Text(strings["adb.pair_notif"])
             }
 
             OutlinedButton(
@@ -210,13 +212,13 @@ fun AndroidControlSetupSheet(
             ) {
                 Icon(Icons.Rounded.DeveloperMode, null, Modifier.size(18.dp))
                 Spacer(Modifier.width(8.dp))
-                Text("開発者向けオプションを開く")
+                Text(strings["adb.open_dev"])
             }
 
             OutlinedTextField(
                 value = targetInput,
                 onValueChange = { targetInput = it },
-                label = { Text("ADB 接続先 (例: 127.0.0.1:40961)") },
+                label = { Text(strings["adb.target_label"]) },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
@@ -232,7 +234,7 @@ fun AndroidControlSetupSheet(
                 ) {
                     Icon(Icons.Rounded.Refresh, null, Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("再検出")
+                    Text(strings["adb.redetect"])
                 }
                 Button(
                     onClick = {
@@ -248,7 +250,7 @@ fun AndroidControlSetupSheet(
                 ) {
                     Icon(Icons.Rounded.Security, null, Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("接続テスト")
+                    Text(strings["adb.test"])
                 }
             }
 

@@ -78,6 +78,7 @@ import io.github.tokumeiesu.expressllama.linux.LinuxInstallProgress
 import io.github.tokumeiesu.expressllama.linux.TurnipDriverInfo
 import io.github.tokumeiesu.expressllama.linux.TurnipDriverInstaller
 import io.github.tokumeiesu.expressllama.ui.MainViewModel
+import io.github.tokumeiesu.expressllama.ui.i18n.LocalStrings
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -98,7 +99,7 @@ internal fun mapViewToWaylandInput(x: Float, y: Float, viewW: Int, viewH: Int): 
 }
 
 internal data class LinuxBootState(
-    val status: String = "DroidDeck Wayland コンポジタを初期化中…",
+    val status: String = "Initializing DroidDeck Wayland compositor…",
     val elapsedSec: Int = 0,
     val error: String? = null,
     val hasFirstFrame: Boolean = false,
@@ -182,7 +183,7 @@ internal object DroidDeckDesktopHost {
             while (SystemClock.elapsedRealtime() - startedAtMs < 20_000L) {
                 val fault = runCatching { WaylandCompositor.compositorFault() }.getOrDefault("")
                 if (fault.isNotBlank()) {
-                    _bootState.update { it.copy(error = "コンポジタエラー: $fault", elapsedSec = elapsed()) }
+                    _bootState.update { it.copy(error = "Compositor error: $fault", elapsedSec = elapsed()) }
                     return@launch
                 }
                 if (started && socketFile.exists()) {
@@ -193,9 +194,9 @@ internal object DroidDeckDesktopHost {
                     it.copy(
                         elapsedSec = elapsed(),
                         status = if (!started) {
-                            "Wayland コンポジタ起動待機中… (${elapsed()}秒)"
+                            "Waiting for Wayland compositor… (${elapsed()}s)"
                         } else {
-                            "wayland-0 ソケット準備中… (${elapsed()}秒)"
+                            "Preparing wayland-0 socket… (${elapsed()}s)"
                         },
                     )
                 }
@@ -208,7 +209,7 @@ internal object DroidDeckDesktopHost {
                     it.copy(
                         elapsedSec = elapsed(),
                         error = buildString {
-                            appendLine("Wayland ソケット (wayland-0) が作成されませんでした。")
+                            appendLine("Wayland socket (wayland-0) was not created.")
                             if (logTail.isNotBlank()) append(logTail)
                         }.trim(),
                     )
@@ -222,7 +223,7 @@ internal object DroidDeckDesktopHost {
                     context = context.applicationContext,
                     gpuName = gpuName,
                     onStatus = { msg ->
-                        _bootState.update { it.copy(status = "$msg (${elapsed()}秒)", elapsedSec = elapsed()) }
+                        _bootState.update { it.copy(status = "$msg (${elapsed()}s)", elapsedSec = elapsed()) }
                     },
                 )
                 activeDriverPair = pair
@@ -233,7 +234,7 @@ internal object DroidDeckDesktopHost {
                 }
                 _bootState.update {
                     it.copy(
-                        status = "KDE Plasma デスクトップを起動中 (${pair?.versionTag ?: "system"})… (${elapsed()}秒)",
+                        status = "Starting KDE Plasma desktop (${pair?.versionTag ?: "system"})… (${elapsed()}s)",
                         elapsedSec = elapsed(),
                     )
                 }
@@ -250,7 +251,7 @@ internal object DroidDeckDesktopHost {
                     _bootState.update {
                         it.copy(
                             elapsedSec = elapsed(),
-                            error = "PRoot ゲストプロセスを起動できませんでした (${linuxStatus.statusDetail})。",
+                            error = "Failed to start PRoot guest process (${linuxStatus.statusDetail}).",
                         )
                     }
                     return@launch
@@ -258,9 +259,10 @@ internal object DroidDeckDesktopHost {
             }
 
             while (!firstFrameSeen) {
+                if (firstFrameSeen) break
                 val fault = runCatching { WaylandCompositor.compositorFault() }.getOrDefault("")
                 if (fault.isNotBlank()) {
-                    _bootState.update { it.copy(error = "コンポジタエラー: $fault", elapsedSec = elapsed()) }
+                    _bootState.update { it.copy(error = "Compositor error: $fault", elapsedSec = elapsed()) }
                     return@launch
                 }
                 val proc = guestProcess
@@ -273,7 +275,7 @@ internal object DroidDeckDesktopHost {
                         it.copy(
                             elapsedSec = elapsed(),
                             error = buildString {
-                                appendLine("デスクトップが終了しました (code=$exit)")
+                                appendLine("Desktop exited (code=$exit)")
                                 val tail = listOf(desktopTail, sessionTail).filter { s -> s.isNotBlank() }.joinToString("\n---\n")
                                     .ifBlank { memTail }
                                 if (tail.isNotBlank()) append(tail)
@@ -283,14 +285,25 @@ internal object DroidDeckDesktopHost {
                     return@launch
                 }
                 val sec = elapsed()
+                // Safeguard: if Plasma has already reported live on wayland-0 for >=25s without a compositor fault,
+                // dismiss the lingering boot overlay even if the first-frame callback raced before listener attach.
+                if (sec >= 25 && fault.isBlank() && proc?.isAlive == true) {
+                    val desktopLog = readLogTail(File(sharedDir, "desktop.log"), maxLines = 24)
+                    if (desktopLog.contains("Plasma on wayland-0")) {
+                        markFirstFrame()
+                        break
+                    }
+                }
                 val latest = lastGuestLogLines.lastOrNull()
-                _bootState.update {
-                    it.copy(
+                if (firstFrameSeen) break
+                _bootState.update { cur ->
+                    if (cur.hasFirstFrame || firstFrameSeen) cur
+                    else cur.copy(
                         elapsedSec = sec,
                         status = if (latest != null) {
-                            "起動中 (${sec}秒): $latest"
+                            "Starting (${sec}s): $latest"
                         } else {
-                            "DroidDeck Linux デスクトップを起動中… (${sec}秒)"
+                            "Starting DroidDeck Linux desktop… (${sec}s)"
                         },
                     )
                 }
@@ -300,7 +313,7 @@ internal object DroidDeckDesktopHost {
     }
 
     @Synchronized
-    fun stopGuestAndReleaseRam() {
+    fun stopGuestAndReleaseRam(onKillTree: () -> Unit = {}) {
         bootJob?.cancel()
         bootJob = null
         val proc = guestProcess
@@ -309,17 +322,20 @@ internal object DroidDeckDesktopHost {
             runCatching { proc.destroy() }
             runCatching { proc.destroyForcibly() }
         }
+        runCatching { onKillTree() }
         firstFrameSeen = false
         clearGuestLogs()
         pauseVsync()
         if (started) {
             runCatching {
+                WaylandCompositor.nativeResetFirstFrame()
                 WaylandCompositor.nativeSetTickRate(0f)
                 WaylandCompositor.nativeSetSurface(null)
             }
         }
         attachedSurface = null
-        _bootState.value = LinuxBootState(status = "Linux デスクトップはオフです（省メモリモード）")
+        System.gc()
+        _bootState.value = LinuxBootState(status = "")
     }
 
     @Synchronized
@@ -336,6 +352,7 @@ internal object DroidDeckDesktopHost {
         guestProcess?.destroyForcibly()
         guestProcess = null
         firstFrameSeen = false
+        runCatching { WaylandCompositor.nativeResetFirstFrame() }
         clearGuestLogs()
         _bootState.value = LinuxBootState()
         ensureBooting(context, linuxStatus, gpuName, rtDir, sharedDir, launchGuest)
@@ -613,6 +630,7 @@ fun LinuxDesktopScreen(
     viewModel: MainViewModel,
 ) {
     val ctx = LocalContext.current
+    val strings = LocalStrings.current
     @Suppress("DEPRECATION")
     val clipboard = LocalClipboardManager.current
     val bootState by DroidDeckDesktopHost.bootState.collectAsState()
@@ -634,14 +652,14 @@ fun LinuxDesktopScreen(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    Text("Linux デスクトップはオフです", style = MaterialTheme.typography.titleMedium)
+                    Text(strings["linux.off_title"], style = MaterialTheme.typography.titleMedium)
                     Text(
-                        "メモリ節約のため停止しています。サイドバーのスイッチ、または下のボタンから起動できます。AI に Linux 作業を依頼したときは自動で ON になります。",
+                        strings["linux.off_desc"],
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Button(onClick = { viewModel.setLinuxEnabled(true) }) {
-                        Text("Linux を ON にして起動")
+                        Text(strings["linux.turn_on"])
                     }
                 }
             }
@@ -654,7 +672,7 @@ fun LinuxDesktopScreen(
                         contentColor = MaterialTheme.colorScheme.onSurface,
                     ),
                 ) {
-                    Icon(Icons.Rounded.Menu, contentDescription = "サイドバーを開く", modifier = Modifier.size(18.dp))
+                    Icon(Icons.Rounded.Menu, contentDescription = strings["nav.open_sidebar"], modifier = Modifier.size(18.dp))
                 }
             }
         }
@@ -1001,7 +1019,7 @@ fun LinuxDesktopScreen(
                 ) {
                     LoadingIndicator(modifier = Modifier.size(40.dp))
                     Text(
-                        text = installProgress.stage.ifBlank { "DroidDeck Linux 環境を自動準備中…" },
+                        text = installProgress.stage.ifBlank { strings["linux.preparing"] },
                         style = MaterialTheme.typography.titleSmall,
                     )
                     if (installProgress.percent >= 0) {
@@ -1017,16 +1035,16 @@ fun LinuxDesktopScreen(
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             OutlinedButton(onClick = {
                                 clipboard.setText(AnnotatedString(errText))
-                                viewModel.notify("エラー内容をコピーしました")
+                                viewModel.notify(strings["linux.error_copied"])
                             }) {
                                 Icon(Icons.Rounded.ContentCopy, null, Modifier.size(16.dp))
                                 Spacer(Modifier.width(6.dp))
-                                Text("コピー")
+                                Text(strings["common.copy"])
                             }
                             Button(onClick = {
                                 viewModel.installEmbeddedLinuxDesktop(includeDesktopPack = true)
                             }) {
-                                Text("再試行")
+                                Text(strings["common.retry"])
                             }
                         }
                     }
@@ -1046,7 +1064,7 @@ fun LinuxDesktopScreen(
                     if (bootError == null) {
                         LoadingIndicator(modifier = Modifier.size(32.dp))
                         Text(
-                            bootStatus,
+                            bootStatus.ifBlank { strings["linux.booting"] },
                             color = Color.White,
                             style = MaterialTheme.typography.labelLarge,
                             maxLines = 2,
@@ -1063,11 +1081,11 @@ fun LinuxDesktopScreen(
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             OutlinedButton(onClick = {
                                 clipboard.setText(AnnotatedString(DroidDeckDesktopHost.combinedLogDump(viewModel.sharedLinuxDir())))
-                                viewModel.notify("Linux 起動ログをコピーしました")
+                                viewModel.notify(strings["linux.log_copied"])
                             }) {
                                 Icon(Icons.Rounded.ContentCopy, null, Modifier.size(16.dp))
                                 Spacer(Modifier.width(6.dp))
-                                Text("ログをコピー")
+                                Text(strings["linux.copy_log"])
                             }
                             Button(onClick = {
                                 DroidDeckDesktopHost.restartBoot(
@@ -1081,7 +1099,7 @@ fun LinuxDesktopScreen(
                                     },
                                 )
                             }) {
-                                Text("再試行")
+                                Text(strings["common.retry"])
                             }
                         }
                     }
@@ -1102,7 +1120,7 @@ fun LinuxDesktopScreen(
                     contentColor = Color.White.copy(alpha = 0.85f),
                 ),
             ) {
-                Icon(Icons.Rounded.Menu, contentDescription = "サイドバーを開く", modifier = Modifier.size(18.dp))
+                Icon(Icons.Rounded.Menu, contentDescription = strings["nav.open_sidebar"], modifier = Modifier.size(18.dp))
             }
         }
     }
