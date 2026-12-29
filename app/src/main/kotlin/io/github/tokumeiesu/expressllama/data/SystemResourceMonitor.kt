@@ -199,41 +199,78 @@ class SystemResourceMonitor(private val context: Context) {
     }
 
     private fun readProcessMemoryBreakdown(): Triple<Long, Long, String> {
-        var totalRss = 0L
+        var totalResident = 0L
         var totalSwap = 0L
         var foundLlama = false
+        var foundMobi = false
         val myPid = android.os.Process.myPid()
         runCatching {
             File("/proc").listFiles { f -> f.isDirectory && f.name.all(Char::isDigit) }?.forEach { procDir ->
                 val pid = procDir.name.toIntOrNull() ?: return@forEach
                 val cmdline = runCatching { File(procDir, "cmdline").readText() }.getOrDefault("")
                 val isLlama = cmdline.contains("llama_server") || cmdline.contains("llama-server")
-                if (pid == myPid || isLlama) {
+                val isMobi = cmdline.contains(":mobiinfer")
+                if (pid == myPid || isLlama || isMobi) {
                     if (isLlama) foundLlama = true
-                    val (rss, swap) = parseProcStatusRssSwap(File(procDir, "status"))
-                    totalRss += rss
+                    if (isMobi) foundMobi = true
+                    val (rss, swap) = parseProcResidentAndSwap(procDir)
+                    totalResident += rss
                     totalSwap += swap
                 }
             }
         }
-        val label = if (foundLlama) "app+llama-server" else "app"
-        return Triple(totalRss, totalSwap, label)
+        val label = when {
+            foundMobi -> "app+mobiinfer"
+            foundLlama -> "app+llama-server"
+            else -> "app"
+        }
+        return Triple(totalResident, totalSwap, label)
     }
 
-    private fun parseProcStatusRssSwap(statusFile: File): Pair<Long, Long> {
-        var rssKb = 0L
-        var swapKb = 0L
+    /**
+     * Reads true non-double-counted proportional resident memory (`Pss:` from `smaps_rollup`),
+     * falling back to `RssAnon + RssShmem` from `status` (excluding reclaimable clean mmap file
+     * cache that made `VmRSS` exceed total device RAM used in `ActivityManager.MemoryInfo`).
+     */
+    private fun parseProcResidentAndSwap(procDir: File): Pair<Long, Long> {
+        var pssKb = -1L
+        var swapPssKb = -1L
         runCatching {
-            statusFile.useLines { lines ->
-                lines.forEach { line ->
-                    when {
-                        line.startsWith("VmRSS:") -> rssKb = line.substringAfter(':').trim().substringBefore(' ').toLongOrNull() ?: 0L
-                        line.startsWith("VmSwap:") -> swapKb = line.substringAfter(':').trim().substringBefore(' ').toLongOrNull() ?: 0L
+            val rollup = File(procDir, "smaps_rollup")
+            if (rollup.isFile && rollup.canRead()) {
+                rollup.useLines { lines ->
+                    lines.forEach { line ->
+                        when {
+                            line.startsWith("Pss:") -> pssKb = line.substringAfter(':').trim().substringBefore(' ').toLongOrNull() ?: pssKb
+                            line.startsWith("SwapPss:") -> swapPssKb = line.substringAfter(':').trim().substringBefore(' ').toLongOrNull() ?: swapPssKb
+                        }
                     }
                 }
             }
         }
-        return (rssKb * 1024L) to (swapKb * 1024L)
+        var rssAnonKb = 0L
+        var rssShmemKb = 0L
+        var vmRssKb = 0L
+        var vmSwapKb = 0L
+        runCatching {
+            File(procDir, "status").useLines { lines ->
+                lines.forEach { line ->
+                    when {
+                        line.startsWith("RssAnon:") -> rssAnonKb = line.substringAfter(':').trim().substringBefore(' ').toLongOrNull() ?: 0L
+                        line.startsWith("RssShmem:") -> rssShmemKb = line.substringAfter(':').trim().substringBefore(' ').toLongOrNull() ?: 0L
+                        line.startsWith("VmRSS:") -> vmRssKb = line.substringAfter(':').trim().substringBefore(' ').toLongOrNull() ?: 0L
+                        line.startsWith("VmSwap:") -> vmSwapKb = line.substringAfter(':').trim().substringBefore(' ').toLongOrNull() ?: 0L
+                    }
+                }
+            }
+        }
+        val residentKb = when {
+            pssKb > 0L -> pssKb
+            rssAnonKb > 0L || rssShmemKb > 0L -> rssAnonKb + rssShmemKb
+            else -> vmRssKb
+        }
+        val swapKb = if (swapPssKb >= 0L) swapPssKb else vmSwapKb
+        return (residentKb * 1024L) to (swapKb * 1024L)
     }
 
     private fun readCpuPercent(): Pair<Int?, String> {
@@ -326,22 +363,28 @@ class SystemResourceMonitor(private val context: Context) {
     }.getOrNull()
 
     private fun readTemperatureCelsius(): Float? {
-        val batteryTemp = runCatching {
-            val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-            val raw = intent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE) ?: Int.MIN_VALUE
-            if (raw in 50..1000) raw / 10f else null
-        }.getOrNull()
-
-        val zoneMax = runCatching {
+        // Prefer real skin / battery temperature so internal CPU junction burst sensors (e.g. 105.7°C
+        // on SM8750P) are never misleadingly shown as "端末温度".
+        val skinTemp = runCatching {
             File("/sys/class/thermal").listFiles { f -> f.name.startsWith("thermal_zone") }
                 ?.mapNotNull { zone ->
+                    val type = runCatching { File(zone, "type").readText().trim().lowercase() }.getOrDefault("")
+                    val isDeviceBody = type.contains("skin") || type.contains("xo-therm") ||
+                        type.contains("quiet-therm") || type == "battery" || type.contains("rear") || type.contains("surface")
+                    if (!isDeviceBody) return@mapNotNull null
                     val raw = readFirstLong(File(zone, "temp").path) ?: return@mapNotNull null
                     val c = if (raw > 1000L) raw / 1000f else raw.toFloat()
-                    c.takeIf { it in 15f..115f }
+                    c.takeIf { it in 15f..70f }
                 }
                 ?.maxOrNull()
         }.getOrNull()
 
-        return zoneMax ?: batteryTemp
+        val batteryTemp = runCatching {
+            val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            val raw = intent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE) ?: Int.MIN_VALUE
+            if (raw in 50..800) raw / 10f else null
+        }.getOrNull()
+
+        return batteryTemp ?: skinTemp
     }
 }

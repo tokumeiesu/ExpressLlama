@@ -34,6 +34,11 @@ object AutoAcceleratorSelector {
         disableMoeCacheFit: Boolean = false,
         skipMmprojForMemory: Boolean = false,
         forceIncludeMmproj: Boolean = false,
+        extraFitReserveMiB: Int = 0,
+        forceShrinkBatch: Boolean = false,
+        forceNoMlock: Boolean = false,
+        forceFitAuto: Boolean = false,
+        forceLazyMode: Boolean = false,
     ): ResolvedLaunchConfig {
         val failedPairs = failures
             .filter { it.modelId == model.id }
@@ -77,21 +82,22 @@ object AutoAcceleratorSelector {
         }?.takeIf { engineCapabilities.supportsSpecTypeValue(it) }
 
         val deviceArg = buildDeviceArg(backend, model, hardware, overrides)
-        val (loadMode, lazyMode) = chooseLoadModes(backend, model, overrides)
+        val (baseLoadMode, baseLazyMode) = chooseLoadModes(backend, model, overrides)
+        val loadMode = if (forceLazyMode && !model.hasPerLayerEmbeddingsOrEngram) LoadMode.MMAP else baseLoadMode
+        val lazyMode = if (forceLazyMode && loadMode == LoadMode.MMAP) LazyMode.ON else baseLazyMode
         val residentBytes = model.estimatedResidentBytes
-        val heavyOverflow = residentBytes > (hardware.usableLlmRamBytes * 0.85).toLong()
         val fitAuto = backend != BackendType.CPU &&
             engineCapabilities.supportsFit &&
-            (residentBytes > (hardware.usableLlmRamBytes * 0.55).toLong() ||
-                (model.isMoe && residentBytes > (hardware.usableLlmRamBytes * 0.45).toLong()))
+            (forceFitAuto ||
+                residentBytes > (hardware.usableLlmRamBytes * 0.85).toLong() ||
+                (model.isMoe && residentBytes > (hardware.usableLlmRamBytes * 0.75).toLong()))
         val baseContextSize = chooseContextSize(hardware, model, overrides)
         val contextSize = if (overrides.contextSize > 0) baseContextSize
-        else if (residentBytes > hardware.usableLlmRamBytes) minOf(baseContextSize, 2048)
-        else if (heavyOverflow) minOf(baseContextSize, 4096)
+        else if (forceShrinkBatch) minOf(baseContextSize, 2048)
         else baseContextSize
         val threads = chooseThreads(hardware, backend)
         val threadsBatch = chooseThreadsBatch(hardware, backend, threads)
-        val (batchSize, ubatchSize) = if (heavyOverflow) (256 to 128) else chooseBatchSizes(hardware, backend)
+        val (batchSize, ubatchSize) = if (forceShrinkBatch) (256 to 128) else chooseBatchSizes(hardware, backend)
         val flashAttn = if (overrides.flashAttention != "auto") {
             overrides.flashAttention
         } else {
@@ -116,13 +122,7 @@ object AutoAcceleratorSelector {
             else if (explicitEnabled != null) sc.filePath in explicitEnabled
             else defaultOn
 
-        val mmprojDeferredForMemory = !forceIncludeMmproj && (
-            skipMmprojForMemory || (
-                explicitEnabled == null &&
-                    model.isMoe &&
-                    residentBytes > (hardware.usableLlmRamBytes * 0.65).toLong()
-                )
-            )
+        val mmprojDeferredForMemory = !forceIncludeMmproj && skipMmprojForMemory
         val mmprojPath = if (mmprojDeferredForMemory) {
             null
         } else {
@@ -142,14 +142,14 @@ object AutoAcceleratorSelector {
         )
 
         val fitTargetMiB = if (fitAuto && (backend == BackendType.OPENCL_ADRENO || backend == BackendType.VULKAN)) {
-            val osReserveMiB = ((hardware.totalRamBytes - hardware.usableLlmRamBytes) / (1024L * 1024L)).toInt()
-            // Keep ample headroom for Android OS, Compose UI, KV cache, and compute spikes so large
-            // models overflow gracefully instead of hitting LMK/OOM kills (~14.1G / 14.8G).
-            if (backend == BackendType.OPENCL_ADRENO) {
-                (osReserveMiB - 512).coerceIn(2048, 3072)
+            // Maximize usable RAM first (tight baseline reserve); progressive retries escalate
+            // extraFitReserveMiB rather than pre-emptively spilling active experts to UFS.
+            val baseTarget = if (backend == BackendType.OPENCL_ADRENO) {
+                if (hardware.totalRamBytes >= 14L * GIB) 768 else 1024
             } else {
-                osReserveMiB.coerceIn(2560, 3584)
+                if (hardware.totalRamBytes >= 14L * GIB) 1024 else 1280
             }
+            (baseTarget + extraFitReserveMiB.coerceAtLeast(0)).coerceIn(512, 4096)
         } else {
             null
         }
@@ -183,6 +183,7 @@ object AutoAcceleratorSelector {
             fitTargetMiB = fitTargetMiB,
             fitCtxSize = if (hardware.totalRamBytes >= 10L * GIB) 8192 else 4096,
             forceNoHost = forceNoHost,
+            forceNoMlock = forceNoMlock,
             disableMoeCacheFit = disableMoeCacheFit,
             threads = threads,
             threadsBatch = threadsBatch,
@@ -655,6 +656,7 @@ object AutoAcceleratorSelector {
         fitTargetMiB: Int?,
         fitCtxSize: Int = 8192,
         forceNoHost: Boolean,
+        forceNoMlock: Boolean = false,
         disableMoeCacheFit: Boolean = false,
         threads: Int,
         threadsBatch: Int,
@@ -722,8 +724,8 @@ object AutoAcceleratorSelector {
         if (deviceArg != null) {
             add("--device"); add(deviceArg)
         }
-        // Avoid mlock pinning when RAM headroom is tight (prevents Android LMK crashes).
-        if (engineCapabilities.supportsFlag("--no-mlock")) {
+        // Keep mlock available on normal attempt; only pass --no-mlock during tenacity retry.
+        if (forceNoMlock && engineCapabilities.supportsFlag("--no-mlock")) {
             add("--no-mlock")
         }
         if (fitAuto) {

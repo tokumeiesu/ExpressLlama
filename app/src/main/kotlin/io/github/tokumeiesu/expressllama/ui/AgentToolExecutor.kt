@@ -108,7 +108,7 @@ interface AgentHostCallbacks {
 class AgentToolExecutor(
     private val context: Context,
     private val linuxBridge: LinuxRuntimeBridge,
-    private val workspaceDir: File,
+    private val workspaceDirProvider: () -> File,
     private val webTools: WebTools = WebTools(),
     private val mcpClient: McpClient = McpClient(),
 ) {
@@ -122,9 +122,10 @@ class AgentToolExecutor(
         onProgress: (String) -> Unit = {},
     ): AgentToolResult = withContext(Dispatchers.IO) {
         val startMs = System.currentTimeMillis()
+        val workspaceDir = workspaceDirProvider().apply { runCatching { mkdirs() } }
         val args = runCatching { json.parseToJsonElement(call.argumentsJson.ifBlank { "{}" }).jsonObject }
             .getOrElse { JsonObject(emptyMap()) }
-        val files = FileTools(workspaceDir = workspaceDir.apply { mkdirs() }, allowFullComputer = host.allowFullComputer)
+        val files = FileTools(workspaceDir = workspaceDir, allowFullComputer = host.allowFullComputer)
 
         fun str(key: String): String = args[key]?.jsonPrimitive?.contentOrNull.orEmpty()
         fun int(key: String, def: Int): Int = args[key]?.jsonPrimitive?.intOrNull ?: def
@@ -514,7 +515,7 @@ class AgentToolExecutor(
             appendLine("Accelerators: HTP=${hw.hexagonProbeOk}(${hw.htpArch ?: "-"}) OpenCL=${hw.openClProbeOk} Vulkan=${hw.vulkanProbeOk}")
             appendLine("Linux Runtime: plugin=${linux.pluginInstalled} proot=${linux.prootReady} rootfs=${linux.rootfsInstalled} (${linux.statusDetail})")
             appendLine("SD Engine: installed=${host.sdEngine != null} models=${host.sdModels.size}")
-            appendLine("Workspace: ${workspaceDir.absolutePath}")
+            appendLine("Workspace: ${workspaceDirProvider().absolutePath}")
         }.trim()
     }
 

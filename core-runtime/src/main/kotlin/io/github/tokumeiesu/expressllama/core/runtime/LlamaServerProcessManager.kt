@@ -919,6 +919,18 @@ class LlamaServerProcessManager(
             true
         }
 
+    fun attachExternalRunning(
+        config: ResolvedLaunchConfig,
+        port: Int,
+        apiKey: String? = null,
+        detectedHtpArch: String? = null,
+        props: ServerProps? = null,
+    ) {
+        stop()
+        _serverProps.value = props
+        _state.value = ServerState.Running(port, config, detectedHtpArch, apiKey)
+    }
+
     fun stop() {
         process?.let { proc ->
             if (proc.isAlive) {

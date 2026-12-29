@@ -52,6 +52,7 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
@@ -59,6 +60,8 @@ import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Extension
+import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.FolderOff
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Lightbulb
@@ -227,7 +230,13 @@ fun ChatScreen(
     var showAttachSheet by remember { mutableStateOf(false) }
     var showErrorSheet by remember { mutableStateOf(false) }
     var showEffortMenu by remember { mutableStateOf(false) }
+    var showProjectMenu by remember { mutableStateOf(false) }
+    var showNewProjectDialog by remember { mutableStateOf(false) }
+    var newProjectName by remember { mutableStateOf("") }
     var showPermissionMenu by remember { mutableStateOf(false) }
+    val projectDirPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) viewModel.addProjectDirFromTreeUri(uri)
+    }
     var showContextSheet by remember { mutableStateOf(false) }
     var showToolsSheet by remember { mutableStateOf(false) }
     var showMonitorSheet by remember { mutableStateOf(false) }
@@ -788,7 +797,99 @@ fun ChatScreen(
                 .fillMaxWidth()
                 .padding(horizontal = 12.dp, vertical = 10.dp),
         ) {
-            Column(modifier = Modifier.padding(start = 10.dp, end = 10.dp, top = 6.dp, bottom = 8.dp)) {
+            Column(modifier = Modifier.padding(start = 10.dp, end = 10.dp, top = 8.dp, bottom = 8.dp)) {
+                // Project folder picker pill matching reference layout ([📁 ExpressLlama ⌄]).
+                val currentProjPath = settings.activeProjectDir
+                val currentProjLabel = currentProjPath?.let { File(it).name.ifBlank { it } } ?: strings["chat.project_none"]
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 4.dp, bottom = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box {
+                        Surface(
+                            onClick = { showProjectMenu = true },
+                            shape = RoundedCornerShape(10.dp),
+                            color = Color.Transparent,
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                Icon(
+                                    imageVector = if (currentProjPath != null) Icons.Rounded.Folder else Icons.Rounded.FolderOff,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(15.dp),
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Text(
+                                    text = currentProjLabel,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Icon(
+                                    Icons.Rounded.KeyboardArrowDown,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(15.dp),
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                        DropdownMenu(
+                            expanded = showProjectMenu,
+                            onDismissRequest = { showProjectMenu = false },
+                        ) {
+                            settings.recentProjectDirs.forEach { projPath ->
+                                val selected = currentProjPath == projPath
+                                val name = File(projPath).name.ifBlank { projPath }
+                                DropdownMenuItem(
+                                    leadingIcon = { Icon(Icons.Rounded.Folder, null, Modifier.size(18.dp)) },
+                                    text = {
+                                        Text(
+                                            text = name,
+                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    },
+                                    trailingIcon = if (selected) {
+                                        { Icon(Icons.Rounded.Check, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.primary) }
+                                    } else null,
+                                    onClick = {
+                                        viewModel.selectProjectDir(projPath)
+                                        showProjectMenu = false
+                                    },
+                                )
+                            }
+                            HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                            DropdownMenuItem(
+                                leadingIcon = { Icon(Icons.Rounded.CreateNewFolder, null, Modifier.size(18.dp)) },
+                                text = { Text(strings["chat.project_new"]) },
+                                onClick = {
+                                    showProjectMenu = false
+                                    newProjectName = ""
+                                    showNewProjectDialog = true
+                                },
+                            )
+                            DropdownMenuItem(
+                                leadingIcon = { Icon(Icons.Rounded.FolderOff, null, Modifier.size(18.dp)) },
+                                text = { Text(strings["chat.project_none"]) },
+                                trailingIcon = if (currentProjPath == null) {
+                                    { Icon(Icons.Rounded.Check, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.primary) }
+                                } else null,
+                                onClick = {
+                                    viewModel.selectProjectDir(null)
+                                    showProjectMenu = false
+                                },
+                            )
+                        }
+                    }
+                }
+
                 TextField(
                     value = input,
                     onValueChange = { input = it },
@@ -1311,6 +1412,56 @@ fun ChatScreen(
                 }
             }
         }
+    }
+
+    if (showNewProjectDialog) {
+        AlertDialog(
+            onDismissRequest = { showNewProjectDialog = false },
+            title = { Text(strings["chat.project_dialog_title"]) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = newProjectName,
+                        onValueChange = { newProjectName = it },
+                        label = { Text(strings["chat.project_name_hint"]) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Text(
+                        StoragePaths.DEFAULT_PROJECTS_DIR,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            showNewProjectDialog = false
+                            projectDirPicker.launch(null)
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Icon(Icons.Rounded.Folder, null, Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(strings["chat.project_pick_saf"])
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = newProjectName.isNotBlank(),
+                    onClick = {
+                        viewModel.createAndSelectProjectSubdir(newProjectName)
+                        showNewProjectDialog = false
+                    },
+                ) {
+                    Text(strings["chat.project_create"])
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showNewProjectDialog = false }) {
+                    Text(strings["common.cancel"])
+                }
+            },
+        )
     }
 
     if (showModelPicker) {

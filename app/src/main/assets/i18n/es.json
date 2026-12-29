@@ -348,5 +348,16 @@
   "enum.tool_cat.schedule": "Programación",
   "enum.tool_cat.interaction": "Consulta usuario",
   "enum.tool_cat.skills": "Habilidades y MCP",
-  "enum.tool_cat.media": "Imágenes (diffusion.cpp)"
+  "enum.tool_cat.media": "Imágenes (diffusion.cpp)",
+  "chat.project_none": "Sin proyecto",
+  "chat.project_new": "Nuevo proyecto",
+  "chat.project_dialog_title": "Nueva carpeta de proyecto",
+  "chat.project_name_hint": "Nombre (bajo Documents/ExpressLlama)",
+  "chat.project_create": "Crear y usar",
+  "chat.project_pick_saf": "Elegir carpeta existente (SAF)",
+  "settings.engine_pref": "Motor LLM preferido",
+  "settings.mobiinfer_embedded_status": "MobiInfer integrado %s: %s (%s / %s)",
+  "enum.engine_pref.auto": "Auto (óptimo)",
+  "enum.engine_pref.mobiinfer": "MobiInfer integrado",
+  "enum.engine_pref.llama_cpp": "Plugin llama.cpp"
 }

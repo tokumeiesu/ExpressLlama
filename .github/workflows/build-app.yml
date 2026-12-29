@@ -160,8 +160,73 @@ jobs:
             dist/whisper-jnilibs/*
             dist/whisper-assets/*
 
+  fetch-embedded-mobiinfer:
+    runs-on: ubuntu-24.04
+    env:
+      MOBI_TAG: v0.5.14
+      MOBI_APK: MobiInfer-Android-v0.5.14.apk
+    steps:
+      - name: Restore cached embedded MobiInfer libs
+        id: cache-mobi
+        uses: actions/cache@v4
+        with:
+          path: |
+            dist/mobiinfer-jnilibs
+            dist/mobiinfer-assets
+          key: embedded-mobiinfer-${{ env.MOBI_TAG }}-core20-v1
+
+      - name: Download, SHA-256 verify, and extract core MobiInfer native libs
+        if: steps.cache-mobi.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/mobi" dist/mobiinfer-jnilibs dist/mobiinfer-assets
+          BASE="https://github.com/IPADS-SAI/Mobiinfer-Android/releases/download/${MOBI_TAG}"
+          curl -fSL --retry 3 -o "$RUNNER_TEMP/mobi/${MOBI_APK}" "${BASE}/${MOBI_APK}"
+          curl -fSL --retry 3 -o "$RUNNER_TEMP/mobi/SHA256SUMS" "${BASE}/SHA256SUMS"
+          (cd "$RUNNER_TEMP/mobi" && grep " ${MOBI_APK}$" SHA256SUMS | sha256sum -c -)
+          LIBS=(
+            libggml-base.so
+            libggml-cpu.so
+            libggml-cpu-v86.so
+            libggml-hexagon.so
+            libggml-htp-v73.so
+            libggml-htp-v75.so
+            libggml-htp-v79.so
+            libggml-htp-v81.so
+            libggml-htp-v85.so
+            libggml-vulkan.so
+            libggml.so
+            libkleidiai.so
+            libllama-common.so
+            libllama.so
+            libmobi_cpu_probe.so
+            libmobiinfer.so
+            libmobitalloc.so
+            libmtmd.so
+            libomni.so
+            libomp.so
+          )
+          ZIP_PATHS=()
+          for lib in "${LIBS[@]}"; do
+            ZIP_PATHS+=("lib/arm64-v8a/${lib}")
+          done
+          unzip -o -j "$RUNNER_TEMP/mobi/${MOBI_APK}" "${ZIP_PATHS[@]}" -d dist/mobiinfer-jnilibs
+          chmod 0755 dist/mobiinfer-jnilibs/*.so
+          cat > dist/mobiinfer-assets/mobiinfer-engine-meta.json <<EOF
+          {"versionTag":"${MOBI_TAG}","backends":["hexagon","vulkan","cpu-v86","cpu"]}
+          EOF
+          ls -lh dist/mobiinfer-jnilibs/
+
+      - name: Upload embedded MobiInfer native artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: embedded-mobiinfer-native
+          path: |
+            dist/mobiinfer-jnilibs/*
+            dist/mobiinfer-assets/*
+
   build-and-test:
-    needs: [build-native-linux, build-native-sd, build-native-whisper]
+    needs: [build-native-linux, build-native-sd, build-native-whisper, fetch-embedded-mobiinfer]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -188,8 +253,10 @@ jobs:
           cp -f dist/native-in/embedded-sd-native/sd-assets/sd-engine-meta.json app/src/main/assets/
           cp -f dist/native-in/embedded-whisper-native/whisper-jnilibs/*.so app/src/main/jniLibs/arm64-v8a/
           cp -f dist/native-in/embedded-whisper-native/whisper-assets/whisper-engine-meta.json app/src/main/assets/
+          cp -f dist/native-in/embedded-mobiinfer-native/mobiinfer-jnilibs/*.so app/src/main/jniLibs/arm64-v8a/
+          cp -f dist/native-in/embedded-mobiinfer-native/mobiinfer-assets/mobiinfer-engine-meta.json app/src/main/assets/
           chmod 0755 app/src/main/jniLibs/arm64-v8a/*.so
-          ls -lh app/src/main/jniLibs/arm64-v8a/ app/src/main/assets/sd-engine-meta.json app/src/main/assets/whisper-engine-meta.json
+          ls -lh app/src/main/jniLibs/arm64-v8a/ app/src/main/assets/sd-engine-meta.json app/src/main/assets/whisper-engine-meta.json app/src/main/assets/mobiinfer-engine-meta.json
 
       - name: Restore signing keystore (optional secret)
         env:
@@ -242,7 +309,7 @@ jobs:
             --manifest dist/manifest.json --kind app --apk "dist/${APK_NAME}" \
             --version-name "$VERSION" --version-code "${GITHUB_RUN_NUMBER}" \
             --download-url "$URL" --signer-sha256 "$SIGNER_SHA" --channel stable \
-            --notes "ExpressLlama ${VERSION} (DroidDeck Linux + stable-diffusion.cpp + whisper.cpp 完全内蔵)"
+            --notes "ExpressLlama ${VERSION} (DroidDeck Linux Audio/Store + MobiInfer 内蔵 + stable-diffusion.cpp + whisper.cpp 完全内蔵)"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "dist/${APK_NAME}" "dist/manifest.json" --clobber
           else

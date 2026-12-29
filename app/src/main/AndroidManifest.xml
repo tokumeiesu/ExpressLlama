@@ -67,6 +67,17 @@
             android:exported="false"
             android:foregroundServiceType="dataSync" />
 
+        <!-- Embedded MobiInfer-Android engine isolated process (no separate plugin APK) -->
+        <service
+            android:name=".mobiinfer.MobiInferService"
+            android:exported="false"
+            android:process=":mobiinfer"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Embedded on-device MobiInfer LLM inference engine" />
+        </service>
+
         <!-- Official Shizuku API provider so ExpressLlama appears directly in Shizuku's authorized apps list -->
         <provider
             android:name="rikka.shizuku.ShizukuProvider"

@@ -10,6 +10,7 @@ object StoragePaths {
     const val DEFAULT_SD_MODELS_DIR = "/storage/emulated/0/Download/ExpressLlama/sd"
     const val DEFAULT_WHISPER_MODELS_DIR = "/storage/emulated/0/Download/ExpressLlama/whisper"
     const val DEFAULT_LINUX_DIR = "/storage/emulated/0/Download/ExpressLlama/linux"
+    const val DEFAULT_PROJECTS_DIR = "/storage/emulated/0/Documents/ExpressLlama"
     const val APP_MEDIA_FALLBACK_SUBDIR = "Android/media/io.github.tokumeiesu.expressllama/models"
 
     /**

@@ -54,10 +54,19 @@ enum class AppThemeMode(val label: String) {
     DARK("ダーク"),
 }
 
+enum class EnginePreference {
+    AUTO,
+    MOBIINFER_EMBEDDED,
+    LLAMA_CPP_PLUGIN,
+}
+
 @Serializable
 data class AppSettings(
     val modelsDir: String = StoragePaths.DEFAULT_SHARED_MODELS_DIR,
     val extraScanDirs: List<String> = emptyList(),
+    val activeProjectDir: String? = StoragePaths.DEFAULT_PROJECTS_DIR,
+    val recentProjectDirs: List<String> = listOf(StoragePaths.DEFAULT_PROJECTS_DIR),
+    val enginePreference: EnginePreference = EnginePreference.AUTO,
     val githubRepo: String = BuildConfig.DEFAULT_GITHUB_REPO,
     val hfToken: String = "",
     val dynamicColor: Boolean = true,
@@ -108,6 +117,10 @@ class AppSettingsStore @Inject constructor(
     private object Keys {
         val MODELS_DIR = stringPreferencesKey("models_dir")
         val EXTRA_SCAN_DIRS = stringPreferencesKey("extra_scan_dirs")
+        val ACTIVE_PROJECT_DIR = stringPreferencesKey("active_project_dir")
+        val ACTIVE_PROJECT_NONE = booleanPreferencesKey("active_project_none")
+        val RECENT_PROJECT_DIRS = stringPreferencesKey("recent_project_dirs")
+        val ENGINE_PREFERENCE = stringPreferencesKey("engine_preference")
         val GITHUB_REPO = stringPreferencesKey("github_repo")
         val HF_TOKEN = stringPreferencesKey("hf_token")
         val DYNAMIC_COLOR = booleanPreferencesKey("dynamic_color")
@@ -167,6 +180,15 @@ class AppSettingsStore @Inject constructor(
             }
             prefs[Keys.MODELS_DIR] = next.modelsDir
             prefs[Keys.EXTRA_SCAN_DIRS] = json.encodeToString(next.extraScanDirs)
+            if (next.activeProjectDir == null) {
+                prefs[Keys.ACTIVE_PROJECT_NONE] = true
+                prefs.remove(Keys.ACTIVE_PROJECT_DIR)
+            } else {
+                prefs[Keys.ACTIVE_PROJECT_NONE] = false
+                prefs[Keys.ACTIVE_PROJECT_DIR] = next.activeProjectDir
+            }
+            prefs[Keys.RECENT_PROJECT_DIRS] = json.encodeToString(next.recentProjectDirs.distinct().take(12))
+            prefs[Keys.ENGINE_PREFERENCE] = next.enginePreference.name
             prefs[Keys.GITHUB_REPO] = next.githubRepo
             prefs[Keys.HF_TOKEN] = next.hfToken
             prefs[Keys.DYNAMIC_COLOR] = next.colorTheme == AppColorTheme.DYNAMIC
@@ -219,6 +241,13 @@ class AppSettingsStore @Inject constructor(
     private fun readFrom(p: Preferences): AppSettings = AppSettings(
         modelsDir = p[Keys.MODELS_DIR] ?: StoragePaths.DEFAULT_SHARED_MODELS_DIR,
         extraScanDirs = decode(p[Keys.EXTRA_SCAN_DIRS], emptyList()),
+        activeProjectDir = if (p[Keys.ACTIVE_PROJECT_NONE] == true) null
+        else (p[Keys.ACTIVE_PROJECT_DIR] ?: StoragePaths.DEFAULT_PROJECTS_DIR),
+        recentProjectDirs = decode(p[Keys.RECENT_PROJECT_DIRS], listOf(StoragePaths.DEFAULT_PROJECTS_DIR))
+            .ifEmpty { listOf(StoragePaths.DEFAULT_PROJECTS_DIR) },
+        enginePreference = p[Keys.ENGINE_PREFERENCE]
+            ?.let { runCatching { EnginePreference.valueOf(it) }.getOrNull() }
+            ?: EnginePreference.AUTO,
         githubRepo = p[Keys.GITHUB_REPO] ?: BuildConfig.DEFAULT_GITHUB_REPO,
         hfToken = p[Keys.HF_TOKEN].orEmpty(),
         dynamicColor = p[Keys.DYNAMIC_COLOR] ?: true,

@@ -348,5 +348,16 @@
   "enum.tool_cat.schedule": "일정",
   "enum.tool_cat.interaction": "사용자 확인",
   "enum.tool_cat.skills": "스킬·MCP",
-  "enum.tool_cat.media": "이미지 생성 (diffusion.cpp)"
+  "enum.tool_cat.media": "이미지 생성 (diffusion.cpp)",
+  "chat.project_none": "프로젝트 없음",
+  "chat.project_new": "새 프로젝트",
+  "chat.project_dialog_title": "새 프로젝트 폴더",
+  "chat.project_name_hint": "폴더 이름 (Documents/ExpressLlama 하위)",
+  "chat.project_create": "만들고 사용",
+  "chat.project_pick_saf": "기존 폴더 선택 (SAF)",
+  "settings.engine_pref": "우선 LLM 엔진",
+  "settings.mobiinfer_embedded_status": "내장 MobiInfer %s: %s (%s / %s)",
+  "enum.engine_pref.auto": "자동 (최적)",
+  "enum.engine_pref.mobiinfer": "내장 MobiInfer",
+  "enum.engine_pref.llama_cpp": "llama.cpp 플러그인"
 }

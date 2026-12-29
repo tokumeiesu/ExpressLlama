@@ -348,5 +348,16 @@
   "enum.tool_cat.schedule": "Schedule",
   "enum.tool_cat.interaction": "User Prompt",
   "enum.tool_cat.skills": "Skills & MCP",
-  "enum.tool_cat.media": "Image Gen (diffusion.cpp)"
+  "enum.tool_cat.media": "Image Gen (diffusion.cpp)",
+  "chat.project_none": "No project",
+  "chat.project_new": "New project",
+  "chat.project_dialog_title": "New project folder",
+  "chat.project_name_hint": "Folder name (under Documents/ExpressLlama)",
+  "chat.project_create": "Create & use",
+  "chat.project_pick_saf": "Pick existing folder (SAF)",
+  "settings.engine_pref": "Preferred LLM engine",
+  "settings.mobiinfer_embedded_status": "Embedded MobiInfer %s: %s (%s / %s)",
+  "enum.engine_pref.auto": "Auto (best)",
+  "enum.engine_pref.mobiinfer": "Embedded MobiInfer",
+  "enum.engine_pref.llama_cpp": "llama.cpp plugin"
 }

@@ -117,7 +117,7 @@ class LinuxRuntimeBridge(private val context: Context) {
     fun stageDroidDeckOverlay(force: Boolean = false) {
         val root = rootfsDir()
         if (!root.isDirectory) return
-        val stamp = File(root, ".expressllama-overlay-v7")
+        val stamp = File(root, ".expressllama-overlay-v8")
         if (!force && stamp.isFile &&
             File(root, "usr/local/bin/droiddeck-session").isFile &&
             File(root, "usr/local/bin/droiddeck-desktop").isFile
@@ -146,6 +146,9 @@ class LinuxRuntimeBridge(private val context: Context) {
         }
         runCatching {
             copyTree("droiddeck-overlay")
+            val bwrapFile = File(root, "etc/droiddeck/bwrap-socket")
+            bwrapFile.parentFile?.mkdirs()
+            bwrapFile.writeText("${context.packageName}.bwrap")
             stamp.writeText("ok\n")
         }
     }
@@ -388,7 +391,8 @@ class LinuxRuntimeBridge(private val context: Context) {
             add("DD_SYNC=1")
             add("DD_SYNC_FALLBACK=1")
             add("DD_FSYNC_FIRST=1")
-            add("PULSE_SERVER=unix:$GUEST_RUNTIME_DIR/pulse/native")
+            add("DROIDDECK_BWRAP_SOCKET=${context.packageName}.bwrap")
+            add("PULSE_SERVER=unix:${File(context.filesDir, "pulseaudio/PS0").absolutePath}")
             val resolvedIcd = linuxVulkanIcdPath?.takeIf { File(it).isFile } ?: vulkanIcd()?.absolutePath
             resolvedIcd?.let { icd ->
                 add("VK_ICD_FILENAMES=$icd")
@@ -552,6 +556,7 @@ class LinuxRuntimeBridge(private val context: Context) {
             "Xwayland",
             "pipewire",
             "wireplumber",
+            "libpulseaudio.so",
             "dbus-daemon",
             "/linuxfs",
         )

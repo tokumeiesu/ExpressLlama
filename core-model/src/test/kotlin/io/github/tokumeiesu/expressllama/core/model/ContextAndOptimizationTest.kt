@@ -119,7 +119,7 @@ class ContextAndOptimizationTest {
     }
 
     @Test
-    fun autoAccelerator_defersMmprojOnTightRamMoeUnlessForcedAndUses2Checkpoints() {
+    fun autoAccelerator_keepsMmprojByDefaultAndDefersOnlyDuringMemoryRetry() {
         val model = ModelAsset(
             id = "qwen4-tight",
             displayName = "Qwen4-35B-A3B-AD-IQ2_XXS",
@@ -137,16 +137,28 @@ class ContextAndOptimizationTest {
         )
         val caps = EngineCapabilities.parseHelpOutput("--ctx-checkpoints --mmproj --fit --load-mode --lazy-mode", 13733)
 
-        val textCfg = AutoAcceleratorSelector.resolve(
+        // Default attempt maximizes RAM & keeps mmproj attached unless a retry explicitly skips it.
+        val defaultCfg = AutoAcceleratorSelector.resolve(
             hardware = sm8750p,
             model = model,
             engineNativeLibDir = "/lib",
             installedVariant = EngineVariant.SNAPDRAGON,
             engineCapabilities = caps,
         )
-        assertNull(textCfg.mmprojPath)
-        assertTrue(textCfg.cliArgs.contains("--ctx-checkpoints") && textCfg.cliArgs.contains("2"))
-        assertTrue(textCfg.reasonSummary.contains("mmproj省略"))
+        assertEquals("/models/mmproj-BF16.gguf", defaultCfg.mmprojPath)
+        assertTrue(defaultCfg.cliArgs.contains("--ctx-checkpoints") && defaultCfg.cliArgs.contains("2"))
+
+        // Tenacity retry stage 1 sets skipMmprojForMemory = true.
+        val retryCfg = AutoAcceleratorSelector.resolve(
+            hardware = sm8750p,
+            model = model,
+            engineNativeLibDir = "/lib",
+            installedVariant = EngineVariant.SNAPDRAGON,
+            engineCapabilities = caps,
+            skipMmprojForMemory = true,
+        )
+        assertNull(retryCfg.mmprojPath)
+        assertTrue(retryCfg.reasonSummary.contains("mmproj省略"))
 
         val visionCfg = AutoAcceleratorSelector.resolve(
             hardware = sm8750p,

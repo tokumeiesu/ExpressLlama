@@ -19,9 +19,9 @@ class V14OptimizationTest {
             openClProbeOk = true,
             supportsOpenCl = true,
         )
-        // Tighter OS reserve (3.2 GiB on >=14 GiB) prevents LMK/OOM kills on TB322FC while keeping >11 GiB.
-        assertTrue(hw.usableLlmRamBytes > 11L * gib)
-        assertTrue(hw.usableLlmRamBytes < 12.5 * gib)
+        // Maximize usable RAM (~13.3 GiB on 14.8 GiB TB322FC); retries escalate reserve on failure.
+        assertTrue(hw.usableLlmRamBytes > 12.8 * gib)
+        assertTrue(hw.usableLlmRamBytes < 13.8 * gib)
     }
 
     @Test
@@ -41,7 +41,7 @@ class V14OptimizationTest {
             displayName = "Qwen4-35B-A3B-IQ2_XXS",
             repoId = "AtomicChat/Qwen4",
             primaryFilePath = "/tmp/qwen4.gguf",
-            totalSizeBytes = 17L * gib,
+            totalSizeBytes = 20L * gib,
             lazyDiskBytes = 10L * gib,
             quantLabel = "IQ2_XXS",
             quantKind = GgufQuantKind.I_QUANT,
@@ -66,13 +66,62 @@ class V14OptimizationTest {
         val fitIdx = cfg.cliArgs.indexOf("--fit-target")
         assertTrue(fitIdx >= 0)
         val targetMiB = cfg.cliArgs[fitIdx + 1].toInt()
-        assertTrue("Expected safe OOM-preventing fit-target 2048..3072 MiB, got $targetMiB", targetMiB in 2048..3072)
+        assertTrue("Expected tight RAM-maximizing fit-target 768..1280 MiB, got $targetMiB", targetMiB in 768..1280)
         assertEquals(0.25f, cfg.draftPMin)
         assertTrue("--direct-io" in cfg.cliArgs)
         assertEquals("4", cfg.env["LLAMA_MOE_IO_THREADS"])
         assertEquals("1", cfg.env["LLAMA_MOE_AUTO_WINDOW"])
         assertEquals("1", cfg.env["LLAMA_MOE_DYNAMIC_WINDOW"])
         assertEquals("1", cfg.env["LLAMA_MOE_CHUNK_PAGING"])
+    }
+
+    @Test
+    fun tenacityRetryEscalatesFitReserveBatchAndNoMlock() {
+        val hw = HardwareProfile(
+            socManufacturer = "Qualcomm",
+            socModel = "SM8750P",
+            gpuVendor = GpuVendor.QUALCOMM_ADRENO,
+            gpuName = "Adreno (TM) 830",
+            totalRamBytes = (14.8 * gib).toLong(),
+            cpuCores = 8,
+            openClProbeOk = true,
+            supportsOpenCl = true,
+        )
+        val model = ModelAsset(
+            id = "dense-14b",
+            displayName = "Model-14B",
+            repoId = "Test/Model-14B",
+            primaryFilePath = "/tmp/m.gguf",
+            totalSizeBytes = 9L * gib,
+            quantLabel = "Q4_K_M",
+            quantKind = GgufQuantKind.K_QUANT,
+        )
+        val caps = EngineCapabilities(
+            supportedFlags = setOf("--fit", "--fit-target", "--no-mlock", "--batch-size", "--ubatch-size", "--lazy-mode"),
+            probedAtBuild = 13791,
+        )
+        val retryCfg = AutoAcceleratorSelector.resolve(
+            hardware = hw,
+            model = model,
+            engineNativeLibDir = "/lib",
+            installedVariant = EngineVariant.SNAPDRAGON,
+            engineCapabilities = caps,
+            extraFitReserveMiB = 1024,
+            forceShrinkBatch = true,
+            forceNoMlock = true,
+            forceFitAuto = true,
+            forceLazyMode = true,
+        )
+        val fitIdx = retryCfg.cliArgs.indexOf("--fit-target")
+        assertTrue(fitIdx >= 0)
+        assertEquals(1792, retryCfg.cliArgs[fitIdx + 1].toInt())
+        assertTrue("--no-mlock" in retryCfg.cliArgs)
+        val bIdx = retryCfg.cliArgs.indexOf("-b")
+        assertEquals("256", retryCfg.cliArgs[bIdx + 1])
+        val ubIdx = retryCfg.cliArgs.indexOf("-ub")
+        assertEquals("128", retryCfg.cliArgs[ubIdx + 1])
+        assertEquals(LazyMode.ON, retryCfg.lazyMode)
+        assertTrue(retryCfg.fitAuto)
     }
 
     @Test

@@ -500,16 +500,17 @@ data class HardwareProfile(
 
     /**
      * Adaptive usable RAM budget for model + sidecar + KV cache.
-     * On >=14 GiB devices (e.g. 14.8 GB Snapdragon 8 Elite tablets), reserving 3.2 GiB keeps
-     * hot MoE experts and KV cache in RAM while preventing Android lmkd/OOM kills on large models.
+     * Maximize free RAM utilization while keeping a lean Android OS floor;
+     * crash resilience is achieved through progressive tenacity retries in loadModelInternal()
+     * rather than pre-emptively starving RAM and spilling unnecessarily to UFS.
      */
     val usableLlmRamBytes: Long
         get() = if (totalRamBytes > 0L) {
             val gib = 1024L * 1024L * 1024L
             val reserve = when {
-                totalRamBytes >= 14L * gib -> (3.2 * gib).toLong()
-                totalRamBytes >= 10L * gib -> (3.0 * gib).toLong()
-                else -> (2.8 * gib).toLong()
+                totalRamBytes >= 14L * gib -> (1.5 * gib).toLong()
+                totalRamBytes >= 10L * gib -> (1.8 * gib).toLong()
+                else -> (2.0 * gib).toLong()
             }
             (totalRamBytes - reserve).coerceAtLeast(gib)
         } else {

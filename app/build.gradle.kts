@@ -71,6 +71,8 @@ android {
             // Keep executables (libproot.so, libproot-loader.so, libsd_cli.so) extracted to nativeLibraryDir
             // so Android 10+ (targetSdk 36) permits execve() while compressing them inside the APK.
             useLegacyPackaging = true
+            // Preserve Hexagon DSP ELF skels from embedded MobiInfer-Android (strip corrupts DSP6 ELF).
+            keepDebugSymbols.add("**/libggml-htp-*.so")
         }
     }
 }

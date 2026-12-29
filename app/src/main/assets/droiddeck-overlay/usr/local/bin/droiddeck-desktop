@@ -36,8 +36,7 @@ if [ -r /usr/local/bin/droiddeck-chromium-desktop ] &&
 fi
 sh /usr/local/bin/droiddeck-diversion-stub /usr/bin/pkexec /usr/local/bin/pkexec migrate
 sh /usr/local/bin/droiddeck-diversion-stub /usr/lib/snapd/snap-confine /usr/local/bin/droiddeck-snap-confine migrate
-ln -sf /usr/local/bin/droiddeck-steam-launch /usr/local/bin/steamdeck-steam 2>/dev/null
-ln -sf /usr/local/bin/droiddeck-steam-shim /usr/local/bin/steam 2>/dev/null
+rm -f /usr/local/bin/steamdeck-steam /usr/local/bin/steam /usr/share/applications/droiddeck-return-gaming.desktop /usr/share/applications/steamdeck-steam.desktop /usr/share/applications/steamdeck-bigpicture.desktop 2>/dev/null || true
 python3 /usr/local/bin/droiddeck-desktop-games 2>&1 | sed 's/^/[games] /'
 python3 /usr/local/bin/droiddeck-desktop-programs 2>&1 | sed 's/^/[programs] /'
 # Plasma lays out the SteamOS panel only for a profile without one. The layout is written at every
@@ -123,11 +122,11 @@ LAYOUT
 fi
 dd_panel_rc="${XDG_CONFIG_HOME:-$HOME/.config}/plasma-org.kde.plasma.desktop-appletsrc"
 dd_panel_stamp="${XDG_CONFIG_HOME:-$HOME/.config}/droiddeck-panel-layout"
-if [ "$dd_layout_installed" -eq 1 ] && [ "$(cat "$dd_panel_stamp" 2>/dev/null)" != steamos-expressllama-3 ]; then
-  dd_panel_backup="$dd_panel_rc.before-steamos-3"
+if [ "$dd_layout_installed" -eq 1 ] && [ "$(cat "$dd_panel_stamp" 2>/dev/null)" != steamos-expressllama-4 ]; then
+  dd_panel_backup="$dd_panel_rc.before-steamos-4"
   [ -e "$dd_panel_backup" ] && dd_panel_backup="$dd_panel_backup.$$"
   if [ ! -f "$dd_panel_rc" ] || mv "$dd_panel_rc" "$dd_panel_backup"; then
-    mkdir -p "$(dirname "$dd_panel_stamp")" && echo steamos-expressllama-3 > "$dd_panel_stamp"
+    mkdir -p "$(dirname "$dd_panel_stamp")" && echo steamos-expressllama-4 > "$dd_panel_stamp"
   fi
 fi
 # startplasma applies this file over the session environment, and keeps what an earlier session wrote.
@@ -165,10 +164,18 @@ export APPIMAGE_EXTRACT_AND_RUN=1
 [ -e /etc/xdg/kiorc ] || printf '[Executable scripts]\nbehaviourOnLaunch=execute\n' >/etc/xdg/kiorc 2>/dev/null
 desktop_dir=$(xdg-user-dir DESKTOP 2>/dev/null); [ -n "$desktop_dir" ] && [ "$desktop_dir" != "$HOME" ] || desktop_dir=$HOME/Desktop
 mkdir -p "$desktop_dir" "$HOME/.config"
-rm -f "$desktop_dir/Return.desktop" "$desktop_dir/steam.desktop" "$desktop_dir/Steam.desktop" "$desktop_dir/droiddeck-return-gaming.desktop" "$desktop_dir/steamdeck-steam.desktop" 2>/dev/null || true
+rm -f "$desktop_dir/Return.desktop" "$desktop_dir/steam.desktop" "$desktop_dir/Steam.desktop" "$desktop_dir/droiddeck-return-gaming.desktop" "$desktop_dir/steamdeck-steam.desktop" "$desktop_dir/steamdeck-bigpicture.desktop" 2>/dev/null || true
+find "$desktop_dir" -maxdepth 1 -type f \( -iname '*return*gaming*.desktop' -o -iname '*steam*.desktop' \) -delete 2>/dev/null || true
 touch "$HOME/.config/droiddeck-desktop-icons"
 if command -v flatpak >/dev/null 2>&1 && [ ! -d /var/lib/pacman ]; then
-  FLATPAK_BWRAP=/usr/local/bin/droiddeck-bwrap flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo >/dev/null 2>&1 &
+  export FLATPAK_BWRAP=/usr/local/bin/droiddeck-bwrap
+  (
+    FLATPAK_BWRAP=/usr/local/bin/droiddeck-bwrap flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo 2>&1 | sed 's/^/[flatpak] /'
+    if command -v pactl >/dev/null 2>&1; then
+      pactl set-sink-mute @DEFAULT_SINK@ 0 >/dev/null 2>&1 || true
+      pactl set-sink-volume @DEFAULT_SINK@ 100% >/dev/null 2>&1 || true
+    fi
+  ) &
 fi
 # Android counts the desktop's programs against an app's limit of 32. Off unless the user turns them
 # back on in Autostart: Discover's update notifier (the packages follow DroidDeck's releases, and it
@@ -285,6 +292,48 @@ fi
 return_gaming=/run/droiddeck/return-gaming
 mkdir -p /run/droiddeck
 rm -f "$return_gaming"
+# Start system D-Bus with DroidDeck's PackageKit + PolicyKit1 service directory so Discover works.
+mkdir -p /run/dbus /usr/local/share/droiddeck
+if [ ! -S /run/dbus/system_bus_socket ] && command -v dbus-daemon >/dev/null 2>&1; then
+  cat > /usr/local/share/droiddeck/system-bus.conf <<'BUSCONF'
+<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>system</type>
+  <listen>unix:path=/run/dbus/system_bus_socket</listen>
+  <auth>EXTERNAL</auth>
+  <servicedir>/usr/share/droiddeck/system-services</servicedir>
+  <policy context="default">
+    <allow user="*"/>
+    <allow own="*"/>
+    <allow send_destination="*"/>
+    <allow receive_sender="*"/>
+  </policy>
+</busconfig>
+BUSCONF
+  rm -f /run/dbus/system_bus_socket
+  dbus-daemon --config-file=/usr/local/share/droiddeck/system-bus.conf --nofork --nopidfile >/tmp/system-dbus.log 2>&1 &
+  for _d in $(seq 1 20); do
+    [ -S /run/dbus/system_bus_socket ] && break
+    sleep 0.1
+  done
+fi
+if [ -S /run/dbus/system_bus_socket ]; then
+  export DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket
+fi
+# Ensure PulseAudio sink starts unmuted at 100% volume (also re-applied once plasma boots).
+if command -v pactl >/dev/null 2>&1; then
+  (
+    for _p in $(seq 1 30); do
+      if pactl info >/dev/null 2>&1; then
+        pactl set-sink-mute @DEFAULT_SINK@ 0 >/dev/null 2>&1 || true
+        pactl set-sink-volume @DEFAULT_SINK@ 100% >/dev/null 2>&1 || true
+        break
+      fi
+      sleep 0.5
+    done
+  ) &
+fi
 echo "== droiddeck-desktop: Plasma on $WAYLAND_DISPLAY"
 # Apply default 200% HiDPI scale once per profile (users can still override in System Settings).
 if [ ! -e "$HOME/.config/expressllama-scale-200-done" ]; then

@@ -52,6 +52,7 @@ import io.github.tokumeiesu.expressllama.data.AppSettings
 import io.github.tokumeiesu.expressllama.data.AppSettingsStore
 import io.github.tokumeiesu.expressllama.data.DownloadTaskState
 import io.github.tokumeiesu.expressllama.data.EngineForegroundService
+import io.github.tokumeiesu.expressllama.data.EnginePreference
 import io.github.tokumeiesu.expressllama.data.LinuxInputMode
 import io.github.tokumeiesu.expressllama.data.ModelDownloadManager
 import io.github.tokumeiesu.expressllama.data.SystemMetrics
@@ -114,9 +115,14 @@ import io.github.tokumeiesu.expressllama.core.runtime.WhisperModelScanner
 import io.github.tokumeiesu.expressllama.core.runtime.WhisperRunner
 import io.github.tokumeiesu.expressllama.data.WhisperVoiceRecorder
 import android.provider.DocumentsContract
+import io.github.tokumeiesu.expressllama.linux.BwrapSpawner
 import io.github.tokumeiesu.expressllama.linux.DroidDeckDesktopInstaller
+import io.github.tokumeiesu.expressllama.linux.DroidDeckDeviceControls
 import io.github.tokumeiesu.expressllama.linux.DroidDeckDriverManager
+import io.github.tokumeiesu.expressllama.linux.DroidDeckPulseAudioHost
 import io.github.tokumeiesu.expressllama.linux.LinuxInstallProgress
+import io.github.tokumeiesu.expressllama.mobiinfer.MobiInferEngineInfo
+import io.github.tokumeiesu.expressllama.mobiinfer.MobiInferProcessClient
 import io.github.tokumeiesu.expressllama.data.AgentScheduleWorker
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.serialization.encodeToString
@@ -189,12 +195,79 @@ class MainViewModel @Inject constructor(
     private val diffusionRunner = DiffusionRunner()
     private val whisperRunner = WhisperRunner()
     private val whisperRecorder = WhisperVoiceRecorder(context)
-    private val workspaceDir = File(context.filesDir, "agent-workspace").apply { mkdirs() }
+    private val mobiInferClient = MobiInferProcessClient(context)
+    private val _mobiInferInfo = MutableStateFlow(mobiInferClient.inspect())
+    val mobiInferInfo: StateFlow<MobiInferEngineInfo> = _mobiInferInfo.asStateFlow()
+    @Volatile private var activeEngineIsMobiInfer: Boolean = false
     private val skillsDir = File(context.filesDir, "skills").apply { mkdirs() }
     private val generatedImagesDir = File(context.filesDir, "generated").apply { mkdirs() }
     private val slotSaveDir = File(context.noBackupFilesDir, "llama-slots").apply { mkdirs() }
-    private val toolExecutor = AgentToolExecutor(context, linuxBridge, workspaceDir)
+    private val toolExecutor = AgentToolExecutor(context, linuxBridge, { activeWorkspaceDir() })
     private val resourceMonitor = SystemResourceMonitor(context)
+
+    fun activeWorkspaceDir(): File {
+        val configured = settings.value.activeProjectDir?.takeIf { it.isNotBlank() }
+        if (configured != null) {
+            val dir = File(configured)
+            val ok = runCatching { dir.mkdirs(); dir.isDirectory && dir.canWrite() }.getOrDefault(false)
+            if (ok) return dir
+        }
+        val fallbackDocs = File(StoragePaths.DEFAULT_PROJECTS_DIR)
+        if (runCatching { fallbackDocs.mkdirs(); fallbackDocs.isDirectory && fallbackDocs.canWrite() }.getOrDefault(false)) {
+            return fallbackDocs
+        }
+        return (context.getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS)
+            ?: File(context.filesDir, "agent-workspace")).apply { mkdirs() }
+    }
+
+    fun selectProjectDir(path: String?) {
+        viewModelScope.launch {
+            if (path == null) {
+                settingsStore.update { it.copy(activeProjectDir = null) }
+                _statusMessage.value = "プロジェクトフォルダを解除しました"
+                return@launch
+            }
+            val clean = path.trim()
+            val dir = File(clean)
+            val ok = withContext(Dispatchers.IO) { runCatching { dir.mkdirs(); dir.isDirectory }.getOrDefault(false) }
+            if (!ok) {
+                _statusMessage.value = "フォルダを開けませんでした: $clean"
+                return@launch
+            }
+            settingsStore.update { s ->
+                s.copy(
+                    activeProjectDir = clean,
+                    recentProjectDirs = (listOf(clean) + s.recentProjectDirs).distinct().take(12),
+                )
+            }
+            _statusMessage.value = "プロジェクトフォルダを変更しました: ${dir.name}"
+        }
+    }
+
+    fun createAndSelectProjectSubdir(name: String) {
+        val sanitized = name.trim().replace(Regex("""[\\/:*?"<>|]+"""), "_")
+        if (sanitized.isBlank()) return
+        val base = File(StoragePaths.DEFAULT_PROJECTS_DIR)
+        val target = File(base, sanitized)
+        selectProjectDir(target.absolutePath)
+    }
+
+    fun addProjectDirFromTreeUri(treeUri: Uri) {
+        viewModelScope.launch {
+            runCatching {
+                val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                context.contentResolver.takePersistableUriPermission(treeUri, flags)
+            }
+            val docId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull()
+            val extRoot = Environment.getExternalStorageDirectory()?.absolutePath ?: "/storage/emulated/0"
+            val resolved = StoragePaths.resolveTreeUriToPosixPath(docId, extRoot)
+            if (resolved == null) {
+                _statusMessage.value = "このフォルダのパスを取得できませんでした。Documents 配下などの共有フォルダを選択してください。"
+                return@launch
+            }
+            selectProjectDir(resolved)
+        }
+    }
 
     private var activeSidecarIndex: SidecarIndex = SidecarIndex()
     private var currentHfToken: String = ""
@@ -583,13 +656,18 @@ class MainViewModel @Inject constructor(
         height: Int = 720,
         linuxVulkanIcdPath: String? = null,
         onLog: (String) -> Unit,
-    ): Process? = linuxBridge.startDesktopProcess(
-        displayDriverId = displayDriverId,
-        width = width,
-        height = height,
-        linuxVulkanIcdPath = linuxVulkanIcdPath,
-        onLog = onLog,
-    )
+    ): Process? {
+        runCatching { BwrapSpawner.start(context, linuxBridge) }
+        runCatching { DroidDeckDeviceControls.start(context, linuxBridge.rootfsDir()) }
+        runCatching { DroidDeckPulseAudioHost.start(context, linuxBridge.rootfsDir(), linuxBridge.sharedLinuxDir()) }
+        return linuxBridge.startDesktopProcess(
+            displayDriverId = displayDriverId,
+            width = width,
+            height = height,
+            linuxVulkanIcdPath = linuxVulkanIcdPath,
+            onLog = onLog,
+        )
+    }
 
     fun refreshDroidDeckDrivers() {
         viewModelScope.launch {
@@ -630,6 +708,9 @@ class MainViewModel @Inject constructor(
             settingsStore.update { it.copy(linuxEnabled = enabled) }
             if (!enabled) {
                 val killed = withContext(Dispatchers.IO) {
+                    runCatching { DroidDeckPulseAudioHost.stop() }
+                    runCatching { DroidDeckDeviceControls.stop() }
+                    runCatching { BwrapSpawner.stop() }
                     var count = 0
                     io.github.tokumeiesu.expressllama.ui.screens.DroidDeckDesktopHost.stopGuestAndReleaseRam {
                         count = linuxBridge.killAllGuestProcesses()
@@ -1041,18 +1122,86 @@ class MainViewModel @Inject constructor(
         }
     }
 
-    private suspend fun loadModelInternal(model: ModelAsset, forceIncludeMmproj: Boolean): Boolean {
-        val engine = pickEngineForDevice()
-        if (engine == null) {
-            _statusMessage.value = "エンジンプラグインが未インストールです。設定画面から最新エンジンを取得してください。"
+    private suspend fun tryLoadWithEmbeddedMobiInfer(
+        model: ModelAsset,
+        s: AppSettings,
+        serverPort: Int,
+        apiKey: String,
+        forceIncludeMmproj: Boolean,
+    ): Boolean {
+        val info = _mobiInferInfo.value
+        if (!info.nativeLibPresent) return false
+        val budgetMb = (maxOf(4096L * 1024L * 1024L, _hardware.value.usableLlmRamBytes) / (1024L * 1024L)).toInt()
+        val ov = effectiveOverrides(model.id, s)
+        val ctxSize = if (ov.contextSize > 0) ov.contextSize else 4096
+        val mmprojPath = if (forceIncludeMmproj || ov.enabledSidecarPaths == null) {
+            model.sidecars.firstOrNull { it.kind == io.github.tokumeiesu.expressllama.core.model.SidecarKind.MMPROJ }?.filePath
+        } else null
+        EngineForegroundService.start(context, "${model.displayName} (MobiInfer ${info.versionTag})")
+        val res = mobiInferClient.loadAndStartApi(
+            modelPath = model.primaryFilePath,
+            mmprojPath = mmprojPath,
+            memoryBudgetMb = budgetMb,
+            contextSize = ctxSize,
+            temperature = ov.temperature ?: s.temperature,
+            port = serverPort,
+            apiKey = apiKey,
+            allowHtp = _hardware.value.isSnapdragon,
+        )
+        if (!res.ok) {
+            mobiInferClient.unloadAndStop()
+            _statusMessage.value = "MobiInfer 起動失敗: ${res.error ?: "unknown"}"
             return false
         }
+        val badge = "MobiInfer ${res.backend.ifBlank { info.versionTag }}"
+        val cfg = ResolvedLaunchConfig(
+            backend = if (res.backend.contains("htp", true) || res.backend.contains("hex", true)) BackendType.HEXAGON_HTP
+            else if (res.backend.contains("vulkan", true)) BackendType.VULKAN
+            else BackendType.CPU,
+            deviceArg = res.backend.ifBlank { "mobiinfer" },
+            nGpuLayers = -1,
+            speculative = SpeculativeMode.NONE,
+            draftModelPath = null,
+            mmprojPath = mmprojPath,
+            draftMaxTokens = 0,
+            draftPMin = null,
+            loadMode = io.github.tokumeiesu.expressllama.core.model.LoadMode.MMAP,
+            lazyMode = io.github.tokumeiesu.expressllama.core.model.LazyMode.AUTO,
+            flashAttention = "auto",
+            contextSize = ctxSize,
+            threads = _hardware.value.cpuCores.coerceAtLeast(4),
+            kvCacheTypeK = null,
+            kvCacheTypeV = null,
+            env = emptyMap(),
+            cliArgs = emptyList(),
+            badgeLabel = badge,
+            reasonSummary = res.backendDescription.ifBlank { "Embedded MobiInfer ${info.versionTag}" },
+        )
+        val props = processManager.fetchServerProps(res.port, apiKey)
+        processManager.attachExternalRunning(
+            config = cfg,
+            port = res.port,
+            apiKey = apiKey,
+            detectedHtpArch = _hardware.value.htpArch,
+            props = props,
+        )
+        activeEngineIsMobiInfer = true
+        activeServerPort = res.port
+        lastLoadedModel = model
+        lastLoadedEngine = null
+        lastLoadedConfig = cfg
+        recomputeContextEstimate()
+        _statusMessage.value = "${model.displayName} を準備しました ($badge)"
+        return true
+    }
+
+    private suspend fun loadModelInternal(model: ModelAsset, forceIncludeMmproj: Boolean): Boolean {
         if (model.hasMissingShards) {
             _statusMessage.value = "分割 GGUF が不足しています (${model.shardPaths.size}/${model.expectedShardCount})。全シャードを同じフォルダへ配置してください。"
             return false
         }
         // Always unload any currently running/starting model before loading another one to prevent OOM.
-        if (serverState.value !is ServerState.Stopped) {
+        if (serverState.value !is ServerState.Stopped || activeEngineIsMobiInfer) {
             unloadActiveModel(silent = true)
             kotlinx.coroutines.delay(350L)
         }
@@ -1065,21 +1214,49 @@ class MainViewModel @Inject constructor(
         val serverPort = pickLocalPort(s)
         activeServerPort = serverPort
         val apiKey = currentApiKey(s)
+        val engine = pickEngineForDevice()
+
+        // Honour explicit MobiInfer preference, or AUTO when no llama.cpp plugin APK is installed.
+        if (s.enginePreference == EnginePreference.MOBIINFER_EMBEDDED ||
+            (s.enginePreference == EnginePreference.AUTO && engine == null && _mobiInferInfo.value.nativeLibPresent)
+        ) {
+            if (tryLoadWithEmbeddedMobiInfer(model, s, serverPort, apiKey, forceIncludeMmproj)) {
+                return true
+            }
+            if (s.enginePreference == EnginePreference.MOBIINFER_EMBEDDED || engine == null) {
+                EngineForegroundService.stop(context)
+                return false
+            }
+        }
+        if (engine == null) {
+            _statusMessage.value = "エンジンプラグインが未インストールです。設定画面から最新エンジンを取得してください。"
+            return false
+        }
+
         val baseOverrides = effectiveOverrides(model.id, s)
         var currentOverrides = baseOverrides
-        val failedSet = s.failureHistory.toMutableSet()
+        // Drop stale CPU-forcing failure records caused by memory/LMK kills so GPU/NPU is retried cleanly.
+        val failedSet = s.failureHistory
+            .filterNot { it.reason.contains("memory", true) || it.reason.contains("mmap", true) || it.reason.contains("137") || it.reason.contains("unknown", true) }
+            .toMutableSet()
         var forceNoHost = false
         var forceAdrenoLargeBuffer = false
         var forceDisableCompanions = false
         var disableOpenClMoeGemmIq = false
         var forceOpenClMoeGemvOnly = false
         var disableMoeCacheFit = false
+        var extraFitReserveMiB = 0
+        var forceShrinkBatch = false
+        var forceNoMlock = false
+        var forceFitAuto = false
+        var forceLazyMode = false
+        var skipMmprojForMemory = false
         var triedDisableOptional = false
-        var triedSafeMemory = false
+        var memoryRetryStage = 0
         var triedOpenClMoeSafe = false
         var triedOpenClGemvOnly = false
 
-        for (attempt in 0 until 6) {
+        for (attempt in 0 until 8) {
             slotSaveDir.mkdirs()
             val cfg = AutoAcceleratorSelector.resolve(
                 hardware = _hardware.value,
@@ -1102,11 +1279,18 @@ class MainViewModel @Inject constructor(
                 disableOpenClMoeGemmIq = disableOpenClMoeGemmIq,
                 forceOpenClMoeGemvOnly = forceOpenClMoeGemvOnly,
                 disableMoeCacheFit = disableMoeCacheFit,
+                skipMmprojForMemory = skipMmprojForMemory,
                 forceIncludeMmproj = forceIncludeMmproj,
+                extraFitReserveMiB = extraFitReserveMiB,
+                forceShrinkBatch = forceShrinkBatch,
+                forceNoMlock = forceNoMlock,
+                forceFitAuto = forceFitAuto,
+                forceLazyMode = forceLazyMode,
             )
             EngineForegroundService.start(context, "${model.displayName} (${cfg.badgeLabel})")
             val ok = processManager.start(engine, cfg, serverPort, apiKey = apiKey)
             if (ok) {
+                activeEngineIsMobiInfer = false
                 lastLoadedModel = model
                 lastLoadedEngine = engine
                 lastLoadedConfig = cfg
@@ -1117,6 +1301,8 @@ class MainViewModel @Inject constructor(
 
             val failState = serverState.value as? ServerState.Failed
             val kind = failState?.failureKind ?: FailureKind.UNKNOWN
+            val msgText = failState?.message.orEmpty()
+            val killedBySignalOrLmk = msgText.contains("code=137") || msgText.contains("code=9") || msgText.contains("code=134")
 
             if (kind == FailureKind.LINKER_ERROR) {
                 if (attempt == 0) {
@@ -1166,14 +1352,37 @@ class MainViewModel @Inject constructor(
                 }
             }
 
-            if (kind == FailureKind.MEMORY_OR_MMAP && !triedSafeMemory && cfg.backend != BackendType.CPU) {
-                triedSafeMemory = true
-                if (cfg.backend == BackendType.OPENCL_ADRENO) forceAdrenoLargeBuffer = true
-                if (cfg.backend == BackendType.HEXAGON_HTP) forceNoHost = true
-                if (cfg.loadMode == io.github.tokumeiesu.expressllama.core.model.LoadMode.MMAP && !model.hasPerLayerEmbeddingsOrEngram) {
-                    currentOverrides = currentOverrides.copy(loadMode = io.github.tokumeiesu.expressllama.core.model.LoadMode.NONE)
+            // Tenacious progressive memory retry: start maximized, escalate only on actual failure!
+            // Never permanently ban GPU/NPU into failureHistory for memory/LMK kills.
+            if ((kind == FailureKind.MEMORY_OR_MMAP || killedBySignalOrLmk) && cfg.backend != BackendType.CPU) {
+                when (memoryRetryStage++) {
+                    0 -> {
+                        if (cfg.backend == BackendType.OPENCL_ADRENO) forceAdrenoLargeBuffer = true
+                        if (cfg.backend == BackendType.HEXAGON_HTP) forceNoHost = true
+                        forceFitAuto = true
+                        forceLazyMode = true
+                        forceNoMlock = true
+                        continue
+                    }
+                    1 -> {
+                        extraFitReserveMiB = 512
+                        if (!forceIncludeMmproj) skipMmprojForMemory = true
+                        continue
+                    }
+                    2 -> {
+                        extraFitReserveMiB = 1024
+                        forceShrinkBatch = true
+                        continue
+                    }
+                    3 -> {
+                        extraFitReserveMiB = 1536
+                        forceShrinkBatch = true
+                        if (cfg.loadMode == io.github.tokumeiesu.expressllama.core.model.LoadMode.MMAP && !model.hasPerLayerEmbeddingsOrEngram) {
+                            currentOverrides = currentOverrides.copy(loadMode = io.github.tokumeiesu.expressllama.core.model.LoadMode.NONE)
+                        }
+                        continue
+                    }
                 }
-                continue
             }
 
             if (baseOverrides.backend != BackendType.AUTO) {
@@ -1181,7 +1390,8 @@ class MainViewModel @Inject constructor(
                 return false
             }
 
-            if (kind == FailureKind.BACKEND_ERROR || kind == FailureKind.UNKNOWN) {
+            // Only fall back across backends on genuine non-memory backend failures.
+            if (kind == FailureKind.BACKEND_ERROR) {
                 failedSet += AccelerationFailureRecord(
                     modelId = model.id,
                     backend = cfg.backend,
@@ -1189,13 +1399,23 @@ class MainViewModel @Inject constructor(
                     reason = failState?.conciseError?.take(80) ?: kind.name.lowercase(),
                 )
                 settingsStore.update { it.copy(failureHistory = failedSet.toList()) }
-            } else {
-                EngineForegroundService.stop(context)
-                return false
+                continue
             }
-            if (cfg.backend == BackendType.CPU) {
-                EngineForegroundService.stop(context)
-                return false
+
+            // Before dropping to slow CPU, try embedded MobiInfer if available in AUTO mode.
+            if (s.enginePreference == EnginePreference.AUTO && _mobiInferInfo.value.nativeLibPresent) {
+                if (tryLoadWithEmbeddedMobiInfer(model, s, serverPort, apiKey, forceIncludeMmproj)) {
+                    return true
+                }
+            }
+
+            EngineForegroundService.stop(context)
+            return false
+        }
+        // Final fallback to embedded MobiInfer if available.
+        if (s.enginePreference == EnginePreference.AUTO && _mobiInferInfo.value.nativeLibPresent) {
+            if (tryLoadWithEmbeddedMobiInfer(model, s, serverPort, apiKey, forceIncludeMmproj)) {
+                return true
             }
         }
         EngineForegroundService.stop(context)
@@ -1268,6 +1488,10 @@ class MainViewModel @Inject constructor(
         activeGenerations.values.forEach { it.cancel() }
         activeGenerations.clear()
         _generatingConversationIds.value = emptySet()
+        if (activeEngineIsMobiInfer) {
+            mobiInferClient.unloadAndStop()
+            activeEngineIsMobiInfer = false
+        }
         processManager.stop()
         EngineForegroundService.stop(context)
     }
@@ -1835,7 +2059,7 @@ class MainViewModel @Inject constructor(
         }
         appendLine("【エージェント実行環境】")
         appendLine("- 権限モード: ${settings.value.agentPermissionMode.displayLabel}")
-        appendLine("- ワークスペース: ${workspaceDir.absolutePath}")
+        appendLine("- ワークスペース: ${if (settings.value.activeProjectDir != null) activeWorkspaceDir().absolutePath else "（未設定）"}")
         appendLine("- Linux環境: ${_linuxStatus.value.statusDetail}")
         appendLine("- diffusion.cpp 画像生成: ${when {
             _sdEngine.value != null && _sdModels.value.isNotEmpty() -> "利用可能 (${_sdModels.value.size}モデル)"
@@ -2029,6 +2253,7 @@ class MainViewModel @Inject constructor(
         val savedModel = lastLoadedModel
         val savedEngine = lastLoadedEngine
         val savedConfig = lastLoadedConfig
+        val wasMobiInfer = activeEngineIsMobiInfer
         val activeRun = serverState.value as? ServerState.Running
         val swapPort = activeRun?.port ?: activeServerPort
         val apiKey = activeRun?.apiKey ?: currentApiKey(settings.value)
@@ -2039,10 +2264,16 @@ class MainViewModel @Inject constructor(
             if (serverState.value is ServerState.Running) {
                 _agentSwapBanner.value = "画像生成のため LLM スロットを退避・RAM 解放中…"
                 onProgress("LLM KVスロット保存・RAM解放中…")
-                if (engineCapabilities.value.supportsSlotSavePath) {
-                    slotSaved = runCatching { processManager.saveSlot(swapPort, apiKey, 0, "sd-swap.bin") }.getOrDefault(false)
+                if (wasMobiInfer) {
+                    runCatching { mobiInferClient.unloadAndStop() }
+                    activeEngineIsMobiInfer = false
+                    processManager.stop()
+                } else {
+                    if (engineCapabilities.value.supportsSlotSavePath) {
+                        slotSaved = runCatching { processManager.saveSlot(swapPort, apiKey, 0, "sd-swap.bin") }.getOrDefault(false)
+                    }
+                    runCatching { processManager.sleepOrUnloadForMemory(swapPort, apiKey, savedModel?.displayName) }
                 }
-                runCatching { processManager.sleepOrUnloadForMemory(swapPort, apiKey, savedModel?.displayName) }
             }
 
             // ② Generate image via stable-diffusion.cpp (with automatic safe CPU fallback on failure)
@@ -2062,7 +2293,11 @@ class MainViewModel @Inject constructor(
             )
         } finally {
             // ④ Always reload LLM & restore slot cache to continue conversation seamlessly
-            if (savedModel != null && savedEngine != null && savedConfig != null) {
+            if (savedModel != null && wasMobiInfer) {
+                _agentSwapBanner.value = "MobiInfer (${savedModel.displayName}) を再ロードして会話へ復帰中…"
+                onProgress("LLM を再ロード中…")
+                runCatching { tryLoadWithEmbeddedMobiInfer(savedModel, settings.value, swapPort, apiKey, forceIncludeMmproj = false) }
+            } else if (savedModel != null && savedEngine != null && savedConfig != null) {
                 _agentSwapBanner.value = "LLM (${savedModel.displayName}) を再ロードして会話へ復帰中…"
                 onProgress("LLM を再ロード中…")
                 val reloaded = runCatching { processManager.start(savedEngine, savedConfig, swapPort, apiKey = apiKey) }.getOrDefault(false)

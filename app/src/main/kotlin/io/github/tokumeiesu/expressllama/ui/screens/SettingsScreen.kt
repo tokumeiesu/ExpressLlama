@@ -67,7 +67,9 @@ import io.github.tokumeiesu.expressllama.core.updater.AvailableUpdate
 import io.github.tokumeiesu.expressllama.data.AppColorTheme
 import io.github.tokumeiesu.expressllama.data.AppSettings
 import io.github.tokumeiesu.expressllama.data.AppThemeMode
+import io.github.tokumeiesu.expressllama.data.EnginePreference
 import io.github.tokumeiesu.expressllama.data.LinuxInputMode
+import io.github.tokumeiesu.expressllama.mobiinfer.MobiInferEngineInfo
 import io.github.tokumeiesu.expressllama.data.SystemMetrics
 import io.github.tokumeiesu.expressllama.ui.MainViewModel
 import io.github.tokumeiesu.expressllama.ui.formatBytes
@@ -83,6 +85,7 @@ fun SettingsScreen(
     hardware: HardwareProfile,
     systemMetrics: SystemMetrics,
     installedEngines: List<InstalledEngine>,
+    mobiInferInfo: MobiInferEngineInfo = MobiInferEngineInfo("v0.5.14", false, false, false),
     linuxStatus: LinuxRuntimeStatus,
     sdEngine: InstalledSdEngine?,
     whisperEngine: InstalledWhisperEngine?,
@@ -245,6 +248,36 @@ fun SettingsScreen(
                         strings["settings.mobiinfer_note"],
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.secondary,
+                    )
+                    Text(
+                        strings["settings.engine_pref"],
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        EnginePreference.entries.forEach { pref ->
+                            val labelKey = when (pref) {
+                                EnginePreference.AUTO -> "enum.engine_pref.auto"
+                                EnginePreference.MOBIINFER_EMBEDDED -> "enum.engine_pref.mobiinfer"
+                                EnginePreference.LLAMA_CPP_PLUGIN -> "enum.engine_pref.llama_cpp"
+                            }
+                            FilterChip(
+                                selected = settings.enginePreference == pref,
+                                onClick = { viewModel.updateSettings { it.copy(enginePreference = pref) } },
+                                label = { Text(strings[labelKey]) },
+                            )
+                        }
+                    }
+                    Text(
+                        strings.format(
+                            "settings.mobiinfer_embedded_status",
+                            mobiInferInfo.versionTag,
+                            if (mobiInferInfo.nativeLibPresent) "✓" else "—",
+                            if (mobiInferInfo.hasHexagonSkels) "HTP" else "CPU",
+                            if (mobiInferInfo.hasCpuV86) "v86" else "std",
+                        ),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     if (installedEngines.isEmpty()) {
                         Text(
