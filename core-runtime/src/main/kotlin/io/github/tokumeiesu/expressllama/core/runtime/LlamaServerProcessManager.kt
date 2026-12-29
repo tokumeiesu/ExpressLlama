@@ -408,13 +408,20 @@ class LlamaServerProcessManager(
      * 4) Vendor LD_LIBRARY_PATH + LD_PRELOAD=/system/lib64/libc++.so as last-resort fallback.
      * Never commits a failing linker configuration to HardwareProfile.
      */
+    private fun executablePrefix(engine: InstalledEngine): List<String> =
+        if (engine.isInApp && android.os.Build.VERSION.SDK_INT >= 29 && File("/system/bin/linker64").isFile) {
+            listOf("/system/bin/linker64", engine.serverBinary.absolutePath)
+        } else {
+            listOf(engine.serverBinary.absolutePath)
+        }
+
     suspend fun silentProbe(
         engine: InstalledEngine,
         baseProfile: HardwareProfile,
         shimDir: File? = null,
     ): HardwareProfile = withContext(Dispatchers.IO) {
         fun runQuick(envMap: Map<String, String>, args: Array<out String>): String = runCatching {
-            val pb = ProcessBuilder(listOf(engine.serverBinary.absolutePath) + args)
+            val pb = ProcessBuilder(executablePrefix(engine) + args)
             pb.redirectErrorStream(true)
             pb.environment().putAll(envMap)
             val proc = pb.start()
@@ -748,7 +755,7 @@ class LlamaServerProcessManager(
                 safeArgs.removeAt(slotIdx)
             }
         }
-        val cmd = listOf(engine.serverBinary.absolutePath) + safeArgs
+        val cmd = executablePrefix(engine) + safeArgs
         val pb = ProcessBuilder(cmd).apply {
             redirectErrorStream(true)
             environment().putAll(config.env)

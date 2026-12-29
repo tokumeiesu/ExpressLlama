@@ -360,5 +360,15 @@
   "enum.engine_pref.auto": "자동 (최적)",
   "enum.engine_pref.mobiinfer": "내장 MobiInfer",
   "enum.engine_pref.llama_cpp": "llama.cpp 플러그인",
-  "monitor.engine_mode": "실행 엔진: %s"
+  "monitor.engine_mode": "실행 엔진: %s",
+  "explore.main_model_label": "본체 모델",
+  "explore.companion_files_label": "함께 불러올 파일 (%d)",
+  "explore.unattached_companions": "단독 / 미연결 파일 (%d)",
+  "explore.delete_main_only_title": "본체 모델만 삭제할까요?",
+  "explore.delete_main_only_body": "\"%s\"(%s)의 본체 파일만 삭제합니다. 동반 파일과 어댑터는 남아 개별적으로 삭제할 수 있습니다.",
+  "explore.delete_single_title": "이 파일을 삭제할까요?",
+  "explore.delete_single_body": "\"%s\"(%s) 파일을 기기에서 영구적으로 삭제합니다.",
+  "explore.individual_only_toggle": "본체 없이 개별 파일만 다운로드",
+  "explore.other_files_title": "기타 파일 (개별 다운로드)",
+  "explore.download_individual": "선택한 파일 다운로드 (%d개 · %s)"
 }

@@ -19,6 +19,7 @@ import okhttp3.Request
 import java.io.File
 import java.io.IOException
 import java.security.MessageDigest
+import java.util.zip.ZipFile
 
 @Serializable
 data class ReleaseManifest(
@@ -236,6 +237,103 @@ class GitHubSelfUpdater(
         if (target.exists()) target.delete()
         tmp.renameTo(target)
         target
+    }
+
+    /**
+     * Downloads an engine release archive (`.apk` ZIP or `.zip` bundle), verifies SHA-256,
+     * and extracts its `arm64-v8a` `.so` libraries + `capabilities.json` directly into app-private
+     * `engines/<variant>/<version>/` — ZERO Android PackageInstaller / APK installation prompt!
+     */
+    suspend fun downloadAndInstallEngineInApp(
+        update: AvailableUpdate.EngineUpdate,
+        enginesRootDir: File,
+        onProgress: (downloaded: Long, total: Long) -> Unit = { _, _ -> },
+    ): File = withContext(Dispatchers.IO) {
+        val cacheDir = File(context.cacheDir, "updates").apply { mkdirs() }
+        val tmpArchive = File(cacheDir, "engine-${update.entry.variant}-${update.entry.llamaTag}.part")
+        val req = Request.Builder().url(update.downloadUrl).build()
+        httpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) throw IOException("エンジンダウンロード失敗 (HTTP ${resp.code})")
+            val body = resp.body ?: throw IOException("空のレスポンスです")
+            val total = body.contentLength().takeIf { it > 0 } ?: update.sizeBytes
+            var readTotal = 0L
+            val digest = MessageDigest.getInstance("SHA-256")
+            body.byteStream().use { input ->
+                tmpArchive.outputStream().use { output ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        output.write(buf, 0, n)
+                        digest.update(buf, 0, n)
+                        readTotal += n
+                        onProgress(readTotal, total)
+                    }
+                }
+            }
+            val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
+            if (update.sha256.isNotBlank() && !actualSha.equals(update.sha256, ignoreCase = true)) {
+                tmpArchive.delete()
+                throw SecurityException("エンジン SHA-256 不一致: expected=${update.sha256} actual=$actualSha")
+            }
+        }
+
+        val variantDir = File(enginesRootDir, update.entry.variant).apply { mkdirs() }
+        val safeTag = update.entry.llamaTag.replace(Regex("""[^A-Za-z0-9._-]"""), "_")
+        val stageDir = File(variantDir, "$safeTag.tmp")
+        val finalDir = File(variantDir, safeTag)
+        runCatching { stageDir.deleteRecursively() }
+        stageDir.mkdirs()
+
+        try {
+            var extractedSo = 0
+            ZipFile(tmpArchive).use { zip ->
+                val entries = zip.entries()
+                while (entries.hasMoreElements()) {
+                    val entry = entries.nextElement()
+                    if (entry.isDirectory) continue
+                    val name = entry.name
+                    val targetName = when {
+                        name.startsWith("lib/arm64-v8a/") && name.endsWith(".so") -> name.substringAfterLast('/')
+                        !name.contains('/') && name.endsWith(".so") -> name
+                        name == "assets/capabilities.json" || name == "capabilities.json" -> "capabilities.json"
+                        else -> null
+                    } ?: continue
+                    if (targetName.contains("..")) continue
+                    val out = File(stageDir, targetName)
+                    zip.getInputStream(entry).use { input ->
+                        out.outputStream().use { output -> input.copyTo(output) }
+                    }
+                    if (targetName.endsWith(".so")) {
+                        extractedSo++
+                        runCatching { android.system.Os.chmod(out.absolutePath, 0b111_101_101) }
+                    }
+                }
+            }
+            if (extractedSo == 0 || !File(stageDir, "libllama_server.so").isFile) {
+                throw IOException("エンジンアーカイブに libllama_server.so が含まれていません")
+            }
+            val backends = if (update.entry.variant == "snapdragon") "hexagon,opencl,cpu" else "vulkan,cpu"
+            val meta = """{"variant":"${update.entry.variant}","packageName":"${update.entry.packageName}","llamaTag":"${update.entry.llamaTag}","llamaBuild":${update.entry.llamaBuild},"backends":"$backends"}"""
+            File(stageDir, "engine-meta.json").writeText(meta)
+
+            if (finalDir.exists()) runCatching { finalDir.deleteRecursively() }
+            if (!stageDir.renameTo(finalDir)) {
+                stageDir.copyRecursively(finalDir, overwrite = true)
+                runCatching { stageDir.deleteRecursively() }
+            }
+            File(variantDir, "active.txt").writeText("$safeTag\n")
+            // Clean older in-app versions to save tablet storage.
+            variantDir.listFiles()?.forEach { child ->
+                if (child.isDirectory && child.name != safeTag && !child.name.endsWith(".tmp")) {
+                    runCatching { child.deleteRecursively() }
+                }
+            }
+            finalDir
+        } finally {
+            runCatching { tmpArchive.delete() }
+            runCatching { if (stageDir.exists()) stageDir.deleteRecursively() }
+        }
     }
 
     fun installApk(apkFile: File, statusReceiverAction: String = ACTION_INSTALL_STATUS) {

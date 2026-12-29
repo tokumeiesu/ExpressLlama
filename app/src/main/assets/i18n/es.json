@@ -360,5 +360,15 @@
   "enum.engine_pref.auto": "Auto (óptimo)",
   "enum.engine_pref.mobiinfer": "MobiInfer integrado",
   "enum.engine_pref.llama_cpp": "Plugin llama.cpp",
-  "monitor.engine_mode": "Motor: %s"
+  "monitor.engine_mode": "Motor: %s",
+  "explore.main_model_label": "Modelo principal",
+  "explore.companion_files_label": "Archivos complementarios (%d)",
+  "explore.unattached_companions": "Archivos independientes (%d)",
+  "explore.delete_main_only_title": "¿Eliminar solo el modelo principal?",
+  "explore.delete_main_only_body": "Solo se eliminarán los archivos principales de \"%s\" (%s). Los complementos permanecerán para borrarlos por separado.",
+  "explore.delete_single_title": "¿Eliminar este archivo?",
+  "explore.delete_single_body": "\"%s\" (%s) se eliminará permanentemente del dispositivo.",
+  "explore.individual_only_toggle": "Descargar archivos individuales sin modelo principal",
+  "explore.other_files_title": "Otros archivos (descarga individual)",
+  "explore.download_individual": "Descargar archivos seleccionados (%d · %s)"
 }

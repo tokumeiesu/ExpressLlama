@@ -157,10 +157,27 @@ X-KDE-Wayland-VirtualKeyboard=true
 ENTRY
 input_method=$(kreadconfig6 --file kwinrc --group Wayland --key InputMethod 2>/dev/null)
 case $input_method in
-  ''|*/droiddeck-ime.desktop) kwriteconfig6 --file kwinrc --group Wayland --key InputMethod /usr/local/share/applications/droiddeck-ime.desktop ;;
+  ''|*/droiddeck-ime.desktop|*plasma-keyboard*|*maliit*) kwriteconfig6 --file kwinrc --group Wayland --key InputMethod /usr/local/share/applications/droiddeck-ime.desktop ;;
 esac
+# Guard plasma-keyboard against transparent QtQuick software rendering under KWin Zink compositor.
+if [ -x /usr/bin/plasma-keyboard ]; then
+  cat > /usr/local/bin/plasma-keyboard <<'PKBD'
+#!/bin/sh
+unset QT_QUICK_BACKEND
+export QSG_RHI_BACKEND=opengl
+export LIBGL_ALWAYS_SOFTWARE=1
+export GALLIUM_DRIVER=llvmpipe
+export MESA_LOADER_DRIVER_OVERRIDE=llvmpipe
+export QT_QPA_PLATFORM=wayland
+exec /usr/bin/plasma-keyboard "$@"
+PKBD
+  chmod 755 /usr/local/bin/plasma-keyboard
+fi
 python3 /usr/local/bin/droiddeck-open --install 2>&1 | sed 's/^/[open] /'
 export APPIMAGE_EXTRACT_AND_RUN=1
+# Prevent GIMP 3.2 GEGL OpenCL SIGABRT crash inside PRoot/Adreno while keeping GPU rendering for desktop/Firefox.
+export GEGL_USE_OPENCL=no
+export QT_X11_NO_MITSHM=1
 [ -e /etc/xdg/kiorc ] || printf '[Executable scripts]\nbehaviourOnLaunch=execute\n' >/etc/xdg/kiorc 2>/dev/null
 desktop_dir=$(xdg-user-dir DESKTOP 2>/dev/null); [ -n "$desktop_dir" ] && [ "$desktop_dir" != "$HOME" ] || desktop_dir=$HOME/Desktop
 mkdir -p "$desktop_dir" "$HOME/.config"

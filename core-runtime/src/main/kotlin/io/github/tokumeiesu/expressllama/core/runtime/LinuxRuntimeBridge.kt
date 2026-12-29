@@ -117,7 +117,7 @@ class LinuxRuntimeBridge(private val context: Context) {
     fun stageDroidDeckOverlay(force: Boolean = false) {
         val root = rootfsDir()
         if (!root.isDirectory) return
-        val stamp = File(root, ".expressllama-overlay-v9")
+        val stamp = File(root, ".expressllama-overlay-v11")
         if (!force && stamp.isFile &&
             File(root, "usr/local/bin/droiddeck-session").isFile &&
             File(root, "usr/local/bin/droiddeck-desktop").isFile
@@ -364,6 +364,7 @@ class LinuxRuntimeBridge(private val context: Context) {
             add("DD_DEBUG_DIR=${logDir.absolutePath}")
             add("DD_LOG=${sessionLog.absolutePath}")
             add("DD_LAUNCH_DIR=${guestRuntimeDir().absolutePath}")
+            add("DD_IME_DIR=${File(guestRuntimeDir(), "agent").apply { mkdirs() }.absolutePath}")
             add("QT_QPA_PLATFORM=wayland")
             add("GDK_BACKEND=wayland,x11")
             add("SDL_VIDEODRIVER=wayland")

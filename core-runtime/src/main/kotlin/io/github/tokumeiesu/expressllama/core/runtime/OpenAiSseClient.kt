@@ -134,16 +134,25 @@ class OpenAiSseClient(
         hasEffortLevels: Boolean = false,
         tools: List<AgentToolDefinition> = emptyList(),
         stream: Boolean = true,
+        isMobiInfer: Boolean = false,
     ): String = buildJsonObject {
         put("stream", stream)
         if (stream) {
             put("stream_options", buildJsonObject { put("include_usage", true) })
         }
-        put("temperature", temperature)
+        put("temperature", if (isMobiInfer) temperature.coerceIn(0.0, 1.5) else temperature)
         put("max_tokens", maxTokens)
+        if (isMobiInfer) {
+            // Align with MobiInfer-Android LocalServerChatClient sampling defaults to prevent erratic decoding.
+            put("top_k", 20)
+            put("top_p", 0.95)
+            put("repeat_penalty", 1.05)
+        }
         val cleanEffort = reasoningEffort?.trim()?.lowercase().orEmpty()
         if (cleanEffort.isNotEmpty() && cleanEffort != "auto" && cleanEffort != "default") {
-            if (hasEffortLevels) {
+            if (isMobiInfer) {
+                put("chat_template_kwargs", buildJsonObject { put("enable_thinking", cleanEffort != "off" && cleanEffort != "none") })
+            } else if (hasEffortLevels) {
                 // llama-server maps "off"/"none" cleanly to enable_thinking=false without conflicting kwargs.
                 put("reasoning_effort", cleanEffort)
             } else if (cleanEffort == "off" || cleanEffort == "none") {
@@ -153,6 +162,8 @@ class OpenAiSseClient(
             } else {
                 put("reasoning_effort", cleanEffort)
             }
+        } else if (isMobiInfer) {
+            put("chat_template_kwargs", buildJsonObject { put("enable_thinking", false) })
         }
         if (tools.isNotEmpty()) {
             put("tools", buildJsonArray {
@@ -245,6 +256,7 @@ class OpenAiSseClient(
         reasoningEffort: String? = null,
         hasEffortLevels: Boolean = false,
         tools: List<AgentToolDefinition> = emptyList(),
+        isMobiInfer: Boolean = false,
     ): Flow<StreamDelta> = flow {
         val payload = buildChatRequestJson(
             messages = messages,
@@ -254,6 +266,7 @@ class OpenAiSseClient(
             hasEffortLevels = hasEffortLevels,
             tools = tools,
             stream = true,
+            isMobiInfer = isMobiInfer,
         )
 
         val req = Request.Builder()

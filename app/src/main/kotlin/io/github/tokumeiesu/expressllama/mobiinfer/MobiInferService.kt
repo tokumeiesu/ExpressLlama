@@ -114,8 +114,8 @@ class MobiInferService : Service() {
                     Log.w(TAG, "loadMmproj failed (rc=$rcMm), continuing text-only")
                 }
             }
-            runCatching { eng.setSamplingTemperatureNative(temperature) }
-            runCatching { eng.setEnableThinkingNative(true) }
+            runCatching { eng.setSamplingTemperatureNative(temperature.coerceIn(0.0f, 1.5f)) }
+            runCatching { eng.setEnableThinkingNative(false) }
             val rcPrep = eng.prepare()
             if (rcPrep != 0) {
                 val err = runCatching { eng.lastErrorNative() }.getOrDefault("prepare failed (rc=$rcPrep)")

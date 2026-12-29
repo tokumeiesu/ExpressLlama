@@ -169,6 +169,47 @@ class V14DiffusionAndAdbTest {
     }
 
     @Test
+    fun sdOpenClFlagsTaesdAutoFitAndEcma48StripWork() {
+        val hw = HardwareProfile(totalRamBytes = 15L * 1024 * 1024 * 1024, cpuCores = 8)
+        val model = SdModelBundle(
+            name = "flux-schnell-Q4_0",
+            primaryPath = "/sd/flux-schnell-Q4_0.gguf",
+            isStandaloneDiffusion = true,
+            taesdPath = "/sd/taef1.safetensors",
+            t5xxlPath = "/sd/t5xxl_fp8.safetensors",
+            sizeBytes = 6L * 1024 * 1024 * 1024,
+        )
+        val caps = DiffusionCapabilities.parseHelpOutput(
+            helpText = "--taesd PATH --auto-fit MODE --diffusion-conv-direct --vae-conv-direct --backend NAME --vae-tiling --mmap",
+            backends = setOf("opencl", "vulkan", "cpu"),
+            hardwareVulkanOk = true,
+            hardwareOpenClOk = true,
+        )
+        assertTrue(caps.supportsOpenClBackend)
+        assertTrue(caps.supportsTaesd)
+        assertTrue(caps.supportsAutoFit)
+        val resolved = SdParameterSelector.resolve(SdGenerationParams(prompt = "fox"), model, hw)
+        val openClArgs = SdParameterSelector.buildCliArgs(
+            model = model,
+            params = resolved,
+            outputPath = "/out.png",
+            threads = 6,
+            lowRam = true,
+            capabilities = caps,
+            safeFallback = false,
+            useOpenClBinary = true,
+        )
+        assertTrue("--taesd" in openClArgs)
+        assertFalse("--vae" in openClArgs)
+        assertFalse("--vae-tiling" in openClArgs)
+        assertTrue("--auto-fit" in openClArgs && "off" in openClArgs)
+        assertTrue("--diffusion-conv-direct" in openClArgs)
+        assertTrue("--vae-conv-direct" in openClArgs)
+        assertFalse("--backend" in openClArgs)
+        assertEquals("step 4/4", SdParameterSelector.stripAnsi("\u001B[2K\u001B[32mstep 4/4\u001B[0m\r"))
+    }
+
+    @Test
     fun androidControlParsesHostPortSafely() {
         assertEquals("127.0.0.1" to 37521, AndroidControlBridge.parseHostPort("127.0.0.1:37521"))
         assertNull(AndroidControlBridge.parseHostPort("127.0.0.1"))

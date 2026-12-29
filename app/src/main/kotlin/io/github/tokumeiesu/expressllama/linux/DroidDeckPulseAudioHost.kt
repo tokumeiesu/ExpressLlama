@@ -42,6 +42,8 @@ object DroidDeckPulseAudioHost {
     @Volatile private var process: Process? = null
     @Volatile private var running = false
     @Volatile private var generation = 0L
+    @Volatile var lastDiagnosticSummary: String = ""
+        private set
 
     fun workingDir(context: Context): File = File(context.applicationContext.filesDir, "pulseaudio")
 
@@ -100,6 +102,7 @@ object DroidDeckPulseAudioHost {
                 runCatching { stamp.writeText(want) }
             } else {
                 Log.e(TAG, "Could not unpack pulseaudio.tzst")
+                lastDiagnosticSummary = "unpack_failed"
                 return
             }
         }
@@ -121,10 +124,13 @@ object DroidDeckPulseAudioHost {
             ?: File(app.applicationInfo.nativeLibraryDir, "libpulseaudio.so")
         if (!daemonPath.isFile) {
             Log.e(TAG, "libpulseaudio.so missing at ${daemonPath.absolutePath}")
+            lastDiagnosticSummary = "libpulseaudio_missing"
             return
         }
 
-        // Write default.pa matching DroidDeck PulseAudioComponent verbatim so sink opens identically.
+        val directMod = File(modulesDir, "arm64/module-directaudio-native-sink.so").absolutePath
+        val aaudioMod = File(modulesDir, "arm64/module-aaudio-sink.so").absolutePath
+        // Write default.pa matching DroidDeck PulseAudioComponent verbatim (plus dl-search-path).
         val paConfig = buildString {
             appendLine("load-module module-native-protocol-unix auth-anonymous=1 auth-cookie-enabled=0 socket=\"${sock.absolutePath}\"")
             appendLine(".nofail")
@@ -134,6 +140,7 @@ object DroidDeckPulseAudioHost {
             appendLine(".fail")
         }
         File(workDir, "default.pa").writeText(paConfig)
+        Log.i(TAG, "DirectAudio module path: $directMod, AAudio: $aaudioMod")
 
         val ldPath = "/system/lib64:${modulesArm64.absolutePath}:${workDir.absolutePath}:${app.applicationInfo.nativeLibraryDir}"
         val cmd = dataExecutable(daemonPath.absolutePath) + listOf(
@@ -142,6 +149,7 @@ object DroidDeckPulseAudioHost {
             "--fail=false",
             "-n",
             "--file=default.pa",
+            "--dl-search-path=${modulesArm64.absolutePath}",
             "--daemonize=false",
             "--use-pid-file=false",
             "--exit-idle-time=-1",
@@ -153,6 +161,9 @@ object DroidDeckPulseAudioHost {
             environment()["LD_LIBRARY_PATH"] = ldPath
             environment()["HOME"] = workDir.absolutePath
             environment()["TMPDIR"] = workDir.absolutePath
+            environment()["ANDROID_ROOT"] = "/system"
+            environment()["ANDROID_DATA"] = "/data"
+            environment()["PULSE_DL_SEARCH_PATH"] = modulesArm64.absolutePath
         }
 
         val logFile = sharedLogDir?.let { File(it.apply { mkdirs() }, "audio.log") }
@@ -241,6 +252,7 @@ object DroidDeckPulseAudioHost {
             runCatching { Thread.sleep(300L) }
         }
         if (sinks == null) {
+            lastDiagnosticSummary = "daemon_no_response_25s"
             note("PulseAudio daemon did not answer pactl in 25s")
             return
         }
@@ -298,8 +310,10 @@ object DroidDeckPulseAudioHost {
             runPactl(pactl, sock, workDir, ldPath, "set-default-sink", activeSink)
             runPactl(pactl, sock, workDir, ldPath, "set-sink-mute", activeSink, "0")
             runPactl(pactl, sock, workDir, ldPath, "set-sink-volume", activeSink, "100%")
+            lastDiagnosticSummary = "sink=$activeSink (unmuted 100%)"
             note("Audio sink ready & unmuted: $activeSink")
         } else {
+            lastDiagnosticSummary = "no_sink_after_5_retries"
             note("No audio sink could be initialized after 5 retries")
         }
     }
@@ -318,6 +332,8 @@ object DroidDeckPulseAudioHost {
             environment()["LD_LIBRARY_PATH"] = ldPath
             environment()["HOME"] = workDir.absolutePath
             environment()["TMPDIR"] = workDir.absolutePath
+            environment()["ANDROID_ROOT"] = "/system"
+            environment()["ANDROID_DATA"] = "/data"
             environment()["PULSE_SERVER"] = "unix:${sock.absolutePath}"
         }
         val p = pb.start()

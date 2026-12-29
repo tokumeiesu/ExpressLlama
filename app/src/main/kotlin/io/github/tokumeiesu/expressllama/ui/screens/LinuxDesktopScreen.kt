@@ -530,8 +530,14 @@ internal object DroidDeckDesktopHost {
  * Shows/hides the Android soft keyboard automatically whenever a guest Wayland text field
  * gains/loses focus via `text-input-unstable-v3`, forwarding Japanese/English composition verbatim.
  */
-private class DroidDeckImeBridge(context: Context) : View(context) {
+private class DroidDeckImeBridge(
+    context: Context,
+    private val runtimeDir: File,
+) : View(context) {
     private val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+    private val sendExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "dd-ime-send").apply { isDaemon = true }
+    }
     var shown: Boolean = false
         private set
 
@@ -542,17 +548,77 @@ private class DroidDeckImeBridge(context: Context) : View(context) {
         layoutParams = FrameLayout.LayoutParams(1, 1)
     }
 
+    /**
+     * Delivers committed UTF-8 text straight to `droiddeck-ime`'s `ime-text.sock`
+     * (KWin `zwp_input_method_v1`), falling back to outer `WaylandCompositor.textInputCommit`.
+     */
+    private fun sendTextToGuest(text: String) {
+        if (text.isEmpty()) return
+        sendExecutor.execute {
+            val controls = mapOf('\n' to 28, '\r' to 28, '\b' to 14, '\t' to 15, '\u007F' to 111)
+            val chunk = StringBuilder()
+            fun flushChunk() {
+                if (chunk.isEmpty()) return
+                val payloadStr = chunk.toString()
+                chunk.setLength(0)
+                val delivered = runCatching {
+                    val sockFile = File(runtimeDir, "ime-text.sock")
+                    if (!sockFile.exists()) return@runCatching false
+                    val utf8 = payloadStr.toByteArray(Charsets.UTF_8)
+                    if (utf8.isEmpty() || utf8.size > 65536) return@runCatching false
+                    android.net.LocalSocket().use { sock ->
+                        sock.connect(
+                            android.net.LocalSocketAddress(
+                                sockFile.absolutePath,
+                                android.net.LocalSocketAddress.Namespace.FILESYSTEM,
+                            ),
+                        )
+                        sock.soTimeout = 1000
+                        val out = sock.outputStream
+                        val header = byteArrayOf(
+                            ((utf8.size ushr 24) and 0xFF).toByte(),
+                            ((utf8.size ushr 16) and 0xFF).toByte(),
+                            ((utf8.size ushr 8) and 0xFF).toByte(),
+                            (utf8.size and 0xFF).toByte(),
+                        )
+                        out.write(header)
+                        out.write(utf8)
+                        out.flush()
+                        val ack = sock.inputStream.read()
+                        ack == 1
+                    }
+                }.getOrDefault(false)
+                if (!delivered) {
+                    runCatching { WaylandCompositor.textInputCommit(payloadStr) }
+                }
+            }
+            for (ch in text) {
+                val evdev = controls[ch]
+                if (evdev != null) {
+                    flushChunk()
+                    runCatching {
+                        WaylandCompositor.nativeSendKeyOrdered(evdev, 1)
+                        WaylandCompositor.nativeSendKeyOrdered(evdev, 0)
+                    }
+                } else {
+                    chunk.append(ch)
+                }
+            }
+            flushChunk()
+        }
+    }
+
     override fun onCheckIsTextEditor(): Boolean = shown
 
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
         if (!shown) return null
-        outAttrs.inputType = InputType.TYPE_CLASS_TEXT
+        outAttrs.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
         outAttrs.imeOptions = EditorInfo.IME_ACTION_NONE or
             EditorInfo.IME_FLAG_NO_FULLSCREEN or
             EditorInfo.IME_FLAG_NO_EXTRACT_UI
         return object : BaseInputConnection(this, false) {
             override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
-                if (!text.isNullOrEmpty()) runCatching { WaylandCompositor.textInputCommit(text.toString()) }
+                if (!text.isNullOrEmpty()) sendTextToGuest(text.toString())
                 return true
             }
 
@@ -568,8 +634,25 @@ private class DroidDeckImeBridge(context: Context) : View(context) {
             }
 
             override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
-                if (beforeLength > 0 || afterLength > 0) {
-                    runCatching { WaylandCompositor.textInputDelete(beforeLength, afterLength) }
+                if (beforeLength > 0) {
+                    sendExecutor.execute {
+                        repeat(beforeLength.coerceAtMost(32)) {
+                            runCatching {
+                                WaylandCompositor.nativeSendKeyOrdered(14, 1)
+                                WaylandCompositor.nativeSendKeyOrdered(14, 0)
+                            }
+                        }
+                    }
+                }
+                if (afterLength > 0) {
+                    sendExecutor.execute {
+                        repeat(afterLength.coerceAtMost(32)) {
+                            runCatching {
+                                WaylandCompositor.nativeSendKeyOrdered(111, 1)
+                                WaylandCompositor.nativeSendKeyOrdered(111, 0)
+                            }
+                        }
+                    }
                 }
                 return true
             }
@@ -578,12 +661,13 @@ private class DroidDeckImeBridge(context: Context) : View(context) {
                 val evdev = EvdevKeys.fromKeyCode(event.keyCode)
                 if (evdev > 0) {
                     val state = if (event.action == KeyEvent.ACTION_DOWN) 1 else if (event.action == KeyEvent.ACTION_UP) 0 else return true
-                    runCatching { WaylandCompositor.nativeSendKeyOrdered(evdev, state) }
+                    sendExecutor.execute {
+                        runCatching { WaylandCompositor.nativeSendKeyOrdered(evdev, state) }
+                    }
                     return true
                 }
                 if (event.action == KeyEvent.ACTION_DOWN && event.unicodeChar > 0) {
-                    runCatching { WaylandCompositor.textInputCommit(String(Character.toChars(event.unicodeChar))) }
-                    return true
+                    sendTextToGuest(String(Character.toChars(event.unicodeChar)))
                 }
                 return true
             }
@@ -597,7 +681,16 @@ private class DroidDeckImeBridge(context: Context) : View(context) {
             isFocusableInTouchMode = true
             requestFocus()
             imm.restartInput(this)
-            imm.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
+            val ok = imm.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
+            if (!ok) {
+                postDelayed({
+                    if (shown) {
+                        requestFocus()
+                        imm.restartInput(this)
+                        imm.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
+                    }
+                }, 60L)
+            }
         }
     }
 
@@ -609,6 +702,10 @@ private class DroidDeckImeBridge(context: Context) : View(context) {
             isFocusableInTouchMode = false
             clearFocus()
         }
+    }
+
+    fun release() {
+        sendExecutor.shutdownNow()
     }
 }
 
@@ -639,6 +736,7 @@ fun LinuxDesktopScreen(
     val bootError = bootState.error
     var lastTouchMs by remember { mutableStateOf(0L) }
     var lastTouchY by remember { mutableStateOf(0f) }
+    var activeImeBridge by remember { mutableStateOf<DroidDeckImeBridge?>(null) }
 
     if (!linuxEnabled) {
         Box(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
@@ -726,7 +824,8 @@ fun LinuxDesktopScreen(
                         isFocusableInTouchMode = true
                         clipChildren = true
                     }
-                    val imeBridge = DroidDeckImeBridge(viewCtx)
+                    val rtDir = viewModel.linuxGuestRuntimeDir()
+                    val imeBridge = DroidDeckImeBridge(viewCtx, rtDir).also { activeImeBridge = it }
                     var fullH = 0
                     var lastX = 0f
                     var lastY = 0f
@@ -761,7 +860,7 @@ fun LinuxDesktopScreen(
                             DroidDeckDesktopHost.markFirstFrame()
                         }
                         WaylandCompositor.setTextInputListener { enabled, _, _, _, _, _ ->
-                            val tappedRecently = SystemClock.uptimeMillis() - lastTouchMs < 1500L
+                            val tappedRecently = SystemClock.uptimeMillis() - lastTouchMs < 2500L
                             val hasHardKeyboard = viewCtx.resources.configuration.hardKeyboardHidden ==
                                 Configuration.HARDKEYBOARDHIDDEN_NO
                             if (enabled && !hasHardKeyboard && (tappedRecently || imeBridge.shown)) {
@@ -839,6 +938,7 @@ fun LinuxDesktopScreen(
                         if (!DroidDeckDesktopHost.started) return@setOnTouchListener true
                         if (event.actionMasked == MotionEvent.ACTION_DOWN || event.actionMasked == MotionEvent.ACTION_UP) {
                             lastTouchMs = SystemClock.uptimeMillis()
+                            lastTouchY = event.y
                         }
                         val isMouse = event.isFromSource(InputDevice.SOURCE_MOUSE) ||
                             event.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE
@@ -1125,9 +1225,53 @@ fun LinuxDesktopScreen(
         }
     }
 
+    // Watch droiddeck-ime's `ime.json` report (exact port of DroidDeck AgentGuest.kt / BottomDesktop.kt)
+    // so Android's soft keyboard opens/closes automatically whenever a guest text field focuses inside KWin.
+    DisposableEffect(linuxEnabled, linuxStatus.rootfsInstalled, activeImeBridge) {
+        val bridge = activeImeBridge
+        val agentDir = File(viewModel.linuxGuestRuntimeDir(), "agent").apply { mkdirs() }
+        val mainHandler = Handler(android.os.Looper.getMainLooper())
+        fun applyImeSnapshot(file: File) {
+            val focused = runCatching {
+                org.json.JSONObject(file.readText()).optBoolean("textField")
+            }.getOrNull() ?: return
+            mainHandler.post {
+                val b = activeImeBridge ?: return@post
+                val hasHardKeyboard = ctx.resources.configuration.hardKeyboardHidden ==
+                    Configuration.HARDKEYBOARDHIDDEN_NO
+                val tappedRecently = SystemClock.uptimeMillis() - lastTouchMs < 2500L
+                if (focused && !hasHardKeyboard && (tappedRecently || b.shown)) {
+                    b.show()
+                } else if (!focused && b.shown) {
+                    b.hide()
+                }
+            }
+        }
+        @Suppress("DEPRECATION")
+        val imeObserver = object : android.os.FileObserver(
+            agentDir.absolutePath,
+            android.os.FileObserver.MOVED_TO or android.os.FileObserver.CLOSE_WRITE,
+        ) {
+            override fun onEvent(event: Int, path: String?) {
+                if (path != "ime.json") return
+                applyImeSnapshot(File(agentDir, path))
+            }
+        }.apply {
+            if (bridge != null && linuxEnabled && linuxStatus.rootfsInstalled) {
+                startWatching()
+                File(agentDir, "ime.json").takeIf { it.isFile }?.let(::applyImeSnapshot)
+            }
+        }
+        onDispose {
+            runCatching { imeObserver.stopWatching() }
+            runCatching { WaylandCompositor.setTextInputListener(null) }
+        }
+    }
+
     DisposableEffect(Unit) {
         onDispose {
-            runCatching { WaylandCompositor.setTextInputListener(null) }
+            activeImeBridge?.release()
+            activeImeBridge = null
         }
     }
 }

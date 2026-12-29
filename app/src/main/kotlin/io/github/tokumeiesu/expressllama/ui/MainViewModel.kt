@@ -155,6 +155,14 @@ data class UiChatMessage(
     val createdAtMs: Long = System.currentTimeMillis(),
 )
 
+data class UnattachedCompanionFile(
+    val filePath: String,
+    val fileName: String,
+    val sizeBytes: Long,
+    val category: String,
+    val folderName: String,
+)
+
 enum class ExploreMode { LLM, DIFFUSION, DOWNLOADED }
 
 data class ExploreSheetState(
@@ -170,6 +178,9 @@ data class ExploreSheetState(
     val selectedDiffusionBundle: DiffusionModelBundle? = null,
     val diffusionPlan: DiffusionDownloadPlan? = null,
     val selectedSidecarPaths: Set<String> = emptySet(),
+    val allExtraFiles: List<HfFileEntry> = emptyList(),
+    val selectedExtraFileUrls: Set<String> = emptySet(),
+    val individualOnlyMode: Boolean = false,
     val isResolvingSidecars: Boolean = false,
     val readmeMarkdown: String? = null,
     val isLoadingReadme: Boolean = false,
@@ -368,6 +379,9 @@ class MainViewModel @Inject constructor(
 
     private val _sdModels = MutableStateFlow<List<SdModelBundle>>(emptyList())
     val sdModels: StateFlow<List<SdModelBundle>> = _sdModels.asStateFlow()
+
+    private val _unattachedCompanions = MutableStateFlow<List<UnattachedCompanionFile>>(emptyList())
+    val unattachedCompanions: StateFlow<List<UnattachedCompanionFile>> = _unattachedCompanions.asStateFlow()
 
     private val _sdCompanionInventory = MutableStateFlow(SdCompanionInventory())
     val sdCompanionInventory: StateFlow<SdCompanionInventory> = _sdCompanionInventory.asStateFlow()
@@ -604,6 +618,7 @@ class MainViewModel @Inject constructor(
             if (_selectedSdModelPath.value == null || scanned.none { it.primaryPath == _selectedSdModelPath.value }) {
                 _selectedSdModelPath.value = scanned.firstOrNull()?.primaryPath
             }
+            refreshUnattachedCompanions()
             _whisperEngine.value = WhisperEngineLocator.find(context)
             _whisperModels.value = WhisperModelScanner.scan(
                 listOf(StoragePaths.DEFAULT_WHISPER_MODELS_DIR, "${settings.value.modelsDir}/whisper").distinct(),
@@ -853,9 +868,71 @@ class MainViewModel @Inject constructor(
                 )
                 settingsStore.update { it.copy(activeModelId = nextActive) }
             }
+            refreshUnattachedCompanions()
             recomputeContextEstimate()
         }
     }
+
+    private fun refreshUnattachedCompanions() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val s = settings.value
+            val attached = buildSet {
+                _models.value.forEach { m ->
+                    add(canonicalPathOrRaw(m.primaryFilePath))
+                    m.shardPaths.forEach { add(canonicalPathOrRaw(it)) }
+                    m.sidecars.forEach { add(canonicalPathOrRaw(it.filePath)) }
+                }
+                _sdModels.value.forEach { sd ->
+                    add(canonicalPathOrRaw(sd.primaryPath))
+                    sd.vaePath?.let { add(canonicalPathOrRaw(it)) }
+                    sd.taesdPath?.let { add(canonicalPathOrRaw(it)) }
+                    sd.llmPath?.let { add(canonicalPathOrRaw(it)) }
+                    sd.clipLPath?.let { add(canonicalPathOrRaw(it)) }
+                    sd.t5xxlPath?.let { add(canonicalPathOrRaw(it)) }
+                }
+            }
+            val scanDirs = (listOf(s.modelsDir, StoragePaths.DEFAULT_SD_MODELS_DIR) + s.extraScanDirs).distinct()
+            val found = linkedMapOf<String, UnattachedCompanionFile>()
+            for (dirPath in scanDirs) {
+                val root = File(dirPath)
+                if (!root.isDirectory || !root.canRead()) continue
+                root.walkTopDown().maxDepth(4).forEach { f ->
+                    if (!f.isFile) return@forEach
+                    val lower = f.name.lowercase()
+                    val isModelExt = lower.endsWith(".gguf") || lower.endsWith(".safetensors") ||
+                        lower.endsWith(".ckpt") || lower.endsWith(".sft") ||
+                        (lower.endsWith(".bin") && (lower.contains("taesd") || lower.contains("taef1")))
+                    if (!isModelExt) return@forEach
+                    val canon = canonicalPathOrRaw(f.absolutePath)
+                    if (canon in attached) return@forEach
+                    val cat = when {
+                        lower.contains("taesd") || lower.contains("taef1") -> "TAESD"
+                        lower.contains("vae") || lower == "ae.safetensors" || lower == "ae.sft" -> "VAE"
+                        lower.contains("mmproj") -> "mmproj"
+                        lower.contains("lora") -> "LoRA"
+                        lower.contains("cvec") || lower.contains("control-vector") -> "ControlVec"
+                        lower.contains("draft") || lower.contains("dflash") || lower.contains("dspark") || lower.contains("mtp") -> "Draft/MTP"
+                        lower.contains("clip_l") || lower.contains("t5xxl") || lower.contains("umt5") || lower.contains("text_encoder") -> "TextEncoder"
+                        else -> "Companion"
+                    }
+                    found.putIfAbsent(
+                        canon,
+                        UnattachedCompanionFile(
+                            filePath = f.absolutePath,
+                            fileName = f.name,
+                            sizeBytes = f.length(),
+                            category = cat,
+                            folderName = f.parentFile?.name.orEmpty(),
+                        ),
+                    )
+                }
+            }
+            _unattachedCompanions.value = found.values.sortedBy { it.fileName.lowercase() }
+        }
+    }
+
+    private fun canonicalPathOrRaw(path: String): String =
+        runCatching { File(path).canonicalPath }.getOrDefault(path)
 
     fun addExtraScanDirFromTreeUri(treeUri: Uri) {
         viewModelScope.launch {
@@ -1035,6 +1112,9 @@ class MainViewModel @Inject constructor(
 
     private fun openClCacheDir(): String =
         File(context.cacheDir, "opencl-cache").apply { mkdirs() }.absolutePath
+
+    private fun openClSdCacheDir(): String =
+        File(context.cacheDir, "opencl-sd-cache").apply { mkdirs() }.absolutePath
 
     private fun linkerShimDir(): File =
         File(context.noBackupFilesDir, "linker-shim").apply { mkdirs() }
@@ -1227,6 +1307,16 @@ class MainViewModel @Inject constructor(
         return false
     }
 
+    private fun isUnsupportedMobiInferQuant(model: ModelAsset): Boolean {
+        val hay = buildString {
+            append(model.quantLabel).append(' ')
+            append(model.displayName).append(' ')
+            append(model.architecture.orEmpty()).append(' ')
+            append(model.primaryFilePath)
+        }.lowercase()
+        return listOf("ternary", "bonsai", "pq2", "tq1", "tq2", "qwen4exp").any { it in hay }
+    }
+
     private suspend fun loadModelInternal(model: ModelAsset, forceIncludeMmproj: Boolean): Boolean {
         if (model.hasMissingShards) {
             _statusMessage.value = "分割 GGUF が不足しています (${model.shardPaths.size}/${model.expectedShardCount})。全シャードを同じフォルダへ配置してください。"
@@ -1247,11 +1337,15 @@ class MainViewModel @Inject constructor(
         activeServerPort = serverPort
         val apiKey = currentApiKey(s)
         val engine = pickEngineForDevice()
+        val mobiUnsupported = isUnsupportedMobiInferQuant(model)
 
-        // Honour explicit MobiInfer preference, or AUTO when no llama.cpp plugin APK is installed.
+        // Honour explicit MobiInfer preference, or AUTO when no llama.cpp engine is installed.
         if (s.enginePreference == EnginePreference.MOBIINFER_EMBEDDED ||
-            (s.enginePreference == EnginePreference.AUTO && engine == null && _mobiInferInfo.value.nativeLibPresent)
+            (s.enginePreference == EnginePreference.AUTO && engine == null && _mobiInferInfo.value.nativeLibPresent && !mobiUnsupported)
         ) {
+            if (mobiUnsupported) {
+                _statusMessage.value = "${model.displayName} は新しい量子化/形式のため MobiInfer 内蔵 (${_mobiInferInfo.value.versionTag}) では文字化けする場合があります。llama.cpp エンジンを推奨します。"
+            }
             if (tryLoadWithEmbeddedMobiInfer(model, s, serverPort, apiKey, forceIncludeMmproj)) {
                 return true
             }
@@ -1265,6 +1359,17 @@ class MainViewModel @Inject constructor(
             return false
         }
 
+        // Live Android MemoryInfo pre-flight guard so large models don't crash/LMK-kill the app on attempt 0.
+        val liveAvailBytes = runCatching {
+            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
+            val mi = android.app.ActivityManager.MemoryInfo()
+            am?.getMemoryInfo(mi)
+            mi.availMem.takeIf { it > 0L }
+        }.getOrNull() ?: _hardware.value.availableRamBytes
+        val estResident = model.estimatedResidentBytes
+        val preflightTight = estResident > 0L && estResident > (liveAvailBytes * 0.85).toLong()
+        val preflightVeryTight = liveAvailBytes < 2L * 1024L * 1024L * 1024L
+
         val baseOverrides = effectiveOverrides(model.id, s)
         var currentOverrides = baseOverrides
         // Drop stale CPU-forcing failure records caused by memory/LMK kills so GPU/NPU is retried cleanly.
@@ -1277,16 +1382,24 @@ class MainViewModel @Inject constructor(
         var disableOpenClMoeGemmIq = false
         var forceOpenClMoeGemvOnly = false
         var disableMoeCacheFit = false
-        var extraFitReserveMiB = 0
-        var forceShrinkBatch = false
-        var forceNoMlock = false
-        var forceFitAuto = false
-        var forceLazyMode = false
+        var extraFitReserveMiB = if (preflightVeryTight) 512 else 0
+        var forceShrinkBatch = preflightVeryTight
+        var forceNoMlock = preflightTight || preflightVeryTight
+        var forceFitAuto = preflightTight || preflightVeryTight
+        var forceLazyMode = preflightTight || preflightVeryTight
         var skipMmprojForMemory = false
         var triedDisableOptional = false
         var memoryRetryStage = 0
         var triedOpenClMoeSafe = false
         var triedOpenClGemvOnly = false
+
+        if (preflightTight) {
+            _statusMessage.value = if (s.linuxEnabled && estResident > (liveAvailBytes * 0.70).toLong()) {
+                "Linux が RAM を使用中のため省メモリ構成 (--fit / lazy) で起動します"
+            } else {
+                "空き RAM (${formatBytes(liveAvailBytes)}) に合わせて省メモリ構成 (--fit / lazy) で起動します"
+            }
+        }
 
         for (attempt in 0 until 8) {
             slotSaveDir.mkdirs()
@@ -1445,8 +1558,8 @@ class MainViewModel @Inject constructor(
                 continue
             }
 
-            // Before dropping to slow CPU, try embedded MobiInfer if available in AUTO mode.
-            if (s.enginePreference == EnginePreference.AUTO && _mobiInferInfo.value.nativeLibPresent) {
+            // Before dropping to slow CPU, try embedded MobiInfer if compatible and available in AUTO mode.
+            if (s.enginePreference == EnginePreference.AUTO && _mobiInferInfo.value.nativeLibPresent && !mobiUnsupported) {
                 if (tryLoadWithEmbeddedMobiInfer(model, s, serverPort, apiKey, forceIncludeMmproj)) {
                     return true
                 }
@@ -1455,14 +1568,117 @@ class MainViewModel @Inject constructor(
             EngineForegroundService.stop(context)
             return false
         }
-        // Final fallback to embedded MobiInfer if available.
-        if (s.enginePreference == EnginePreference.AUTO && _mobiInferInfo.value.nativeLibPresent) {
+        // Final fallback to embedded MobiInfer if compatible and available.
+        if (s.enginePreference == EnginePreference.AUTO && _mobiInferInfo.value.nativeLibPresent && !mobiUnsupported) {
             if (tryLoadWithEmbeddedMobiInfer(model, s, serverPort, apiKey, forceIncludeMmproj)) {
                 return true
             }
         }
         EngineForegroundService.stop(context)
         return false
+    }
+
+    fun deleteMainModelOnly(model: ModelAsset) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val s = settings.value
+            val failedCfgArgs = (serverState.value as? ServerState.Failed)?.config?.cliArgs.orEmpty()
+            val matchesRunningOrFailed = s.activeModelId == model.id ||
+                lastLoadedModel?.id == model.id ||
+                failedCfgArgs.any { it == model.primaryFilePath }
+            if (matchesRunningOrFailed) {
+                if (serverState.value !is ServerState.Stopped) {
+                    stopServer()
+                }
+                lastLoadedModel = null
+                lastLoadedEngine = null
+                lastLoadedConfig = null
+            }
+            val paths = (listOf(model.primaryFilePath) + model.shardPaths).distinct()
+            downloadManager.removeTasksForPaths(paths.toSet())
+            paths.forEach { p -> runCatching { File(p).delete() } }
+            val parent = File(model.primaryFilePath).parentFile
+            if (parent != null && parent.absolutePath != s.modelsDir && parent.listFiles().isNullOrEmpty()) {
+                runCatching { parent.delete() }
+            }
+            val dirs = listOf(s.modelsDir) + s.extraScanDirs
+            val remaining = scanner.scanDirectories(dirs, activeSidecarIndex.companionRules)
+            _models.value = remaining
+            val nextActiveId = StoragePaths.nextActiveModelIdAfterDelete(
+                currentActiveId = s.activeModelId,
+                deletedId = model.id,
+                remainingModelIds = remaining.map { it.id },
+            )
+            settingsStore.update { cur ->
+                cur.copy(
+                    activeModelId = nextActiveId,
+                    modelOverrides = cur.modelOverrides - model.id,
+                    failureHistory = cur.failureHistory.filterNot { it.modelId == model.id },
+                )
+            }
+            refreshSdModels()
+            refreshUnattachedCompanions()
+            recomputeContextEstimate()
+            _statusMessage.value = "本体モデルを削除しました: ${model.displayName}"
+        }
+    }
+
+    fun deleteSdMainModelOnly(bundle: SdModelBundle) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val targets = setOf(bundle.primaryPath)
+            downloadManager.removeTasksForPaths(targets)
+            runCatching { File(bundle.primaryPath).delete() }
+            val parent = File(bundle.primaryPath).parentFile
+            val sdRoot = File(StoragePaths.DEFAULT_SD_MODELS_DIR).absolutePath
+            if (parent != null &&
+                parent.absolutePath != sdRoot &&
+                parent.absolutePath != settings.value.modelsDir &&
+                parent.listFiles().isNullOrEmpty()
+            ) {
+                runCatching { parent.delete() }
+            }
+            refreshSdModels()
+            refreshUnattachedCompanions()
+            _statusMessage.value = "Diffusion 本体モデルを削除しました: ${bundle.name}"
+        }
+    }
+
+    fun deleteSingleAssetFile(filePath: String, label: String = File(filePath).name) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val target = File(filePath)
+            downloadManager.removeTasksForPaths(setOf(filePath))
+            val deleted = runCatching { target.delete() }.getOrDefault(false)
+            val parent = target.parentFile
+            val sdRoot = File(StoragePaths.DEFAULT_SD_MODELS_DIR).absolutePath
+            val modelsRoot = File(settings.value.modelsDir).absolutePath
+            if (parent != null &&
+                parent.absolutePath != sdRoot &&
+                parent.absolutePath != modelsRoot &&
+                parent.listFiles().isNullOrEmpty()
+            ) {
+                runCatching { parent.delete() }
+            }
+            settingsStore.update { cur ->
+                val nextLlm = cur.modelOverrides.mapValues { (_, ov) ->
+                    ov.copy(
+                        extraSidecarPaths = ov.extraSidecarPaths.filterNot { it == filePath },
+                        enabledSidecarPaths = ov.enabledSidecarPaths?.filterNot { it == filePath },
+                    )
+                }
+                val nextSd = cur.sdModelOverrides.mapValues { (_, ov) ->
+                    ov.copy(
+                        vaePath = if (ov.vaePath == filePath) "" else ov.vaePath,
+                        llmPath = if (ov.llmPath == filePath) "" else ov.llmPath,
+                        clipLPath = if (ov.clipLPath == filePath) "" else ov.clipLPath,
+                        t5xxlPath = if (ov.t5xxlPath == filePath) "" else ov.t5xxlPath,
+                    )
+                }
+                cur.copy(modelOverrides = nextLlm, sdModelOverrides = nextSd)
+            }
+            scanModels()
+            refreshSdModels()
+            refreshUnattachedCompanions()
+            _statusMessage.value = if (deleted) "ファイルを削除しました: $label" else "ファイル削除に失敗しました: $label"
+        }
     }
 
     fun deleteLocalModel(model: ModelAsset) {
@@ -1794,6 +2010,7 @@ class MainViewModel @Inject constructor(
                     reasoningEffort = effectiveEffort,
                     hasEffortLevels = props?.reasoningEffortLevels?.isNotEmpty() == true,
                     tools = activeTools,
+                    isMobiInfer = activeEngineIsMobiInfer,
                 )
                     .catch { e ->
                         if (e is ContextOverflowException) {
@@ -2321,7 +2538,7 @@ class MainViewModel @Inject constructor(
                 }
             }
 
-            // ② Generate image via stable-diffusion.cpp (with automatic safe CPU fallback on failure)
+            // ② Generate image via stable-diffusion.cpp (Adreno OpenCL preferred, Vulkan/CPU fallback)
             _agentSwapBanner.value = "diffusion.cpp (${effectiveSdModel.name}) で画像生成中…"
             diffusionRunner.generate(
                 engine = sdEng,
@@ -2331,6 +2548,7 @@ class MainViewModel @Inject constructor(
                 outputDir = activeGeneratedDir(),
                 capabilities = _diffusionCapabilities.value,
                 overrides = sdOverrides,
+                openClCacheDir = openClSdCacheDir(),
                 onProgress = { line ->
                     _agentSwapBanner.value = "画像生成中: $line"
                     onProgress(line)
@@ -2698,6 +2916,11 @@ class MainViewModel @Inject constructor(
                 if (isDiff) {
                     val files = client.fetchDiffusionRepoFiles(repoId)
                     cachedDiffusionFiles = files
+                    val extraFiles = files.filter { f ->
+                        val l = f.path.lowercase()
+                        l.endsWith(".safetensors") || l.endsWith(".gguf") || l.endsWith(".ckpt") ||
+                            l.endsWith(".sft") || l.endsWith(".bin") || l.endsWith(".pt") || l.endsWith(".pth")
+                    }.sortedBy { it.path.substringAfterLast('/').lowercase() }
                     val bundles = client.groupDiffusionBundles(repoId, files)
                     val recommended = bundles.firstOrNull { it.primaryFile.sizeBytes <= _hardware.value.usableLlmRamBytes * 0.7 }
                         ?: bundles.firstOrNull()
@@ -2716,6 +2939,8 @@ class MainViewModel @Inject constructor(
                             selectedDiffusionBundle = recommended,
                             diffusionPlan = plan,
                             selectedSidecarPaths = defaultUrls,
+                            allExtraFiles = extraFiles,
+                            individualOnlyMode = bundles.isEmpty(),
                             readmeMarkdown = cur?.readmeMarkdown,
                             isLoadingReadme = cur?.isLoadingReadme ?: false,
                         )
@@ -2723,6 +2948,11 @@ class MainViewModel @Inject constructor(
                 } else {
                     val details = client.fetchRepoDetails(repoId)
                     cachedRepoFiles = details
+                    val extraFiles = details.first.filter { f ->
+                        val l = f.path.lowercase()
+                        l.endsWith(".gguf") || l.endsWith(".safetensors") || l.endsWith(".bin") ||
+                            l.endsWith(".pt") || l.endsWith(".pth")
+                    }.sortedBy { it.path.substringAfterLast('/').lowercase() }
                     val bundles = client.groupQuantBundles(details.first)
                     val recommended = pickRecommendedBundle(bundles)
                     val companionOnly = if (bundles.isEmpty()) {
@@ -2740,6 +2970,8 @@ class MainViewModel @Inject constructor(
                             selectedBundle = recommended,
                             companionOnlyItems = companionOnly,
                             selectedSidecarPaths = defaultCompanionUrls,
+                            allExtraFiles = extraFiles,
+                            individualOnlyMode = bundles.isEmpty(),
                             readmeMarkdown = cur?.readmeMarkdown,
                             isLoadingReadme = cur?.isLoadingReadme ?: false,
                         )
@@ -2824,44 +3056,105 @@ class MainViewModel @Inject constructor(
         }
     }
 
+    fun toggleIndividualOnlyMode() {
+        _exploreSheet.update { st ->
+            if (st == null) return@update null
+            st.copy(individualOnlyMode = !st.individualOnlyMode)
+        }
+    }
+
+    fun toggleExploreExtraFile(file: HfFileEntry) {
+        _exploreSheet.update { st ->
+            if (st == null) return@update null
+            val next = st.selectedExtraFileUrls.toMutableSet()
+            if (file.downloadUrl in next) next.remove(file.downloadUrl) else next.add(file.downloadUrl)
+            st.copy(selectedExtraFileUrls = next)
+        }
+    }
+
     fun startSelectedDownload() {
         val st = _exploreSheet.value ?: return
         val s = settings.value
+        val targetRoot = if (st.isDiffusion) StoragePaths.DEFAULT_SD_MODELS_DIR else s.modelsDir
+        val pickedExtras = st.allExtraFiles.filter { it.downloadUrl in st.selectedExtraFileUrls }
+
+        if (st.individualOnlyMode) {
+            val err = downloadManager.enqueueIndividualFiles(
+                repoId = st.repoId,
+                files = pickedExtras,
+                rootDir = targetRoot,
+                hfToken = s.hfToken,
+                wifiOnly = s.wifiOnlyDownloads,
+                onBatchCompleted = { scanModels(); refreshSdModels() },
+            )
+            if (err != null) {
+                _statusMessage.value = err
+            } else {
+                _exploreSheet.value = null
+                _statusMessage.value = "個別ファイル (${pickedExtras.size}件) のダウンロードを開始しました"
+            }
+            return
+        }
+
         if (st.isDiffusion) {
             val dPlan = st.diffusionPlan ?: return
             val selected = dPlan.companions.filter { it.file.downloadUrl in st.selectedSidecarPaths }
+            val alreadyQueued = (listOf(dPlan.bundle.primaryFile) + selected.map { it.file }).map { it.downloadUrl }.toSet()
+            val extraUnqueued = pickedExtras.filterNot { it.downloadUrl in alreadyQueued }
             val err = downloadManager.enqueueDiffusionPlan(
                 plan = dPlan,
                 selectedCompanions = selected,
                 sdModelsRootDir = StoragePaths.DEFAULT_SD_MODELS_DIR,
                 hfToken = s.hfToken,
                 wifiOnly = s.wifiOnlyDownloads,
-                onBatchCompleted = { refreshSdModels() },
+                onBatchCompleted = { refreshSdModels(); scanModels() },
             )
             if (err != null) {
                 _statusMessage.value = err
             } else {
+                if (extraUnqueued.isNotEmpty()) {
+                    downloadManager.enqueueIndividualFiles(
+                        repoId = st.repoId,
+                        files = extraUnqueued,
+                        rootDir = StoragePaths.DEFAULT_SD_MODELS_DIR,
+                        hfToken = s.hfToken,
+                        wifiOnly = s.wifiOnlyDownloads,
+                        onBatchCompleted = { refreshSdModels(); scanModels() },
+                    )
+                }
                 _exploreSheet.value = null
-                _statusMessage.value = "Diffusion 本体と対応ファイル (${selected.size}件) を Download/ExpressLlama/sd へダウンロード開始しました"
+                _statusMessage.value = "Diffusion 本体と対応ファイル (${selected.size + extraUnqueued.size}件) を Download/ExpressLlama/sd へダウンロード開始しました"
             }
             return
         }
         val plan = st.downloadPlan
         if (plan != null) {
             val selected = plan.sidecars.filter { it.file.downloadUrl in st.selectedSidecarPaths }
+            val alreadyQueued = (plan.quantBundle.shardFiles + selected.map { it.file }).map { it.downloadUrl }.toSet()
+            val extraUnqueued = pickedExtras.filterNot { it.downloadUrl in alreadyQueued }
             val err = downloadManager.enqueuePlan(
                 plan = plan,
                 selectedSidecars = selected,
                 modelsRootDir = s.modelsDir,
                 hfToken = s.hfToken,
                 wifiOnly = s.wifiOnlyDownloads,
-                onBatchCompleted = { scanModels() },
+                onBatchCompleted = { scanModels(); refreshSdModels() },
             )
             if (err != null) {
                 _statusMessage.value = err
             } else {
+                if (extraUnqueued.isNotEmpty()) {
+                    downloadManager.enqueueIndividualFiles(
+                        repoId = st.repoId,
+                        files = extraUnqueued,
+                        rootDir = s.modelsDir,
+                        hfToken = s.hfToken,
+                        wifiOnly = s.wifiOnlyDownloads,
+                        onBatchCompleted = { scanModels(); refreshSdModels() },
+                    )
+                }
                 _exploreSheet.value = null
-                _statusMessage.value = "本体と対応ファイル (${selected.size}件) をダウンロード開始しました"
+                _statusMessage.value = "本体と対応ファイル (${selected.size + extraUnqueued.size}件) をダウンロード開始しました"
             }
         } else if (st.companionOnlyItems.isNotEmpty()) {
             val selected = st.companionOnlyItems.filter { it.file.downloadUrl in st.selectedSidecarPaths }
@@ -2871,13 +3164,28 @@ class MainViewModel @Inject constructor(
                 modelsRootDir = s.modelsDir,
                 hfToken = s.hfToken,
                 wifiOnly = s.wifiOnlyDownloads,
-                onBatchCompleted = { scanModels() },
+                onBatchCompleted = { scanModels(); refreshSdModels() },
             )
             if (err != null) {
                 _statusMessage.value = err
             } else {
                 _exploreSheet.value = null
                 _statusMessage.value = "アダプタ / 同梱ファイル (${selected.size}件) をダウンロード開始しました"
+            }
+        } else if (pickedExtras.isNotEmpty()) {
+            val err = downloadManager.enqueueIndividualFiles(
+                repoId = st.repoId,
+                files = pickedExtras,
+                rootDir = targetRoot,
+                hfToken = s.hfToken,
+                wifiOnly = s.wifiOnlyDownloads,
+                onBatchCompleted = { scanModels(); refreshSdModels() },
+            )
+            if (err != null) {
+                _statusMessage.value = err
+            } else {
+                _exploreSheet.value = null
+                _statusMessage.value = "個別ファイル (${pickedExtras.size}件) のダウンロードを開始しました"
             }
         }
     }
@@ -2955,6 +3263,26 @@ class MainViewModel @Inject constructor(
         viewModelScope.launch {
             runCatching {
                 _updateProgress.value = 0f
+                if (update is AvailableUpdate.EngineUpdate) {
+                    // Non-app updates (llama.cpp engines, etc.) always install in-app — zero APK prompt!
+                    if (update.entry.variant == "snapdragon" || update.entry.variant == "vulkan") {
+                        updater.downloadAndInstallEngineInApp(
+                            update = update,
+                            enginesRootDir = pluginLocator.enginesRootDir(),
+                        ) { dl, total ->
+                            _updateProgress.value = if (total > 0L) dl.toFloat() / total.toFloat() else null
+                        }
+                        _updateProgress.value = null
+                        _availableUpdates.update { list -> list.filterNot { it == update } }
+                        refreshEnvironmentAndProbe()
+                        _statusMessage.value = "エンジンをアプリ内更新しました: ${update.versionName}"
+                        return@launch
+                    }
+                    _updateProgress.value = null
+                    _availableUpdates.update { list -> list.filterNot { it == update } }
+                    _statusMessage.value = "${update.label} は本体アプリ内蔵ランタイムのためアプリ内管理されます"
+                    return@launch
+                }
                 val apk = updater.downloadAndVerifyApk(update) { dl, total ->
                     _updateProgress.value = if (total > 0L) dl.toFloat() / total.toFloat() else null
                 }
@@ -3044,6 +3372,16 @@ class MainViewModel @Inject constructor(
     }
 
     fun rollbackEnginePlugin(variant: EngineVariant) {
+        val current = pluginLocator.find(variant)
+        if (current?.isInApp == true) {
+            viewModelScope.launch(Dispatchers.IO) {
+                unloadActiveModel(silent = true)
+                runCatching { File(pluginLocator.enginesRootDir(), variant.id).deleteRecursively() }
+                refreshEnvironmentAndProbe()
+                _statusMessage.value = "アプリ内エンジン (${current.llamaTag}) を削除しました"
+            }
+            return
+        }
         context.startActivity(updater.createUninstallEngineIntent(variant))
     }
 
@@ -3128,7 +3466,7 @@ class MainViewModel @Inject constructor(
             appendLine("Diffusion (Embedded): engine=${_sdEngine.value?.versionTag ?: "none"} probed=${sdCaps.isProbed} (flags=${sdCaps.supportedFlags.size}) vulkan=${sdCaps.supportsVulkanBackend} fa=${sdCaps.supportsDiffusionFa || sdCaps.supportsFlashAttn} models=${_sdModels.value.size}")
             appendLine("Whisper (Embedded): engine=${_whisperEngine.value?.versionTag ?: "none"} models=${_whisperModels.value.size}")
             val linux = _linuxStatus.value
-            appendLine("Linux (Embedded DroidDeck): proot=${linux.prootReady} wayland=${linux.waylandReady} rootfs=${linux.rootfsInstalled} desktop=${linux.desktopInstalled} detail=${linux.statusDetail}")
+            appendLine("Linux (Embedded DroidDeck): proot=${linux.prootReady} wayland=${linux.waylandReady} rootfs=${linux.rootfsInstalled} desktop=${linux.desktopInstalled} audio=${DroidDeckPulseAudioHost.lastDiagnosticSummary.ifBlank { "-" }} detail=${linux.statusDetail}")
             serverProps.value?.let { p ->
                 appendLine("Server Props: effortLevels=${p.reasoningEffortLevels.joinToString(",")} enableThinking=${p.supportsEnableThinking} tools=${p.supportsTools} vision=${p.supportsVision} slotCtx=${p.slotContextSize}")
             }

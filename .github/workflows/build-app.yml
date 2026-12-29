@@ -73,7 +73,7 @@ jobs:
         if: steps.cache-sd.outputs.cache-hit != 'true'
         run: |
           sdkmanager "ndk;29.0.14206865"
-          sudo apt-get update && sudo apt-get install -y --no-install-recommends ninja-build cmake libvulkan-dev wget
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends ninja-build cmake libvulkan-dev wget patchelf git
           wget -qO - https://packages.lunarg.com/lunarg-signing-key-pub.asc | sudo tee /etc/apt/trusted.gpg.d/lunarg.asc >/dev/null
           sudo wget -qO /etc/apt/sources.list.d/lunarg-vulkan-noble.list https://packages.lunarg.com/vulkan/lunarg-vulkan-noble.list
           sudo apt-get update && sudo apt-get install -y --no-install-recommends vulkan-sdk
@@ -94,7 +94,7 @@ jobs:
         if: steps.cache-sd.outputs.cache-hit != 'true'
         run: |
           chmod +x scripts/build_embedded_sd.sh
-          ./scripts/build_embedded_sd.sh sd-cpp-src dist/sd-jnilibs dist/sd-assets/sd-engine-meta.json
+          BUILD_OPENCL=1 ./scripts/build_embedded_sd.sh sd-cpp-src dist/sd-jnilibs dist/sd-assets/sd-engine-meta.json
 
       - name: Upload embedded diffusion.cpp artifacts
         uses: actions/upload-artifact@v4

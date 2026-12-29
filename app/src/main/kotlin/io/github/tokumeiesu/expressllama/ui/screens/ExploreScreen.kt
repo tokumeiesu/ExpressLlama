@@ -135,7 +135,9 @@ fun ExploreScreen(
     var editingSdModel by remember { mutableStateOf<SdModelBundle?>(null) }
     var pendingDeleteLlm by remember { mutableStateOf<ModelAsset?>(null) }
     var pendingDeleteSd by remember { mutableStateOf<SdModelBundle?>(null) }
+    var pendingDeleteSingleFile by remember { mutableStateOf<Triple<String, String, Long>?>(null) }
     var showSortMenu by remember { mutableStateOf(false) }
+    val unattachedCompanions by viewModel.unattachedCompanions.collectAsState()
 
     LaunchedEffect(exploreMode) {
         if (exploreMode != ExploreMode.DOWNLOADED && results.isEmpty()) viewModel.searchHuggingFace()
@@ -515,6 +517,48 @@ fun ExploreScreen(
                                         Icon(Icons.Rounded.DeleteOutline, contentDescription = strings["common.delete"], tint = MaterialTheme.colorScheme.onSurfaceVariant)
                                     }
                                 }
+                                if (model.sidecars.isNotEmpty()) {
+                                    HorizontalDivider(modifier = Modifier.padding(top = 4.dp))
+                                    Text(
+                                        strings.format("explore.companion_files_label", model.sidecars.size),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary,
+                                    )
+                                    model.sidecars.forEach { sc ->
+                                        Surface(
+                                            shape = RoundedCornerShape(12.dp),
+                                            color = MaterialTheme.colorScheme.surfaceContainer,
+                                            modifier = Modifier.fillMaxWidth(),
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(start = 10.dp, end = 2.dp, top = 4.dp, bottom = 4.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                            ) {
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(
+                                                        sc.fileName,
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                    Text(
+                                                        "${sc.kind.name} · ${formatBytes(sc.sizeBytes)}",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    )
+                                                }
+                                                IconButton(
+                                                    onClick = {
+                                                        pendingDeleteSingleFile = Triple(sc.filePath, sc.fileName, sc.sizeBytes)
+                                                    },
+                                                    modifier = Modifier.size(34.dp),
+                                                ) {
+                                                    Icon(Icons.Rounded.DeleteOutline, contentDescription = strings["common.delete"], modifier = Modifier.size(18.dp))
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -541,35 +585,131 @@ fun ExploreScreen(
                 } else {
                     items(sdModels, key = { "sd-${it.primaryPath}" }) { sd ->
                         val isSelected = sd.primaryPath == selectedSdModelPath
+                        val sdCompanions = buildList {
+                            sd.vaePath?.let { add("VAE" to it) }
+                            sd.taesdPath?.let { add("TAESD" to it) }
+                            sd.llmPath?.let { add("TextEncoder" to it) }
+                            sd.clipLPath?.let { add("CLIP-L" to it) }
+                            sd.t5xxlPath?.let { add("T5XXL" to it) }
+                        }.distinctBy { it.second }
                         ElevatedCard(shape = RoundedCornerShape(22.dp), modifier = Modifier.fillMaxWidth()) {
-                            Row(modifier = Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Icon(Icons.Rounded.Palette, null, tint = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
-                                Spacer(Modifier.width(12.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(sd.name, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(Icons.Rounded.Palette, null, tint = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Spacer(Modifier.width(12.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(sd.name, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text(
+                                            "${strings["explore.main_model_label"]} · ${formatBytes(sd.sizeBytes)} · ${if (sd.isStandaloneDiffusion) "Standalone" else "Checkpoint"}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.secondary,
+                                        )
+                                        Text(
+                                            sd.primaryPath,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    Button(onClick = {
+                                        viewModel.selectSdModel(sd.primaryPath)
+                                        viewModel.notify(sd.name)
+                                    }) {
+                                        Text(if (isSelected) strings["common.selected"] else strings["common.select"])
+                                    }
+                                    IconButton(onClick = { editingSdModel = sd }) {
+                                        Icon(Icons.Rounded.Tune, contentDescription = strings["common.settings"], tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                    IconButton(onClick = { pendingDeleteSd = sd }) {
+                                        Icon(Icons.Rounded.DeleteOutline, contentDescription = strings["common.delete"], tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                }
+                                if (sdCompanions.isNotEmpty()) {
+                                    HorizontalDivider(modifier = Modifier.padding(top = 2.dp))
                                     Text(
-                                        "${formatBytes(sd.sizeBytes)} · ${if (sd.isStandaloneDiffusion) "Standalone" else "Checkpoint"}",
+                                        strings.format("explore.companion_files_label", sdCompanions.size),
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.secondary,
+                                        color = MaterialTheme.colorScheme.primary,
                                     )
+                                    sdCompanions.forEach { (kindLabel, cPath) ->
+                                        val cFile = remember(cPath) { java.io.File(cPath) }
+                                        val cSize = remember(cPath) { runCatching { cFile.length() }.getOrDefault(0L) }
+                                        Surface(
+                                            shape = RoundedCornerShape(12.dp),
+                                            color = MaterialTheme.colorScheme.surfaceContainer,
+                                            modifier = Modifier.fillMaxWidth(),
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(start = 10.dp, end = 2.dp, top = 4.dp, bottom = 4.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                            ) {
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(
+                                                        cFile.name,
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                    Text(
+                                                        "$kindLabel · ${formatBytes(cSize)}",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    )
+                                                }
+                                                IconButton(
+                                                    onClick = {
+                                                        pendingDeleteSingleFile = Triple(cPath, cFile.name, cSize)
+                                                    },
+                                                    modifier = Modifier.size(34.dp),
+                                                ) {
+                                                    Icon(Icons.Rounded.DeleteOutline, contentDescription = strings["common.delete"], modifier = Modifier.size(18.dp))
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (unattachedCompanions.isNotEmpty()) {
+                    item {
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            strings.format("explore.unattached_companions", unattachedCompanions.size),
+                            style = MaterialTheme.typography.titleMedium,
+                        )
+                    }
+                    items(unattachedCompanions, key = { "extra-${it.filePath}" }) { extra ->
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(start = 14.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        sd.primaryPath,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
+                                        extra.fileName,
+                                        style = MaterialTheme.typography.labelLarge,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
+                                    Text(
+                                        "${extra.category} · ${formatBytes(extra.sizeBytes)}" +
+                                            if (extra.folderName.isNotBlank()) " · ${extra.folderName}" else "",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
                                 }
-                                Button(onClick = {
-                                    viewModel.selectSdModel(sd.primaryPath)
-                                    viewModel.notify(sd.name)
-                                }) {
-                                    Text(if (isSelected) strings["common.selected"] else strings["common.select"])
-                                }
-                                IconButton(onClick = { editingSdModel = sd }) {
-                                    Icon(Icons.Rounded.Tune, contentDescription = strings["common.settings"], tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                                }
-                                IconButton(onClick = { pendingDeleteSd = sd }) {
+                                IconButton(
+                                    onClick = {
+                                        pendingDeleteSingleFile = Triple(extra.filePath, extra.fileName, extra.sizeBytes)
+                                    },
+                                ) {
                                     Icon(Icons.Rounded.DeleteOutline, contentDescription = strings["common.delete"], tint = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
                             }
@@ -636,24 +776,24 @@ fun ExploreScreen(
     }
 
     pendingDeleteLlm?.let { model ->
-        val files = (listOf(model.primaryFilePath) + model.shardPaths + model.sidecars.map { it.filePath }).distinct()
+        val mainFiles = (listOf(model.primaryFilePath) + model.shardPaths).distinct()
         AlertDialog(
             onDismissRequest = { pendingDeleteLlm = null },
-            title = { Text(strings["explore.delete_llm_title"]) },
+            title = { Text(strings["explore.delete_main_only_title"]) },
             text = {
                 Text(
                     buildString {
-                        appendLine(strings.format("explore.delete_llm_body", model.displayName, formatBytes(model.totalSizeBytes)))
+                        appendLine(strings.format("explore.delete_main_only_body", model.displayName, formatBytes(model.totalSizeBytes)))
                         appendLine()
-                        files.take(6).forEach { appendLine("• ${it.substringAfterLast('/')}") }
-                        if (files.size > 6) appendLine("…+${files.size - 6}")
+                        mainFiles.take(6).forEach { appendLine("• ${it.substringAfterLast('/')}") }
+                        if (mainFiles.size > 6) appendLine("…+${mainFiles.size - 6}")
                     }.trim(),
                 )
             },
             confirmButton = {
                 Button(
                     onClick = {
-                        viewModel.deleteLocalModel(model)
+                        viewModel.deleteMainModelOnly(model)
                         pendingDeleteLlm = null
                     },
                     colors = ButtonDefaults.buttonColors(
@@ -673,23 +813,22 @@ fun ExploreScreen(
     }
 
     pendingDeleteSd?.let { sd ->
-        val files = listOfNotNull(sd.primaryPath, sd.vaePath, sd.llmPath, sd.clipLPath, sd.t5xxlPath).distinct()
         AlertDialog(
             onDismissRequest = { pendingDeleteSd = null },
-            title = { Text(strings["explore.delete_sd_title"]) },
+            title = { Text(strings["explore.delete_main_only_title"]) },
             text = {
                 Text(
                     buildString {
-                        appendLine(strings.format("explore.delete_sd_body", sd.name, formatBytes(sd.sizeBytes)))
+                        appendLine(strings.format("explore.delete_main_only_body", sd.name, formatBytes(sd.sizeBytes)))
                         appendLine()
-                        files.forEach { appendLine("• ${it.substringAfterLast('/')}") }
+                        appendLine("• ${sd.primaryPath.substringAfterLast('/')}")
                     }.trim(),
                 )
             },
             confirmButton = {
                 Button(
                     onClick = {
-                        viewModel.deleteSdModel(sd)
+                        viewModel.deleteSdMainModelOnly(sd)
                         pendingDeleteSd = null
                     },
                     colors = ButtonDefaults.buttonColors(
@@ -702,6 +841,35 @@ fun ExploreScreen(
             },
             dismissButton = {
                 TextButton(onClick = { pendingDeleteSd = null }) {
+                    Text(strings["common.cancel"])
+                }
+            },
+        )
+    }
+
+    pendingDeleteSingleFile?.let { (filePath, fileName, sizeBytes) ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteSingleFile = null },
+            title = { Text(strings["explore.delete_single_title"]) },
+            text = {
+                Text(strings.format("explore.delete_single_body", fileName, formatBytes(sizeBytes)))
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        viewModel.deleteSingleAssetFile(filePath, fileName)
+                        pendingDeleteSingleFile = null
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError,
+                    ),
+                ) {
+                    Text(strings["explore.delete_confirm"])
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteSingleFile = null }) {
                     Text(strings["common.cancel"])
                 }
             },
@@ -767,92 +935,154 @@ fun ExploreScreen(
                     )
 
                     exploreSheet.isDiffusion -> {
-                        Text(strings["explore.select_sd_quant"], style = MaterialTheme.typography.labelLarge)
-                        Spacer(Modifier.height(6.dp))
-                        if (exploreSheet.diffusionBundles.isEmpty()) {
-                            Text(strings["explore.no_files"], style = MaterialTheme.typography.bodyMedium)
-                        } else {
-                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                exploreSheet.diffusionBundles.forEach { bundle ->
-                                    val selected = exploreSheet.selectedDiffusionBundle?.primaryFile?.path == bundle.primaryFile.path
-                                    Surface(
-                                        onClick = { viewModel.selectExploreDiffusionBundle(bundle) },
-                                        shape = RoundedCornerShape(14.dp),
-                                        color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainer,
-                                        border = BorderStroke(
-                                            1.dp,
-                                            if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
-                                        ),
-                                        modifier = Modifier.fillMaxWidth(),
-                                    ) {
-                                        Row(
-                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
+                        if (exploreSheet.allExtraFiles.isNotEmpty() && exploreSheet.diffusionBundles.isNotEmpty()) {
+                            FilterChip(
+                                selected = exploreSheet.individualOnlyMode,
+                                onClick = { viewModel.toggleIndividualOnlyMode() },
+                                label = { Text(strings["explore.individual_only_toggle"]) },
+                            )
+                            Spacer(Modifier.height(8.dp))
+                        }
+                        if (!exploreSheet.individualOnlyMode) {
+                            Text(strings["explore.select_sd_quant"], style = MaterialTheme.typography.labelLarge)
+                            Spacer(Modifier.height(6.dp))
+                            if (exploreSheet.diffusionBundles.isEmpty()) {
+                                Text(strings["explore.no_files"], style = MaterialTheme.typography.bodyMedium)
+                            } else {
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    exploreSheet.diffusionBundles.forEach { bundle ->
+                                        val selected = exploreSheet.selectedDiffusionBundle?.primaryFile?.path == bundle.primaryFile.path
+                                        Surface(
+                                            onClick = { viewModel.selectExploreDiffusionBundle(bundle) },
+                                            shape = RoundedCornerShape(14.dp),
+                                            color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainer,
+                                            border = BorderStroke(
+                                                1.dp,
+                                                if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                                            ),
+                                            modifier = Modifier.fillMaxWidth(),
                                         ) {
-                                            Column(modifier = Modifier.weight(1f)) {
-                                                Text(
-                                                    bundle.primaryFile.path.substringAfterLast('/'),
-                                                    style = MaterialTheme.typography.labelLarge,
-                                                    color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
-                                                )
-                                                Text(
-                                                    formatBytes(bundle.primaryFile.sizeBytes),
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                )
-                                            }
-                                            if (selected) {
-                                                Icon(Icons.Rounded.Check, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                            ) {
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(
+                                                        bundle.primaryFile.path.substringAfterLast('/'),
+                                                        style = MaterialTheme.typography.labelLarge,
+                                                        color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+                                                    )
+                                                    Text(
+                                                        formatBytes(bundle.primaryFile.sizeBytes),
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    )
+                                                }
+                                                if (selected) {
+                                                    Icon(Icons.Rounded.Check, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                                                }
                                             }
                                         }
                                     }
                                 }
-                            }
-                            exploreSheet.selectedDiffusionBundle?.let { bundle ->
-                                val fit = hardware.estimateRamFit(bundle.primaryFile.sizeBytes)
-                                Spacer(Modifier.height(6.dp))
-                                Text(
-                                    text = when (fit) {
-                                        RamFitLevel.COMFORTABLE -> strings["explore.fit_comfortable"]
-                                        RamFitLevel.RECOMMENDED -> strings["explore.fit_recommended"]
-                                        RamFitLevel.TIGHT -> strings["explore.fit_tight"]
-                                        RamFitLevel.EXCEEDS -> strings["explore.fit_exceeds"]
-                                    },
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = if (fit == RamFitLevel.EXCEEDS) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.secondary,
-                                )
-                            }
+                                exploreSheet.selectedDiffusionBundle?.let { bundle ->
+                                    val fit = hardware.estimateRamFit(bundle.primaryFile.sizeBytes)
+                                    Spacer(Modifier.height(6.dp))
+                                    Text(
+                                        text = when (fit) {
+                                            RamFitLevel.COMFORTABLE -> strings["explore.fit_comfortable"]
+                                            RamFitLevel.RECOMMENDED -> strings["explore.fit_recommended"]
+                                            RamFitLevel.TIGHT -> strings["explore.fit_tight"]
+                                            RamFitLevel.EXCEEDS -> strings["explore.fit_exceeds"]
+                                        },
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = if (fit == RamFitLevel.EXCEEDS) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.secondary,
+                                    )
+                                }
 
+                                Spacer(Modifier.height(14.dp))
+                                HorizontalDivider()
+                                Spacer(Modifier.height(10.dp))
+
+                                Text(strings["explore.companions_title"], style = MaterialTheme.typography.labelLarge)
+                                Spacer(Modifier.height(6.dp))
+
+                                val dPlan = exploreSheet.diffusionPlan
+                                if (dPlan == null || dPlan.companions.isEmpty()) {
+                                    Text(
+                                        strings["explore.sd_companions_empty"],
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                } else {
+                                    dPlan.companions.forEach { sc ->
+                                        CompanionDownloadRow(
+                                            sc = sc,
+                                            checked = sc.file.downloadUrl in exploreSheet.selectedSidecarPaths,
+                                            supported = true,
+                                            onToggle = { viewModel.toggleExploreSidecar(sc) },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        if (exploreSheet.allExtraFiles.isNotEmpty()) {
                             Spacer(Modifier.height(14.dp))
                             HorizontalDivider()
                             Spacer(Modifier.height(10.dp))
-
-                            Text(strings["explore.companions_title"], style = MaterialTheme.typography.labelLarge)
+                            Text(strings["explore.other_files_title"], style = MaterialTheme.typography.labelLarge)
                             Spacer(Modifier.height(6.dp))
-
-                            val dPlan = exploreSheet.diffusionPlan
-                            if (dPlan == null || dPlan.companions.isEmpty()) {
-                                Text(
-                                    strings["explore.sd_companions_empty"],
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            } else {
-                                dPlan.companions.forEach { sc ->
-                                    CompanionDownloadRow(
-                                        sc = sc,
-                                        checked = sc.file.downloadUrl in exploreSheet.selectedSidecarPaths,
-                                        supported = true,
-                                        onToggle = { viewModel.toggleExploreSidecar(sc) },
-                                    )
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                exploreSheet.allExtraFiles.forEach { f ->
+                                    val checked = f.downloadUrl in exploreSheet.selectedExtraFileUrls
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable { viewModel.toggleExploreExtraFile(f) }
+                                            .padding(vertical = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Checkbox(checked = checked, onCheckedChange = { viewModel.toggleExploreExtraFile(f) })
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                f.path.substringAfterLast('/'),
+                                                style = MaterialTheme.typography.bodyMedium,
+                                            )
+                                            Text(
+                                                buildString {
+                                                    append(formatBytes(f.sizeBytes))
+                                                    if (f.path.contains('/')) append(" · ${f.path.substringBeforeLast('/')}")
+                                                },
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                    }
                                 }
                             }
+                        }
 
-                            Spacer(Modifier.height(16.dp))
+                        Spacer(Modifier.height(16.dp))
+                        val extraFilesPicked = exploreSheet.allExtraFiles.filter { it.downloadUrl in exploreSheet.selectedExtraFileUrls }
+                        if (exploreSheet.individualOnlyMode) {
+                            val totalBytes = extraFilesPicked.sumOf { it.sizeBytes }
+                            Button(
+                                onClick = { viewModel.startSelectedDownload() },
+                                enabled = extraFilesPicked.isNotEmpty(),
+                                shape = RoundedCornerShape(24.dp),
+                                modifier = Modifier.fillMaxWidth().height(52.dp),
+                            ) {
+                                Icon(Icons.Rounded.Download, null, Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text(strings.format("explore.download_individual", extraFilesPicked.size, formatBytes(totalBytes)))
+                            }
+                        } else {
                             val totalBytes = (exploreSheet.selectedDiffusionBundle?.primaryFile?.sizeBytes ?: 0L) +
                                 (exploreSheet.diffusionPlan?.companions
                                     ?.filter { it.file.downloadUrl in exploreSheet.selectedSidecarPaths }
-                                    ?.sumOf { it.file.sizeBytes } ?: 0L)
+                                    ?.sumOf { it.file.sizeBytes } ?: 0L) +
+                                extraFilesPicked.sumOf { it.sizeBytes }
                             Button(
                                 onClick = { viewModel.startSelectedDownload() },
                                 enabled = exploreSheet.diffusionPlan != null,
@@ -898,116 +1128,177 @@ fun ExploreScreen(
                     }
 
                     else -> {
-                        Text(strings.format("explore.select_quant", exploreSheet.bundles.size), style = MaterialTheme.typography.labelLarge)
-                        Spacer(Modifier.height(6.dp))
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            exploreSheet.bundles.forEach { bundle ->
-                                val selected = exploreSheet.selectedBundle?.primaryFile?.path == bundle.primaryFile.path
-                                val shardSuffix = if (bundle.shardFiles.size > 1) " · ${bundle.shardFiles.size}p" else ""
+                        if (exploreSheet.allExtraFiles.isNotEmpty() && exploreSheet.bundles.isNotEmpty()) {
+                            FilterChip(
+                                selected = exploreSheet.individualOnlyMode,
+                                onClick = { viewModel.toggleIndividualOnlyMode() },
+                                label = { Text(strings["explore.individual_only_toggle"]) },
+                            )
+                            Spacer(Modifier.height(8.dp))
+                        }
+                        if (!exploreSheet.individualOnlyMode) {
+                            Text(strings.format("explore.select_quant", exploreSheet.bundles.size), style = MaterialTheme.typography.labelLarge)
+                            Spacer(Modifier.height(6.dp))
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                exploreSheet.bundles.forEach { bundle ->
+                                    val selected = exploreSheet.selectedBundle?.primaryFile?.path == bundle.primaryFile.path
+                                    val shardSuffix = if (bundle.shardFiles.size > 1) " · ${bundle.shardFiles.size}p" else ""
+                                    val fit = hardware.estimateRamFit(bundle.totalSizeBytes)
+                                    Surface(
+                                        onClick = { viewModel.selectExploreBundle(bundle) },
+                                        shape = RoundedCornerShape(14.dp),
+                                        color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainer,
+                                        border = BorderStroke(
+                                            1.dp,
+                                            if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                                        ),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    bundle.primaryFile.path.substringAfterLast('/'),
+                                                    style = MaterialTheme.typography.labelLarge,
+                                                    color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+                                                )
+                                                Text(
+                                                    "${formatBytes(bundle.totalSizeBytes)}$shardSuffix",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = if (fit == RamFitLevel.EXCEEDS) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                )
+                                            }
+                                            if (selected) {
+                                                Icon(Icons.Rounded.Check, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            exploreSheet.selectedBundle?.let { bundle ->
                                 val fit = hardware.estimateRamFit(bundle.totalSizeBytes)
-                                Surface(
-                                    onClick = { viewModel.selectExploreBundle(bundle) },
-                                    shape = RoundedCornerShape(14.dp),
-                                    color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainer,
-                                    border = BorderStroke(
-                                        1.dp,
-                                        if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
-                                    ),
-                                    modifier = Modifier.fillMaxWidth(),
-                                ) {
+                                Spacer(Modifier.height(6.dp))
+                                Text(
+                                    text = when (fit) {
+                                        RamFitLevel.COMFORTABLE -> strings["explore.fit_comfortable"]
+                                        RamFitLevel.RECOMMENDED -> strings["explore.fit_recommended"]
+                                        RamFitLevel.TIGHT -> strings["explore.fit_tight"]
+                                        RamFitLevel.EXCEEDS -> strings["explore.fit_exceeds"]
+                                    },
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (fit == RamFitLevel.EXCEEDS) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.secondary,
+                                )
+                            }
+
+                            Spacer(Modifier.height(14.dp))
+                            HorizontalDivider()
+                            Spacer(Modifier.height(10.dp))
+
+                            Text(strings["explore.companions_title"], style = MaterialTheme.typography.labelLarge)
+                            Spacer(Modifier.height(6.dp))
+
+                            if (exploreSheet.isResolvingSidecars) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    LoadingIndicator(modifier = Modifier.size(22.dp))
+                                    Text(strings.format("explore.resolving_sidecars", engineCapabilities.displaySummary()), style = MaterialTheme.typography.bodyMedium)
+                                }
+                            } else {
+                                val plan = exploreSheet.downloadPlan
+                                if (plan?.hasEmbeddedMtp == true) {
+                                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 4.dp)) {
+                                        Icon(Icons.Rounded.Bolt, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.secondary)
+                                        Spacer(Modifier.width(8.dp))
+                                        Text(strings["explore.mtp_embedded"], style = MaterialTheme.typography.bodyMedium)
+                                    }
+                                }
+                                if (plan != null && plan.sidecars.isEmpty() && !plan.hasEmbeddedMtp) {
+                                    Text(
+                                        strings["explore.companions_empty"],
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                plan?.sidecars?.forEach { sc ->
+                                    CompanionDownloadRow(
+                                        sc = sc,
+                                        isCrossRepo = sc.repoId != exploreSheet.repoId,
+                                        checked = sc.file.downloadUrl in exploreSheet.selectedSidecarPaths,
+                                        supported = engineCapabilities.supportsSidecar(sc.kind, sc.cliFlag),
+                                        onToggle = { viewModel.toggleExploreSidecar(sc) },
+                                    )
+                                }
+                            }
+                        }
+
+                        if (exploreSheet.allExtraFiles.isNotEmpty()) {
+                            Spacer(Modifier.height(14.dp))
+                            HorizontalDivider()
+                            Spacer(Modifier.height(10.dp))
+                            Text(strings["explore.other_files_title"], style = MaterialTheme.typography.labelLarge)
+                            Spacer(Modifier.height(6.dp))
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                exploreSheet.allExtraFiles.forEach { f ->
+                                    val checked = f.downloadUrl in exploreSheet.selectedExtraFileUrls
                                     Row(
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable { viewModel.toggleExploreExtraFile(f) }
+                                            .padding(vertical = 4.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                     ) {
+                                        Checkbox(checked = checked, onCheckedChange = { viewModel.toggleExploreExtraFile(f) })
                                         Column(modifier = Modifier.weight(1f)) {
                                             Text(
-                                                bundle.primaryFile.path.substringAfterLast('/'),
-                                                style = MaterialTheme.typography.labelLarge,
-                                                color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+                                                f.path.substringAfterLast('/'),
+                                                style = MaterialTheme.typography.bodyMedium,
                                             )
                                             Text(
-                                                "${formatBytes(bundle.totalSizeBytes)}$shardSuffix",
+                                                buildString {
+                                                    append(formatBytes(f.sizeBytes))
+                                                    if (f.path.contains('/')) append(" · ${f.path.substringBeforeLast('/')}")
+                                                },
                                                 style = MaterialTheme.typography.labelSmall,
-                                                color = if (fit == RamFitLevel.EXCEEDS) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                                             )
-                                        }
-                                        if (selected) {
-                                            Icon(Icons.Rounded.Check, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
                                         }
                                     }
                                 }
                             }
                         }
 
-                        exploreSheet.selectedBundle?.let { bundle ->
-                            val fit = hardware.estimateRamFit(bundle.totalSizeBytes)
-                            Spacer(Modifier.height(6.dp))
-                            Text(
-                                text = when (fit) {
-                                    RamFitLevel.COMFORTABLE -> strings["explore.fit_comfortable"]
-                                    RamFitLevel.RECOMMENDED -> strings["explore.fit_recommended"]
-                                    RamFitLevel.TIGHT -> strings["explore.fit_tight"]
-                                    RamFitLevel.EXCEEDS -> strings["explore.fit_exceeds"]
-                                },
-                                style = MaterialTheme.typography.labelMedium,
-                                color = if (fit == RamFitLevel.EXCEEDS) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.secondary,
-                            )
-                        }
-
-                        Spacer(Modifier.height(14.dp))
-                        HorizontalDivider()
-                        Spacer(Modifier.height(10.dp))
-
-                        Text(strings["explore.companions_title"], style = MaterialTheme.typography.labelLarge)
-                        Spacer(Modifier.height(6.dp))
-
-                        if (exploreSheet.isResolvingSidecars) {
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                LoadingIndicator(modifier = Modifier.size(22.dp))
-                                Text(strings.format("explore.resolving_sidecars", engineCapabilities.displaySummary()), style = MaterialTheme.typography.bodyMedium)
+                        Spacer(Modifier.height(16.dp))
+                        val extraFilesPicked = exploreSheet.allExtraFiles.filter { it.downloadUrl in exploreSheet.selectedExtraFileUrls }
+                        if (exploreSheet.individualOnlyMode) {
+                            val totalBytes = extraFilesPicked.sumOf { it.sizeBytes }
+                            Button(
+                                onClick = { viewModel.startSelectedDownload() },
+                                enabled = extraFilesPicked.isNotEmpty(),
+                                shape = RoundedCornerShape(24.dp),
+                                modifier = Modifier.fillMaxWidth().height(52.dp),
+                            ) {
+                                Icon(Icons.Rounded.Download, null, Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text(strings.format("explore.download_individual", extraFilesPicked.size, formatBytes(totalBytes)))
                             }
                         } else {
-                            val plan = exploreSheet.downloadPlan
-                            if (plan?.hasEmbeddedMtp == true) {
-                                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 4.dp)) {
-                                    Icon(Icons.Rounded.Bolt, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.secondary)
-                                    Spacer(Modifier.width(8.dp))
-                                    Text(strings["explore.mtp_embedded"], style = MaterialTheme.typography.bodyMedium)
-                                }
+                            val totalBytes = (exploreSheet.selectedBundle?.totalSizeBytes ?: 0L) +
+                                (exploreSheet.downloadPlan?.sidecars
+                                    ?.filter { it.file.downloadUrl in exploreSheet.selectedSidecarPaths }
+                                    ?.sumOf { it.file.sizeBytes } ?: 0L) +
+                                extraFilesPicked.sumOf { it.sizeBytes }
+                            Button(
+                                onClick = { viewModel.startSelectedDownload() },
+                                enabled = exploreSheet.downloadPlan != null,
+                                shape = RoundedCornerShape(24.dp),
+                                modifier = Modifier.fillMaxWidth().height(52.dp),
+                            ) {
+                                Icon(Icons.Rounded.Download, null, Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text(strings.format("explore.download_bundle", formatBytes(totalBytes)))
                             }
-                            if (plan != null && plan.sidecars.isEmpty() && !plan.hasEmbeddedMtp) {
-                                Text(
-                                    strings["explore.companions_empty"],
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                            plan?.sidecars?.forEach { sc ->
-                                CompanionDownloadRow(
-                                    sc = sc,
-                                    isCrossRepo = sc.repoId != exploreSheet.repoId,
-                                    checked = sc.file.downloadUrl in exploreSheet.selectedSidecarPaths,
-                                    supported = engineCapabilities.supportsSidecar(sc.kind, sc.cliFlag),
-                                    onToggle = { viewModel.toggleExploreSidecar(sc) },
-                                )
-                            }
-                        }
-
-                        Spacer(Modifier.height(16.dp))
-                        val totalBytes = (exploreSheet.selectedBundle?.totalSizeBytes ?: 0L) +
-                            (exploreSheet.downloadPlan?.sidecars
-                                ?.filter { it.file.downloadUrl in exploreSheet.selectedSidecarPaths }
-                                ?.sumOf { it.file.sizeBytes } ?: 0L)
-
-                        Button(
-                            onClick = { viewModel.startSelectedDownload() },
-                            enabled = exploreSheet.downloadPlan != null,
-                            shape = RoundedCornerShape(24.dp),
-                            modifier = Modifier.fillMaxWidth().height(52.dp),
-                        ) {
-                            Icon(Icons.Rounded.Download, null, Modifier.size(18.dp))
-                            Spacer(Modifier.width(8.dp))
-                            Text(strings.format("explore.download_bundle", formatBytes(totalBytes)))
                         }
                     }
                 }

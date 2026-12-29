@@ -29,14 +29,20 @@ data class DiffusionCapabilities(
     val supportsVaeOnCpu: Boolean = false,
     val supportsOffloadToCpu: Boolean = false,
     val supportsVulkanBackend: Boolean = false,
+    val supportsOpenClBackend: Boolean = false,
+    val supportsTaesd: Boolean = false,
+    val supportsAutoFit: Boolean = false,
 ) {
     internal fun supportsFlag(flag: String): Boolean =
         isProbed && flag.lowercase() in supportedFlags
 
     fun displaySummary(): String = buildList {
+        if (supportsOpenClBackend) add("OpenCL")
         if (supportsVulkanBackend) add("Vulkan")
         if (supportsAttnType || supportsDiffusionFa || supportsFlashAttn) add("FlashAttn")
         if (supportsVaeTiling) add("VAEタイル")
+        if (supportsTaesd) add("TAESD")
+        if (supportsDiffusionConvDirect || supportsVaeConvDirect) add("DirectConv")
         if (supportsMmap) add("mmap")
         if (supportsOffloadToCpu) add("CPUオフロード")
     }.ifEmpty { listOf("CPU") }.joinToString(" / ")
@@ -45,7 +51,12 @@ data class DiffusionCapabilities(
         val DEFAULT = DiffusionCapabilities()
         private val FLAG_REGEX = Regex("""(?<![A-Za-z0-9])(--[a-z][a-z0-9-]*|-[a-zA-Z]{1,3})(?=[\s,=/\]]|$)""")
 
-        fun parseHelpOutput(helpText: String, backends: Set<String>, hardwareVulkanOk: Boolean): DiffusionCapabilities {
+        fun parseHelpOutput(
+            helpText: String,
+            backends: Set<String>,
+            hardwareVulkanOk: Boolean,
+            hardwareOpenClOk: Boolean = false,
+        ): DiffusionCapabilities {
             val flags = FLAG_REGEX.findAll(helpText).map { it.groupValues[1].lowercase() }.toSet()
             return DiffusionCapabilities(
                 isProbed = flags.isNotEmpty(),
@@ -61,6 +72,9 @@ data class DiffusionCapabilities(
                 supportsVaeOnCpu = "--vae-on-cpu" in flags,
                 supportsOffloadToCpu = "--offload-to-cpu" in flags,
                 supportsVulkanBackend = ("vulkan" in backends) && hardwareVulkanOk,
+                supportsOpenClBackend = ("opencl" in backends) && hardwareOpenClOk,
+                supportsTaesd = "--taesd" in flags,
+                supportsAutoFit = "--auto-fit" in flags,
             )
         }
     }
@@ -73,11 +87,13 @@ data class InstalledSdEngine(
     val nativeLibDir: String,
     val cliBinary: File,
     val serverBinary: File?,
+    val openClCliBinary: File? = null,
     val isEmbedded: Boolean = true,
 )
 
 data class SdCompanionInventory(
     val vaes: List<String> = emptyList(),
+    val taesds: List<String> = emptyList(),
     val textEncoders: List<String> = emptyList(),
     val clipLs: List<String> = emptyList(),
     val t5xxls: List<String> = emptyList(),
@@ -88,6 +104,7 @@ data class SdModelBundle(
     val primaryPath: String,
     val isStandaloneDiffusion: Boolean,
     val vaePath: String? = null,
+    val taesdPath: String? = null,
     val llmPath: String? = null,
     val clipLPath: String? = null,
     val t5xxlPath: String? = null,
@@ -148,10 +165,16 @@ object SdEngineLocator {
     fun find(context: Context): InstalledSdEngine? = runCatching {
         val libDir = context.applicationInfo.nativeLibraryDir ?: return@runCatching null
         val cli = File(libDir, "libsd_cli.so")
-        if (!cli.exists()) return@runCatching null
+        val openClCli = File(libDir, "libsd_opencl_cli.so").takeIf { it.exists() }
+        if (!cli.exists() && openClCli == null) return@runCatching null
+        val primaryCli = cli.takeIf { it.exists() } ?: openClCli!!
         val server = File(libDir, "libsd_server.so").takeIf { it.exists() }
         var tag = "embedded"
-        var backends = setOf("vulkan", "cpu")
+        var backends = buildSet {
+            if (openClCli != null) add("opencl")
+            add("vulkan")
+            add("cpu")
+        }
         runCatching {
             val raw = context.assets.open("sd-engine-meta.json").bufferedReader().use { it.readText() }
             val obj = json.parseToJsonElement(raw).jsonObject
@@ -164,8 +187,9 @@ object SdEngineLocator {
             versionTag = tag,
             backends = backends,
             nativeLibDir = libDir,
-            cliBinary = cli,
+            cliBinary = primaryCli,
             serverBinary = server,
+            openClCliBinary = openClCli,
             isEmbedded = true,
         )
     }.getOrNull()
@@ -178,7 +202,7 @@ object SdModelScanner {
         "illustrious", "pony", "dreamshaper", "juggernaut", "realistic",
     )
     private val SIDECAR_HINTS = listOf(
-        "vae", "ae.", "clip_l", "clip_g", "t5xxl", "umt5", "text_encoder", "mmproj", "lora",
+        "vae", "taesd", "taef1", "ae.", "clip_l", "clip_g", "t5xxl", "umt5", "text_encoder", "mmproj", "lora",
         "qwen3vl", "qwen3-vl", "qwen3.5", "qwen_2.5_vl", "qwen2.5-vl", "qwen2_5_vl",
     )
 
@@ -232,16 +256,22 @@ object SdModelScanner {
                 if (!f.isFile) return@forEach
                 val lower = f.name.lowercase()
                 val extOk = lower.endsWith(".safetensors") || lower.endsWith(".gguf") ||
-                    lower.endsWith(".ckpt") || lower.endsWith(".sft")
-                if (!extOk || f.length() < 16L * 1024 * 1024) return@forEach
+                    lower.endsWith(".ckpt") || lower.endsWith(".sft") || lower.endsWith(".bin")
+                val minBytes = if (lower.contains("taesd") || lower.contains("taef1")) 1L * 1024 * 1024 else 16L * 1024 * 1024
+                if (!extOk || f.length() < minBytes) return@forEach
                 val key = runCatching { f.canonicalPath }.getOrDefault(f.absolutePath)
                 seen.putIfAbsent(key, f)
             }
         }
         val files = seen.values.sortedBy { it.name.lowercase() }
+        val taesds = files.filter {
+            val l = it.name.lowercase()
+            l.contains("taesd") || l.contains("taef1")
+        }.map { it.absolutePath }
         val vaes = files.filter {
             val l = it.name.lowercase(); val p = it.parentFile?.name?.lowercase().orEmpty()
-            l.contains("vae") || l == "ae.safetensors" || l == "ae.sft" || p == "vae"
+            !l.contains("taesd") && !l.contains("taef1") &&
+                (l.contains("vae") || l == "ae.safetensors" || l == "ae.sft" || p == "vae")
         }.map { it.absolutePath }
         val clipLs = files.filter { it.name.lowercase().contains("clip_l") }.map { it.absolutePath }
         val t5xxls = files.filter {
@@ -260,7 +290,7 @@ object SdModelScanner {
             !l.contains("qwen-image") && !l.contains("qwen_image") && !l.contains("mmproj") &&
                 (explicitTe || fallbackTe)
         }.map { it.absolutePath }
-        return SdCompanionInventory(vaes = vaes, textEncoders = textEncoders, clipLs = clipLs, t5xxls = t5xxls)
+        return SdCompanionInventory(vaes = vaes, taesds = taesds, textEncoders = textEncoders, clipLs = clipLs, t5xxls = t5xxls)
     }
 
     fun scan(dirs: List<String>): List<SdModelBundle> {
@@ -306,11 +336,17 @@ object SdModelScanner {
                 lower.contains("qwen") -> findSibling("qwen_image_vae", "qwen_image_2.1_vae", "vae", "ae.safetensors", "ae.sft")
                 else -> findSibling("vae", "ae.safetensors", "ae.sft")
             }
+            val taesdPath = when {
+                lower.contains("flux") -> findSibling("taef1")
+                lower.contains("sdxl") || lower.contains("ssd") || lower.contains("vega") -> findSibling("taesdxl")
+                else -> findSibling("taesd_decoder", "taesd.safetensors", "taesd")
+            }
             SdModelBundle(
                 name = primary.nameWithoutExtension,
                 primaryPath = primary.absolutePath,
                 isStandaloneDiffusion = standalone,
                 vaePath = vaePath,
+                taesdPath = taesdPath,
                 llmPath = llmPath,
                 clipLPath = findSibling("clip_l"),
                 t5xxlPath = findSibling("t5xxl", "umt5"),
@@ -377,6 +413,7 @@ object SdParameterSelector {
         capabilities: DiffusionCapabilities = DiffusionCapabilities.DEFAULT,
         overrides: SdModelOverrides = SdModelOverrides(),
         safeFallback: Boolean = false,
+        useOpenClBinary: Boolean = false,
     ): List<String> = buildList {
         val effModel = applyCompanionOverrides(model, overrides)
         if (effModel.isStandaloneDiffusion) {
@@ -384,7 +421,12 @@ object SdParameterSelector {
         } else {
             add("-m"); add(effModel.primaryPath)
         }
-        effModel.vaePath?.let { add("--vae"); add(it) }
+        if (effModel.taesdPath != null && capabilities.supportsFlag("--taesd")) {
+            // Tiny AutoEncoder dramatically reduces memory & decode time (per sdcpp-on-android-main).
+            add("--taesd"); add(effModel.taesdPath)
+        } else {
+            effModel.vaePath?.let { add("--vae"); add(it) }
+        }
         if (effModel.isStandaloneDiffusion) {
             effModel.llmPath?.let { add("--llm"); add(it) }
             effModel.clipLPath?.let { add("--clip_l"); add(it) }
@@ -405,6 +447,9 @@ object SdParameterSelector {
             add("-s"); add(params.seed.toString())
         }
         add("-t"); add(threads.coerceIn(2, 8).toString())
+        if (capabilities.supportsAutoFit) {
+            add("--auto-fit"); add("off")
+        }
         val wantFa = if (safeFallback) false else (overrides.flashAttn ?: true)
         if (wantFa) {
             when {
@@ -415,17 +460,21 @@ object SdParameterSelector {
                 capabilities.supportsFlashAttn -> add("--flash-attn")
             }
         }
-        if (capabilities.supportsFlag("--backend")) {
+        if (!useOpenClBinary && capabilities.supportsFlag("--backend")) {
             if (safeFallback) {
                 add("--backend"); add("cpu")
             } else if (capabilities.supportsVulkanBackend && !overrides.forceCpu) {
                 add("--backend"); add("vulkan")
             }
         }
+        if (!safeFallback) {
+            if (capabilities.supportsDiffusionConvDirect) add("--diffusion-conv-direct")
+            if (capabilities.supportsVaeConvDirect) add("--vae-conv-direct")
+        }
         val wantVaeTiling = if (safeFallback) true else (overrides.vaeTiling ?: lowRam)
         val wantMmap = if (safeFallback) true else (overrides.mmap ?: lowRam)
         val wantOffload = if (safeFallback) true else (overrides.offloadToCpu ?: lowRam)
-        if (wantVaeTiling && (!capabilities.isProbed || capabilities.supportsVaeTiling)) add("--vae-tiling")
+        if (wantVaeTiling && effModel.taesdPath == null && (!capabilities.isProbed || capabilities.supportsVaeTiling)) add("--vae-tiling")
         if (wantMmap && capabilities.supportsMmap) add("--mmap")
         if (wantOffload && capabilities.supportsOffloadToCpu) add("--offload-to-cpu")
         add("-o"); add(outputPath)
@@ -463,8 +512,20 @@ object SdParameterSelector {
                 }
             else -> null
         } ?: if (eff.clipLPath == null && eff.t5xxlPath == null) inventory.textEncoders.firstOrNull() else null
+        val pickedTaesd = eff.taesdPath ?: when {
+            lower.contains("flux") -> inventory.taesds.firstOrNull { it.contains("taef1", ignoreCase = true) }
+            lower.contains("sdxl") || lower.contains("ssd") || lower.contains("vega") ->
+                inventory.taesds.firstOrNull { it.contains("taesdxl", ignoreCase = true) }
+            lower.contains("sd1") || lower.contains("sd-1") || lower.contains("sdxs") || lower.contains("tiny-sd") ->
+                inventory.taesds.firstOrNull {
+                    val n = it.lowercase()
+                    n.contains("taesd") && !n.contains("taesdxl") && !n.contains("taef1")
+                }
+            else -> null
+        }
         return eff.copy(
             vaePath = pickedVae,
+            taesdPath = pickedTaesd,
             llmPath = pickedLlm,
             clipLPath = eff.clipLPath ?: if (lower.contains("flux") || lower.contains("sd3")) inventory.clipLs.firstOrNull() else null,
             t5xxlPath = eff.t5xxlPath ?: if (lower.contains("flux") || lower.contains("sd3")) inventory.t5xxls.firstOrNull() else null,
@@ -499,7 +560,8 @@ object SdParameterSelector {
         }
     }
 
-    private val ANSI_REGEX = Regex("""\u001B\[[0-9;?]*[A-Za-z]|\[[0-9;?]*[KH]|\r""")
+    // ECMA-48 CSI escape sequence strip (matching sdcpp-on-android-main sdIOThread.java).
+    private val ANSI_REGEX = Regex("""\u001B\[[0-?]*[ -/]*[@-~]|\[[0-9;?]*[KH]|\r""")
 
     internal fun stripAnsi(raw: String): String = ANSI_REGEX.replace(raw, "").trim()
 
@@ -537,12 +599,17 @@ class DiffusionRunner {
         engine: InstalledSdEngine,
         hardware: HardwareProfile,
     ): DiffusionCapabilities = withContext(Dispatchers.IO) {
+        val openClReady = ("opencl" in engine.backends) &&
+            engine.openClCliBinary != null &&
+            (hardware.openClProbeOk || File("/vendor/lib64/libOpenCL.so").isFile)
         runCatching {
-            val pb = ProcessBuilder(listOf(engine.cliBinary.absolutePath, "--help")).apply {
+            val probeBin = engine.openClCliBinary?.takeIf { openClReady } ?: engine.cliBinary
+            val pb = ProcessBuilder(listOf(probeBin.absolutePath, "--help")).apply {
                 redirectErrorStream(true)
                 val libDirs = buildList {
                     add(engine.nativeLibDir)
                     hardware.extraLibDirs.forEach { if (it.isNotBlank() && it != engine.nativeLibDir) add(it) }
+                    listOf("/vendor/lib64", "/system/lib64").forEach { if (File(it).isDirectory && it !in this) add(it) }
                 }.distinct()
                 environment()["LD_LIBRARY_PATH"] = libDirs.joinToString(":")
             }
@@ -561,10 +628,12 @@ class DiffusionRunner {
                 helpText = out.toString(),
                 backends = engine.backends,
                 hardwareVulkanOk = hardware.vulkanProbeOk || hardware.supportsVulkan,
+                hardwareOpenClOk = openClReady,
             )
         }.getOrDefault(
             DiffusionCapabilities(
                 supportsVulkanBackend = ("vulkan" in engine.backends) && hardware.supportsVulkan,
+                supportsOpenClBackend = openClReady,
             ),
         )
     }
@@ -577,13 +646,16 @@ class DiffusionRunner {
         outputDir: File,
         capabilities: DiffusionCapabilities = DiffusionCapabilities.DEFAULT,
         overrides: SdModelOverrides = SdModelOverrides(),
+        openClCacheDir: String? = null,
         onProgress: (String) -> Unit = {},
     ): SdGenerationResult = withContext(Dispatchers.IO) {
         val startMs = System.currentTimeMillis()
-        if (!engine.cliBinary.isFile) {
+        val hasOpenCl = engine.openClCliBinary?.isFile == true &&
+            (hardware.openClProbeOk || File("/vendor/lib64/libOpenCL.so").isFile)
+        if (!engine.cliBinary.isFile && !hasOpenCl) {
             return@withContext SdGenerationResult(
                 ok = false,
-                error = "libsd_cli.so が見つかりません: ${engine.cliBinary.absolutePath}",
+                error = "libsd_cli.so / libsd_opencl_cli.so が見つかりません: ${engine.cliBinary.absolutePath}",
                 durationMs = System.currentTimeMillis() - startMs,
                 modelName = model.name,
             )
@@ -602,7 +674,11 @@ class DiffusionRunner {
         val resolved = SdParameterSelector.resolve(mergedParams, model, hardware)
         val lowRam = hardware.totalRamBytes < 13L * 1024 * 1024 * 1024 || model.sizeBytes > 3L * 1024 * 1024 * 1024
         val threads = if (hardware.isSnapdragon8Elite) 6 else (hardware.cpuCores - 2).coerceIn(2, 6)
+        val preferOpenCl = !overrides.forceCpu && hasOpenCl && hardware.isSnapdragon
 
+        if (preferOpenCl) {
+            onProgress("Adreno OpenCL 高速モードで生成中…")
+        }
         val firstAttempt = runSingleAttempt(
             engine = engine,
             model = model,
@@ -614,14 +690,17 @@ class DiffusionRunner {
             capabilities = capabilities,
             overrides = overrides,
             safeFallback = overrides.forceCpu,
+            useOpenClBinary = preferOpenCl,
+            openClCacheDir = openClCacheDir,
             startMs = startMs,
+            stallTimeoutSeconds = if (preferOpenCl) 90L else 90L,
             onProgress = onProgress,
         )
-        if (firstAttempt.ok || overrides.forceCpu || firstAttempt.error?.contains("タイムアウト") == true) {
+        if (firstAttempt.ok || overrides.forceCpu) {
             return@withContext firstAttempt
         }
 
-        // Do NOT waste 10 minutes falling back to CPU when prompt encoding / missing encoder / bad args failed.
+        // Do NOT waste minutes falling back when prompt encoding / missing encoder / bad args failed.
         if (SdParameterSelector.isNonRetryableOnCpu(firstAttempt.error)) {
             val encoderNote = buildString {
                 appendLine()
@@ -632,7 +711,7 @@ class DiffusionRunner {
         }
 
         // Retry 2: GPU/Vulkan compatibility mode (disable FlashAttn + disable coopmat) before CPU.
-        if (capabilities.supportsVulkanBackend) {
+        if (engine.cliBinary.isFile && capabilities.supportsVulkanBackend) {
             onProgress("Vulkan 互換モード (coopmat 無効 / FlashAttn 無効) で再試行中…")
             runCatching { outFile.delete() }
             val vkCompatAttempt = runSingleAttempt(
@@ -646,8 +725,11 @@ class DiffusionRunner {
                 capabilities = capabilities,
                 overrides = overrides.copy(flashAttn = false),
                 safeFallback = false,
+                useOpenClBinary = false,
+                openClCacheDir = openClCacheDir,
                 startMs = startMs,
                 timeoutMinutes = 5L,
+                stallTimeoutSeconds = 90L,
                 onProgress = onProgress,
             )
             if (vkCompatAttempt.ok) return@withContext vkCompatAttempt
@@ -656,7 +738,7 @@ class DiffusionRunner {
             }
         }
 
-        // Retry 3: CPU safe mode with tighter 3-minute cap so UI never hangs for 10 minutes.
+        // Retry 3: CPU safe mode with tighter 3-minute cap & 90s stall watchdog so SoC never overheats silently.
         onProgress("GPU 実行に失敗したため安全モード (CPU/省メモリ・最大3分) で再試行中…")
         runCatching { outFile.delete() }
         val fallbackAttempt = runSingleAttempt(
@@ -670,8 +752,11 @@ class DiffusionRunner {
             capabilities = capabilities,
             overrides = overrides,
             safeFallback = true,
+            useOpenClBinary = false,
+            openClCacheDir = openClCacheDir,
             startMs = startMs,
             timeoutMinutes = 3L,
+            stallTimeoutSeconds = 120L,
             onProgress = onProgress,
         )
         if (fallbackAttempt.ok) return@withContext fallbackAttempt
@@ -696,10 +781,18 @@ class DiffusionRunner {
         capabilities: DiffusionCapabilities,
         overrides: SdModelOverrides,
         safeFallback: Boolean,
+        useOpenClBinary: Boolean = false,
+        openClCacheDir: String? = null,
         startMs: Long,
         timeoutMinutes: Long = 5L,
+        stallTimeoutSeconds: Long = 90L,
         onProgress: (String) -> Unit,
     ): SdGenerationResult {
+        val binary = if (useOpenClBinary && engine.openClCliBinary?.isFile == true) {
+            engine.openClCliBinary
+        } else {
+            engine.cliBinary
+        }
         val args = SdParameterSelector.buildCliArgs(
             model = model,
             params = resolved,
@@ -709,6 +802,7 @@ class DiffusionRunner {
             capabilities = capabilities,
             overrides = overrides,
             safeFallback = safeFallback,
+            useOpenClBinary = useOpenClBinary,
         )
         val libDirs = buildList {
             add(engine.nativeLibDir)
@@ -716,12 +810,18 @@ class DiffusionRunner {
             listOf("/vendor/lib64", "/system/lib64").forEach { if (File(it).isDirectory && it !in this) add(it) }
         }.distinct()
 
-        val pb = ProcessBuilder(listOf(engine.cliBinary.absolutePath) + args).apply {
+        val pb = ProcessBuilder(listOf(binary.absolutePath) + args).apply {
             redirectErrorStream(true)
             environment()["LD_LIBRARY_PATH"] = libDirs.joinToString(":")
             if (safeFallback) {
                 // Clear GGML_VK_VISIBLE_DEVICES (never "-1", which ggml-vulkan parses as UINT64_MAX!).
                 environment()["GGML_VK_VISIBLE_DEVICES"] = ""
+            } else if (useOpenClBinary) {
+                // Adreno OpenCL kernel cache & large buffer (from sdcpp-on-android-main).
+                val cachePath = openClCacheDir?.takeIf { it.isNotBlank() }?.also { File(it).mkdirs() }
+                if (cachePath != null) environment()["GGML_OPENCL_KERNEL_CACHE_DIR"] = cachePath
+                environment()["GGML_OPENCL_ADRENO_USE_LARGE_BUFFER"] = "1"
+                hardware.extraEnv.forEach { (k, v) -> if (k.isNotBlank() && v.isNotBlank()) environment()[k] = v }
             } else {
                 if (capabilities.supportsVulkanBackend) {
                     environment()["GGML_VK_VISIBLE_DEVICES"] = "0"
@@ -734,6 +834,7 @@ class DiffusionRunner {
         }
 
         val logTail = ArrayDeque<String>(40)
+        val lastActivityMs = java.util.concurrent.atomic.AtomicLong(System.currentTimeMillis())
         return runCatching {
             val proc = pb.start()
             val reader = Thread {
@@ -742,10 +843,12 @@ class DiffusionRunner {
                         lines.forEach { rawLine ->
                             val line = SdParameterSelector.stripAnsi(rawLine)
                             if (line.isBlank()) return@forEach
+                            lastActivityMs.set(System.currentTimeMillis())
                             if (logTail.size >= 40) logTail.removeFirst()
                             logTail.addLast(line)
                             if (line.contains('/') || line.contains("step", ignoreCase = true) ||
-                                line.contains("vae", ignoreCase = true) || line.contains("vulkan", ignoreCase = true)
+                                line.contains("vae", ignoreCase = true) || line.contains("vulkan", ignoreCase = true) ||
+                                line.contains("opencl", ignoreCase = true)
                             ) {
                                 onProgress(line.take(120))
                             }
@@ -753,12 +856,33 @@ class DiffusionRunner {
                     }
                 }
             }.apply { isDaemon = true; start() }
-            val finished = proc.waitFor(timeoutMinutes, TimeUnit.MINUTES)
-            if (!finished) {
-                proc.destroyForcibly()
+            val deadlineMs = System.currentTimeMillis() + TimeUnit.MINUTES.toMillis(timeoutMinutes)
+            var stalled = false
+            var timedOut = false
+            while (true) {
+                if (proc.waitFor(5, TimeUnit.SECONDS)) break
+                val now = System.currentTimeMillis()
+                if (now - lastActivityMs.get() >= TimeUnit.SECONDS.toMillis(stallTimeoutSeconds)) {
+                    stalled = true
+                    proc.destroyForcibly()
+                    break
+                }
+                if (now >= deadlineMs) {
+                    timedOut = true
+                    proc.destroyForcibly()
+                    break
+                }
+            }
+            if (stalled || timedOut) {
+                reader.join(500)
+                val reason = if (stalled) {
+                    "画像生成が停止したため中断しました（${stallTimeoutSeconds}秒無応答・発熱防止）"
+                } else {
+                    "画像生成がタイムアウトしました (${timeoutMinutes}分)"
+                }
                 return SdGenerationResult(
                     ok = false,
-                    error = "画像生成がタイムアウトしました (${timeoutMinutes}分)",
+                    error = reason + logTail.lastOrNull()?.let { "\n直前ログ: $it" }.orEmpty(),
                     durationMs = System.currentTimeMillis() - startMs,
                     modelName = model.name,
                 )
