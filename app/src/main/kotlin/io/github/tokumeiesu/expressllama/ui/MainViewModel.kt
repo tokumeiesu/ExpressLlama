@@ -531,6 +531,19 @@ class MainViewModel @Inject constructor(
         _selectedSdModelPath.value = path
     }
 
+    fun saveSdModelOverrides(modelPath: String, overrides: io.github.tokumeiesu.expressllama.core.runtime.SdModelOverrides) {
+        updateSettings { cur ->
+            val nextMap = cur.sdModelOverrides.toMutableMap()
+            if (overrides == io.github.tokumeiesu.expressllama.core.runtime.SdModelOverrides()) {
+                nextMap.remove(modelPath)
+            } else {
+                nextMap[modelPath] = overrides
+            }
+            cur.copy(sdModelOverrides = nextMap)
+        }
+        _statusMessage.value = "Diffusion モデル設定を保存しました"
+    }
+
     fun refreshSdModels() {
         refreshAgentEnvironment()
     }
@@ -1828,6 +1841,7 @@ class MainViewModel @Inject constructor(
         override val subagentHistory: List<SubagentRunSummary> get() = this@MainViewModel.subagentHistory
         override val allowFullComputer: Boolean get() = settings.value.agentPermissionMode == AgentPermissionMode.FULL_COMPUTER_AUTO
         override val webEnabled: Boolean get() = settings.value.webSearchEnabled
+        override val adbTarget: String get() = settings.value.adbTarget
 
         override fun onUpdatePlan(steps: List<AgentPlanStep>) {
             _currentPlan.value = steps
@@ -1924,18 +1938,20 @@ class MainViewModel @Inject constructor(
         var slotSaved = false
 
         return try {
-            // ① Save KV slot & sleep/unload LLM to free RAM
+            // ① Save KV slot & sleep/unload LLM to free RAM (best-effort so slot errors never abort SD!)
             if (serverState.value is ServerState.Running) {
                 _agentSwapBanner.value = "画像生成のため LLM スロットを退避・RAM 解放中…"
                 onProgress("LLM KVスロット保存・RAM解放中…")
                 if (engineCapabilities.value.supportsSlotSavePath) {
-                    slotSaved = processManager.saveSlot(swapPort, apiKey, 0, "sd-swap.bin")
+                    slotSaved = runCatching { processManager.saveSlot(swapPort, apiKey, 0, "sd-swap.bin") }.getOrDefault(false)
                 }
-                processManager.sleepOrUnloadForMemory(swapPort, apiKey, savedModel?.displayName)
+                runCatching { processManager.sleepOrUnloadForMemory(swapPort, apiKey, savedModel?.displayName) }
             }
 
-            // ② Generate image via stable-diffusion.cpp
+            // ② Generate image via stable-diffusion.cpp (with automatic safe CPU fallback on failure)
             _agentSwapBanner.value = "diffusion.cpp (${sdModel.name}) で画像生成中…"
+            val sdOverrides = settings.value.sdModelOverrides[sdModel.primaryPath]
+                ?: io.github.tokumeiesu.expressllama.core.runtime.SdModelOverrides()
             diffusionRunner.generate(
                 engine = sdEng,
                 model = sdModel,
@@ -1943,6 +1959,7 @@ class MainViewModel @Inject constructor(
                 hardware = _hardware.value,
                 outputDir = generatedImagesDir,
                 capabilities = _diffusionCapabilities.value,
+                overrides = sdOverrides,
                 onProgress = { line ->
                     _agentSwapBanner.value = "画像生成中: $line"
                     onProgress(line)
@@ -1953,9 +1970,9 @@ class MainViewModel @Inject constructor(
             if (savedModel != null && savedEngine != null && savedConfig != null) {
                 _agentSwapBanner.value = "LLM (${savedModel.displayName}) を再ロードして会話へ復帰中…"
                 onProgress("LLM を再ロード中…")
-                val reloaded = processManager.start(savedEngine, savedConfig, swapPort, apiKey = apiKey)
+                val reloaded = runCatching { processManager.start(savedEngine, savedConfig, swapPort, apiKey = apiKey) }.getOrDefault(false)
                 if (reloaded && slotSaved) {
-                    processManager.restoreSlot(swapPort, apiKey, 0, "sd-swap.bin")
+                    runCatching { processManager.restoreSlot(swapPort, apiKey, 0, "sd-swap.bin") }
                 }
             }
             _agentSwapBanner.value = null

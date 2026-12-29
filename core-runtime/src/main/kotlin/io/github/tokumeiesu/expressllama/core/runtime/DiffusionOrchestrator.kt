@@ -4,6 +4,7 @@ import android.content.Context
 import io.github.tokumeiesu.expressllama.core.model.HardwareProfile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -81,6 +82,26 @@ data class SdModelBundle(
     val sizeBytes: Long = 0L,
 )
 
+@Serializable
+data class SdModelOverrides(
+    val width: Int = 0, // 0 = auto
+    val height: Int = 0, // 0 = auto
+    val steps: Int = 0, // 0 = auto
+    val cfgScale: Float = 0f, // 0 = auto
+    val sampler: String = "", // "" = auto (e.g. euler, euler_a, dpm++2m, lcm)
+    val seed: Long = -1L, // -1 = random
+    val negativePrompt: String = "",
+    val vaePath: String = "",
+    val llmPath: String = "",
+    val clipLPath: String = "",
+    val t5xxlPath: String = "",
+    val vaeTiling: Boolean? = null, // null = auto
+    val offloadToCpu: Boolean? = null, // null = auto
+    val flashAttn: Boolean? = null, // null = auto
+    val mmap: Boolean? = null, // null = auto
+    val forceCpu: Boolean = false,
+)
+
 data class SdGenerationParams(
     val prompt: String,
     val negativePrompt: String = "",
@@ -88,6 +109,7 @@ data class SdGenerationParams(
     val height: Int = 512,
     val steps: Int = 0, // 0 = auto
     val cfgScale: Float = 0f, // 0 = auto
+    val sampler: String = "",
     val seed: Long = -1L,
 )
 
@@ -189,6 +211,25 @@ object SdModelScanner {
 }
 
 object SdParameterSelector {
+    fun applyOverrides(params: SdGenerationParams, overrides: SdModelOverrides): SdGenerationParams =
+        params.copy(
+            negativePrompt = params.negativePrompt.ifBlank { overrides.negativePrompt },
+            width = if (overrides.width > 0) overrides.width else params.width,
+            height = if (overrides.height > 0) overrides.height else params.height,
+            steps = if (overrides.steps > 0) overrides.steps else params.steps,
+            cfgScale = if (overrides.cfgScale > 0f) overrides.cfgScale else params.cfgScale,
+            sampler = params.sampler.ifBlank { overrides.sampler },
+            seed = if (params.seed >= 0L) params.seed else overrides.seed,
+        )
+
+    fun applyCompanionOverrides(model: SdModelBundle, overrides: SdModelOverrides): SdModelBundle =
+        model.copy(
+            vaePath = overrides.vaePath.trim().takeIf { it.isNotEmpty() } ?: model.vaePath,
+            llmPath = overrides.llmPath.trim().takeIf { it.isNotEmpty() } ?: model.llmPath,
+            clipLPath = overrides.clipLPath.trim().takeIf { it.isNotEmpty() } ?: model.clipLPath,
+            t5xxlPath = overrides.t5xxlPath.trim().takeIf { it.isNotEmpty() } ?: model.t5xxlPath,
+        )
+
     fun resolve(params: SdGenerationParams, model: SdModelBundle, hardware: HardwareProfile): SdGenerationParams {
         val lower = model.name.lowercase()
         val isFlux = lower.contains("flux") || lower.contains("z-image") || lower.contains("z_image")
@@ -224,17 +265,20 @@ object SdParameterSelector {
         threads: Int,
         lowRam: Boolean,
         capabilities: DiffusionCapabilities = DiffusionCapabilities.DEFAULT,
+        overrides: SdModelOverrides = SdModelOverrides(),
+        safeFallback: Boolean = false,
     ): List<String> = buildList {
-        if (model.isStandaloneDiffusion) {
-            add("--diffusion-model"); add(model.primaryPath)
+        val effModel = applyCompanionOverrides(model, overrides)
+        if (effModel.isStandaloneDiffusion) {
+            add("--diffusion-model"); add(effModel.primaryPath)
         } else {
-            add("-m"); add(model.primaryPath)
+            add("-m"); add(effModel.primaryPath)
         }
-        model.vaePath?.let { add("--vae"); add(it) }
-        if (model.isStandaloneDiffusion) {
-            model.llmPath?.let { add("--llm"); add(it) }
-            model.clipLPath?.let { add("--clip_l"); add(it) }
-            if (model.llmPath == null) model.t5xxlPath?.let { add("--t5xxl"); add(it) }
+        effModel.vaePath?.let { add("--vae"); add(it) }
+        if (effModel.isStandaloneDiffusion) {
+            effModel.llmPath?.let { add("--llm"); add(it) }
+            effModel.clipLPath?.let { add("--clip_l"); add(it) }
+            if (effModel.llmPath == null) effModel.t5xxlPath?.let { add("--t5xxl"); add(it) }
         }
         add("-p"); add(params.prompt)
         if (params.negativePrompt.isNotBlank()) {
@@ -244,19 +288,29 @@ object SdParameterSelector {
         add("-H"); add(params.height.toString())
         add("--steps"); add(params.steps.toString())
         add("--cfg-scale"); add("%.2f".format(java.util.Locale.US, params.cfgScale))
+        if (params.sampler.isNotBlank() && !safeFallback && capabilities.supportsFlag("--sampling-method")) {
+            add("--sampling-method"); add(params.sampler)
+        }
         if (params.seed >= 0L) {
             add("-s"); add(params.seed.toString())
         }
         add("-t"); add(threads.coerceIn(2, 8).toString())
-        if (capabilities.supportsDiffusionFa) add("--diffusion-fa")
-        else if (capabilities.supportsFlashAttn) add("--flash-attn")
-        if (lowRam) {
-            if (!capabilities.isProbed || capabilities.supportsVaeTiling) add("--vae-tiling")
-            if (capabilities.supportsMmap) add("--mmap")
-            if (capabilities.supportsOffloadToCpu) add("--offload-to-cpu")
+        val wantFa = if (safeFallback) false else (overrides.flashAttn ?: true)
+        if (wantFa) {
+            if (capabilities.supportsDiffusionFa) add("--diffusion-fa")
+            else if (capabilities.supportsFlashAttn) add("--flash-attn")
         }
+        val wantVaeTiling = if (safeFallback) true else (overrides.vaeTiling ?: lowRam)
+        val wantMmap = if (safeFallback) true else (overrides.mmap ?: lowRam)
+        val wantOffload = if (safeFallback) true else (overrides.offloadToCpu ?: lowRam)
+        if (wantVaeTiling && (!capabilities.isProbed || capabilities.supportsVaeTiling)) add("--vae-tiling")
+        if (wantMmap && capabilities.supportsMmap) add("--mmap")
+        if (wantOffload && capabilities.supportsOffloadToCpu) add("--offload-to-cpu")
         add("-o"); add(outputPath)
     }
+
+    private fun DiffusionCapabilities.supportsFlag(flag: String): Boolean =
+        isProbed && flag.lowercase() in supportedFlags
 }
 
 class DiffusionRunner {
@@ -303,20 +357,94 @@ class DiffusionRunner {
         hardware: HardwareProfile,
         outputDir: File,
         capabilities: DiffusionCapabilities = DiffusionCapabilities.DEFAULT,
+        overrides: SdModelOverrides = SdModelOverrides(),
         onProgress: (String) -> Unit = {},
     ): SdGenerationResult = withContext(Dispatchers.IO) {
         val startMs = System.currentTimeMillis()
+        if (!engine.cliBinary.isFile) {
+            return@withContext SdGenerationResult(
+                ok = false,
+                error = "libsd_cli.so が見つかりません: ${engine.cliBinary.absolutePath}",
+                durationMs = System.currentTimeMillis() - startMs,
+                modelName = model.name,
+            )
+        }
         outputDir.mkdirs()
         val outFile = File(outputDir, "sd-${UUID.randomUUID().toString().take(8)}.png")
-        val resolved = SdParameterSelector.resolve(rawParams, model, hardware)
+        val mergedParams = SdParameterSelector.applyOverrides(rawParams, overrides)
+        val resolved = SdParameterSelector.resolve(mergedParams, model, hardware)
         val lowRam = hardware.totalRamBytes < 13L * 1024 * 1024 * 1024 || model.sizeBytes > 3L * 1024 * 1024 * 1024
+        val threads = if (hardware.isSnapdragon8Elite) 6 else (hardware.cpuCores - 2).coerceIn(2, 6)
+
+        val firstAttempt = runSingleAttempt(
+            engine = engine,
+            model = model,
+            resolved = resolved,
+            outFile = outFile,
+            threads = threads,
+            lowRam = lowRam,
+            hardware = hardware,
+            capabilities = capabilities,
+            overrides = overrides,
+            safeFallback = overrides.forceCpu,
+            startMs = startMs,
+            onProgress = onProgress,
+        )
+        if (firstAttempt.ok || overrides.forceCpu || firstAttempt.error?.contains("タイムアウト") == true) {
+            return@withContext firstAttempt
+        }
+
+        // Automatic safe-mode retry (CPU + vae-tiling + mmap + offload-to-cpu, no FlashAttn/Vulkan).
+        onProgress("初回実行が失敗したため安全モード (CPU/省メモリ) で再試行中…")
+        runCatching { outFile.delete() }
+        val fallbackAttempt = runSingleAttempt(
+            engine = engine,
+            model = model,
+            resolved = resolved,
+            outFile = outFile,
+            threads = threads,
+            lowRam = true,
+            hardware = hardware,
+            capabilities = capabilities,
+            overrides = overrides,
+            safeFallback = true,
+            startMs = startMs,
+            onProgress = onProgress,
+        )
+        if (fallbackAttempt.ok) return@withContext fallbackAttempt
+        fallbackAttempt.copy(
+            error = buildString {
+                appendLine("[初回試行エラー]")
+                appendLine(firstAttempt.error.orEmpty().take(500))
+                appendLine("[安全モード再試行エラー]")
+                append(fallbackAttempt.error.orEmpty().take(500))
+            }.trim(),
+        )
+    }
+
+    private fun runSingleAttempt(
+        engine: InstalledSdEngine,
+        model: SdModelBundle,
+        resolved: SdGenerationParams,
+        outFile: File,
+        threads: Int,
+        lowRam: Boolean,
+        hardware: HardwareProfile,
+        capabilities: DiffusionCapabilities,
+        overrides: SdModelOverrides,
+        safeFallback: Boolean,
+        startMs: Long,
+        onProgress: (String) -> Unit,
+    ): SdGenerationResult {
         val args = SdParameterSelector.buildCliArgs(
             model = model,
             params = resolved,
             outputPath = outFile.absolutePath,
-            threads = if (hardware.isSnapdragon8Elite) 6 else (hardware.cpuCores - 2).coerceIn(2, 6),
+            threads = threads,
             lowRam = lowRam,
             capabilities = capabilities,
+            overrides = overrides,
+            safeFallback = safeFallback,
         )
         val libDirs = buildList {
             add(engine.nativeLibDir)
@@ -326,17 +454,22 @@ class DiffusionRunner {
         val pb = ProcessBuilder(listOf(engine.cliBinary.absolutePath) + args).apply {
             redirectErrorStream(true)
             environment()["LD_LIBRARY_PATH"] = libDirs.joinToString(":")
-            hardware.extraEnv.forEach { (k, v) -> if (k.isNotBlank() && v.isNotBlank()) environment()[k] = v }
+            if (safeFallback) {
+                // Disable Vulkan device discovery on fallback to recover cleanly from driver/shader faults.
+                environment()["GGML_VK_VISIBLE_DEVICES"] = "-1"
+            } else {
+                hardware.extraEnv.forEach { (k, v) -> if (k.isNotBlank() && v.isNotBlank()) environment()[k] = v }
+            }
         }
 
-        val logTail = ArrayDeque<String>(30)
-        runCatching {
+        val logTail = ArrayDeque<String>(35)
+        return runCatching {
             val proc = pb.start()
             val reader = Thread {
                 runCatching {
                     BufferedReader(InputStreamReader(proc.inputStream)).useLines { lines ->
                         lines.forEach { line ->
-                            if (logTail.size >= 30) logTail.removeFirst()
+                            if (logTail.size >= 35) logTail.removeFirst()
                             logTail.addLast(line)
                             if (line.contains('/') || line.contains("step", ignoreCase = true) || line.contains("vae", ignoreCase = true)) {
                                 onProgress(line.trim().take(120))
@@ -348,7 +481,7 @@ class DiffusionRunner {
             val finished = proc.waitFor(10, TimeUnit.MINUTES)
             if (!finished) {
                 proc.destroyForcibly()
-                return@withContext SdGenerationResult(
+                return SdGenerationResult(
                     ok = false,
                     error = "画像生成がタイムアウトしました (10分)",
                     durationMs = System.currentTimeMillis() - startMs,
@@ -356,7 +489,8 @@ class DiffusionRunner {
                 )
             }
             reader.join(1000)
-            val ok = proc.exitValue() == 0 && outFile.isFile && outFile.length() > 0L
+            val exitCode = proc.exitValue()
+            val ok = exitCode == 0 && outFile.isFile && outFile.length() > 0L
             SdGenerationResult(
                 ok = ok,
                 outputPath = if (ok) outFile.absolutePath else null,
@@ -366,7 +500,7 @@ class DiffusionRunner {
                 cfgScale = resolved.cfgScale,
                 seed = resolved.seed,
                 durationMs = System.currentTimeMillis() - startMs,
-                error = if (ok) null else logTail.joinToString("\n").takeLast(600),
+                error = if (ok) null else "exit=$exitCode\nargs=${args.joinToString(" ").take(240)}\n${logTail.joinToString("\n")}".takeLast(900),
                 modelName = model.name,
             )
         }.getOrElse { e ->

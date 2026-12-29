@@ -117,7 +117,7 @@ class LinuxRuntimeBridge(private val context: Context) {
     fun stageDroidDeckOverlay(force: Boolean = false) {
         val root = rootfsDir()
         if (!root.isDirectory) return
-        val stamp = File(root, ".expressllama-overlay-v2")
+        val stamp = File(root, ".expressllama-overlay-v3")
         if (!force && stamp.isFile &&
             File(root, "usr/local/bin/droiddeck-session").isFile &&
             File(root, "usr/local/bin/droiddeck-desktop").isFile
@@ -367,6 +367,14 @@ class LinuxRuntimeBridge(private val context: Context) {
             add("MESA_LOADER_DRIVER_OVERRIDE=zink")
             add("GALLIUM_DRIVER=zink")
             add("LIBGL_KOPPER_DRI2=true")
+            // Match DroidDeck SessionService.kt Adreno defaults (sysmem + lazy Zink descriptors + glthread).
+            if (File(KGSL_DEVICE).exists()) {
+                add("TU_DEBUG=sysmem")
+            }
+            add("ZINK_DESCRIPTORS=lazy")
+            add("ZINK_DEBUG=compact")
+            add("mesa_glthread=true")
+            add("MESA_NO_ERROR=1")
             add("MESA_DISK_CACHE_DATABASE=1")
             add("GLIBC_TUNABLES=glibc.pthread.rseq=0:glibc.malloc.top_pad=16777216")
             add("DD_ANDROID_CLIPBOARD=${clipFile.absolutePath}")

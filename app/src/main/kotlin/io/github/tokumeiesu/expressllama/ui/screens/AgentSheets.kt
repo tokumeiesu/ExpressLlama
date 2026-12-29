@@ -378,6 +378,7 @@ fun SystemMonitorSheet(
     metrics: SystemMetrics,
     telemetry: RuntimeTelemetry,
     liveTokensPerSecond: Double? = null,
+    activeModelLazyBytes: Long = 0L,
     onDismiss: () -> Unit,
 ) {
     ModalBottomSheet(
@@ -395,13 +396,55 @@ fun SystemMonitorSheet(
             Text("システムリソースモニター", style = MaterialTheme.typography.titleLarge)
 
             MonitorMetricRow(
-                title = "RAM 使用量",
+                title = "RAM 使用量（全体）",
                 valueLabel = if (metrics.ramTotalBytes > 0L) {
                     "${formatBytes(metrics.ramUsedBytes)} / ${formatBytes(metrics.ramTotalBytes)} (${metrics.ramPercent}%)"
                 } else "計測中…",
                 ratio = metrics.ramPercent / 100f,
                 isAlert = metrics.ramPercent >= 88,
             )
+
+            // Explicit RAM-resident vs spilled/overflowed (Swap/ZRAM + UFS lazy experts) breakdown.
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("メモリ配置内訳 (${metrics.processLabel})", style = MaterialTheme.typography.labelLarge)
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("RAM に載っている量 (RSS)", style = MaterialTheme.typography.bodySmall)
+                        Text(formatBytes(metrics.processRssBytes), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                    }
+                    val totalOverflow = metrics.processSwapBytes + activeModelLazyBytes
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("RAM からはみ出ている量 (合計)", style = MaterialTheme.typography.bodySmall)
+                        Text(
+                            formatBytes(totalOverflow),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (totalOverflow > 0L) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("  ├ UFS 遅延読込モデル (mmap)", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(formatBytes(activeModelLazyBytes), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("  └ Swap/ZRAM 退避 (プロセス)", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(formatBytes(metrics.processSwapBytes), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    if (metrics.swapTotalBytes > 0L) {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("端末全体 Swap/ZRAM", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(
+                                "${formatBytes(metrics.swapUsedBytes)} / ${formatBytes(metrics.swapTotalBytes)} (${metrics.swapPercent}%)",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (metrics.swapPercent >= 60) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            }
 
             MonitorMetricRow(
                 title = "CPU 使用率" + if (metrics.cpuSource.isNotBlank()) " (${metrics.cpuSource})" else "",

@@ -106,6 +106,7 @@ private data class LinuxBootState(
  */
 private object DroidDeckDesktopHost {
     @Volatile var started: Boolean = false
+    @Volatile var startedDriverId: String? = null
     @Volatile var compositorSocketReady: Boolean = false
     @Volatile var guestProcess: Process? = null
     @Volatile var activeDriver: TurnipDriverInfo? = null
@@ -127,6 +128,27 @@ private object DroidDeckDesktopHost {
     fun markFirstFrame() {
         firstFrameSeen = true
         _bootState.update { it.copy(hasFirstFrame = true, error = null) }
+    }
+
+    /**
+     * Step 1 (DroidDeck parity): resolve & install the latest hardware-matched Android+Linux
+     * driver pair BEFORE calling `nativeStartWithSurface` so the Wayland compositor and the
+     * KWin/Zink guest never run mismatched Turnip versions on frame 0!
+     */
+    suspend fun ensureDriverPairReady(
+        context: Context,
+        gpuName: String,
+    ): DroidDeckDriverPair? {
+        activeDriverPair?.let { return it }
+        val pair = DroidDeckDriverManager.ensureLatestInstalled(
+            context = context.applicationContext,
+            gpuName = gpuName,
+            onStatus = { msg ->
+                _bootState.update { it.copy(status = msg) }
+            },
+        )
+        activeDriverPair = pair
+        return pair
     }
 
     @Synchronized
@@ -189,7 +211,7 @@ private object DroidDeckDesktopHost {
 
             if (guestProcess?.isAlive != true) {
                 clearGuestLogs()
-                val pair = DroidDeckDriverManager.ensureLatestInstalled(
+                val pair = activeDriverPair ?: DroidDeckDriverManager.ensureLatestInstalled(
                     context = context.applicationContext,
                     gpuName = gpuName,
                     onStatus = { msg ->
@@ -382,7 +404,9 @@ private object DroidDeckDesktopHost {
         runCatching {
             val clockFile = File(rtDir, "tmp/.dd-clock").apply { parentFile?.mkdirs() }
             WaylandCompositor.nativeSetClockControl(clockFile.path)
-            WaylandCompositor.nativeSetRenderOnCommit(false)
+            // Match DroidDeck SessionPrefs defaults: renderOnCommit=true & UBWC enabled for Adreno.
+            WaylandCompositor.nativeSetRenderOnCommit(true)
+            WaylandCompositor.nativeSetUbwc(true)
             WaylandCompositor.nativeSetBlackFrameInsertion(false)
             WaylandCompositor.nativeSetFpsLimit(0)
             WaylandCompositor.nativeSetLayerFrameRate(refreshHz)
@@ -406,6 +430,7 @@ private object DroidDeckDesktopHost {
                     true,
                 )
                 started = true
+                startedDriverId = driver?.id
             } else {
                 WaylandCompositor.nativeSetSurface(surface)
                 if (width > 0 && height > 0) {
@@ -576,28 +601,31 @@ fun LinuxDesktopScreen(
         }
     }
 
-    // Start (or silently re-attach to) the process-wide persistent boot coroutine so switching tabs
-    // NEVER resets elapsed seconds or cancels background preparation!
-    LaunchedEffect(
-        linuxStatus.rootfsInstalled,
-        linuxStatus.desktopInstalled,
-        linuxStatus.prootReady,
-        linuxStatus.waylandReady,
-    ) {
-        DroidDeckDesktopHost.ensureBooting(
-            context = ctx,
-            linuxStatus = linuxStatus,
-            gpuName = viewModel.hardware.value.gpuName,
-            rtDir = viewModel.linuxGuestRuntimeDir(),
-            sharedDir = viewModel.sharedLinuxDir(),
-            launchGuest = { driverId, linuxIcdPath, w, h, onLog ->
-                viewModel.startLinuxDesktopProcess(driverId, w, h, linuxIcdPath, onLog)
-            },
-        )
+    // Resolve the matched DroidDeck driver pair FIRST so SurfaceView starts the compositor
+    // with the exact same Turnip build that the KWin/Zink Linux guest loads!
+    var resolvedPair by remember { mutableStateOf(DroidDeckDesktopHost.activeDriverPair) }
+    var driverPrepDone by remember { mutableStateOf(DroidDeckDesktopHost.activeDriverPair != null || DroidDeckDesktopHost.started) }
+    LaunchedEffect(linuxStatus.rootfsInstalled, linuxStatus.desktopInstalled, linuxStatus.prootReady, linuxStatus.waylandReady) {
+        if (linuxStatus.rootfsInstalled && linuxStatus.prootReady && linuxStatus.waylandReady) {
+            if (!driverPrepDone) {
+                resolvedPair = DroidDeckDesktopHost.ensureDriverPairReady(ctx, viewModel.hardware.value.gpuName)
+                driverPrepDone = true
+            }
+            DroidDeckDesktopHost.ensureBooting(
+                context = ctx,
+                linuxStatus = linuxStatus,
+                gpuName = viewModel.hardware.value.gpuName,
+                rtDir = viewModel.linuxGuestRuntimeDir(),
+                sharedDir = viewModel.sharedLinuxDir(),
+                launchGuest = { driverId, linuxIcdPath, w, h, onLog ->
+                    viewModel.startLinuxDesktopProcess(driverId, w, h, linuxIcdPath, onLog)
+                },
+            )
+        }
     }
 
     Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
-        if (linuxStatus.waylandReady && linuxStatus.rootfsInstalled) {
+        if (linuxStatus.waylandReady && linuxStatus.rootfsInstalled && driverPrepDone) {
             val latestInputMode = remember { mutableStateOf(inputMode) }
             latestInputMode.value = inputMode
 
@@ -671,7 +699,7 @@ fun LinuxDesktopScreen(
                         override fun surfaceCreated(holder: SurfaceHolder) {
                             val rtDir = viewModel.linuxGuestRuntimeDir()
                             val logPath = File(viewModel.sharedLinuxDir(), "wayland.log")
-                            val pair = DroidDeckDriverManager.currentInstalled(viewCtx)
+                            val pair = resolvedPair ?: DroidDeckDesktopHost.activeDriverPair ?: DroidDeckDriverManager.currentInstalled(viewCtx)
                             val driver = if (pair?.androidDriverDir != null && pair.androidLibraryName != null) {
                                 TurnipDriverInfo(pair.id, pair.androidDriverDir, pair.androidLibraryName)
                             } else {

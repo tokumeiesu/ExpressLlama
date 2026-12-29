@@ -93,12 +93,16 @@ object AutoAcceleratorSelector {
             "auto"
         }
 
-        val (kvK, kvV) = chooseKvCacheTypes(backend, overrides)
+        val (kvK, kvV) = chooseKvCacheTypes(backend, contextSize, overrides)
         val draftMax = chooseDraftMax(backend, specMode, overrides)
-        val draftPMin = if (activeSpecTypeValue == "draft-dflash2" || activeSpecTypeValue == "draft-dspark") {
-            0.0f
-        } else {
-            null
+        // Mobiinfer SM8750/SM8850 sweeps show cumulative p_min pruning reduces cold-expert UFS reads
+        // on large lazy MoE models without hurting acceptance on confident tokens.
+        val isLazyMoe = model.isMoe && model.lazyDiskBytes > 0L
+        val draftPMin = when {
+            activeSpecTypeValue == "draft-dflash2" && isLazyMoe -> 0.25f
+            activeSpecTypeValue == "draft-dspark" && isLazyMoe -> 0.30f
+            activeSpecTypeValue == "draft-dflash2" || activeSpecTypeValue == "draft-dspark" -> 0.0f
+            else -> null
         }
 
         val explicitEnabled = overrides.enabledSidecarPaths?.toSet()
@@ -134,9 +138,13 @@ object AutoAcceleratorSelector {
 
         val fitTargetMiB = if (fitAuto && (backend == BackendType.OPENCL_ADRENO || backend == BackendType.VULKAN)) {
             val osReserveMiB = ((hardware.totalRamBytes - hardware.usableLlmRamBytes) / (1024L * 1024L)).toInt()
-            // OpenCL already subtracts 1 GiB from global_mem_size; reserve realistic Android OS headroom.
-            val subtractOpenClMargin = if (backend == BackendType.OPENCL_ADRENO) 1024 else 0
-            (osReserveMiB - subtractOpenClMargin).coerceIn(1536, 4096)
+            // OpenCL already subtracts 1 GiB from global_mem_size; use tighter adaptive reserve so
+            // >=14 GiB devices actually utilize RAM instead of idling around ~10.8 GB.
+            if (backend == BackendType.OPENCL_ADRENO) {
+                (osReserveMiB - 1024).coerceIn(1024, 2048)
+            } else {
+                osReserveMiB.coerceIn(1792, 2816)
+            }
         } else {
             null
         }
@@ -442,6 +450,7 @@ object AutoAcceleratorSelector {
 
     private fun chooseKvCacheTypes(
         backend: BackendType,
+        contextSize: Int,
         overrides: ModelLaunchOverrides,
     ): Pair<String?, String?> {
         if (overrides.kvCacheTypeK != null || overrides.kvCacheTypeV != null) {
@@ -451,7 +460,9 @@ object AutoAcceleratorSelector {
             // Do NOT force q8_0 KV cache on Adreno OpenCL by default (avoids init crash on affected drivers).
             BackendType.OPENCL_ADRENO -> null to null
             BackendType.HEXAGON_HTP -> "q8_0" to "q8_0"
-            BackendType.VULKAN, BackendType.CPU, BackendType.AUTO -> null to null
+            // Mobiinfer auto Q8_0 KV policy: halve KV footprint on long contexts (>16K) for Vulkan/CPU.
+            BackendType.VULKAN, BackendType.CPU, BackendType.AUTO ->
+                if (contextSize > 16384) "q8_0" to "q8_0" else null to null
         }
     }
 
@@ -683,6 +694,14 @@ object AutoAcceleratorSelector {
         }
         if (lazyMode != LazyMode.OFF && loadMode == LoadMode.MMAP && engineCapabilities.supportsLazyMode) {
             add("--lazy-mode"); add(lazyMode.cliValue)
+        }
+        // Adopt Mobiinfer's O_DIRECT UFS streaming when supported by the loaded llama-server binary.
+        if (model.lazyDiskBytes > 0L && engineCapabilities.supportsFlag("--direct-io")) {
+            add("--direct-io")
+        }
+        // Avoid CPU_REPACK anonymous heap duplication on large MoE models that exceed half of RAM.
+        if (backend == BackendType.CPU && model.isMoe && engineCapabilities.supportsFlag("--no-repack")) {
+            add("--no-repack")
         }
         if (deviceArg != null) {
             add("--device"); add(deviceArg)

@@ -22,6 +22,7 @@ import io.github.tokumeiesu.expressllama.core.model.ModelLaunchOverrides
 import io.github.tokumeiesu.expressllama.core.model.SpeculativeMode
 import io.github.tokumeiesu.expressllama.core.model.SpeedBenchmarkRecord
 import io.github.tokumeiesu.expressllama.core.model.StoragePaths
+import io.github.tokumeiesu.expressllama.core.runtime.SdModelOverrides
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.Serializable
@@ -38,6 +39,21 @@ enum class LinuxInputMode(val label: String) {
     TRACKPAD("トラックパッドモード"),
 }
 
+enum class AppColorTheme(val label: String) {
+    DYNAMIC("ダイナミック"),
+    INDIGO("インディゴ"),
+    EMERALD("エメラルド"),
+    SUNSET("サンセット"),
+    ROSE("ローズ"),
+    SLATE("スレート"),
+}
+
+enum class AppThemeMode(val label: String) {
+    SYSTEM("システム"),
+    LIGHT("ライト"),
+    DARK("ダーク"),
+}
+
 @Serializable
 data class AppSettings(
     val modelsDir: String = StoragePaths.DEFAULT_SHARED_MODELS_DIR,
@@ -45,6 +61,10 @@ data class AppSettings(
     val githubRepo: String = BuildConfig.DEFAULT_GITHUB_REPO,
     val hfToken: String = "",
     val dynamicColor: Boolean = true,
+    val colorTheme: AppColorTheme = AppColorTheme.DYNAMIC,
+    val themeMode: AppThemeMode = AppThemeMode.SYSTEM,
+    val appLanguage: String = "auto",
+    val adbTarget: String = "",
     val autoCheckUpdates: Boolean = true,
     val wifiOnlyDownloads: Boolean = false,
     val exposeLanApi: Boolean = false,
@@ -56,6 +76,7 @@ data class AppSettings(
     val defaultSpeculative: SpeculativeMode = SpeculativeMode.AUTO,
     val defaultSpeculativeTypeId: String = "auto",
     val modelOverrides: Map<String, ModelLaunchOverrides> = emptyMap(),
+    val sdModelOverrides: Map<String, SdModelOverrides> = emptyMap(),
     val failureHistory: List<AccelerationFailureRecord> = emptyList(),
     val speedHistory: List<SpeedBenchmarkRecord> = emptyList(),
     val activeModelId: String? = null,
@@ -89,6 +110,10 @@ class AppSettingsStore @Inject constructor(
         val GITHUB_REPO = stringPreferencesKey("github_repo")
         val HF_TOKEN = stringPreferencesKey("hf_token")
         val DYNAMIC_COLOR = booleanPreferencesKey("dynamic_color")
+        val COLOR_THEME = stringPreferencesKey("color_theme")
+        val THEME_MODE = stringPreferencesKey("theme_mode")
+        val APP_LANGUAGE = stringPreferencesKey("app_language")
+        val ADB_TARGET = stringPreferencesKey("adb_target")
         val AUTO_CHECK_UPDATES = booleanPreferencesKey("auto_check_updates")
         val WIFI_ONLY_DL = booleanPreferencesKey("wifi_only_downloads")
         val EXPOSE_LAN_API = booleanPreferencesKey("expose_lan_api")
@@ -100,6 +125,7 @@ class AppSettingsStore @Inject constructor(
         val DEFAULT_SPEC = stringPreferencesKey("default_spec")
         val DEFAULT_SPEC_ID = stringPreferencesKey("default_spec_type_id")
         val MODEL_OVERRIDES = stringPreferencesKey("model_overrides")
+        val SD_MODEL_OVERRIDES = stringPreferencesKey("sd_model_overrides")
         val FAILURE_HISTORY = stringPreferencesKey("failure_history")
         val SPEED_HISTORY = stringPreferencesKey("speed_history")
         val ACTIVE_MODEL_ID = stringPreferencesKey("active_model_id")
@@ -141,7 +167,11 @@ class AppSettingsStore @Inject constructor(
             prefs[Keys.EXTRA_SCAN_DIRS] = json.encodeToString(next.extraScanDirs)
             prefs[Keys.GITHUB_REPO] = next.githubRepo
             prefs[Keys.HF_TOKEN] = next.hfToken
-            prefs[Keys.DYNAMIC_COLOR] = next.dynamicColor
+            prefs[Keys.DYNAMIC_COLOR] = next.colorTheme == AppColorTheme.DYNAMIC
+            prefs[Keys.COLOR_THEME] = next.colorTheme.name
+            prefs[Keys.THEME_MODE] = next.themeMode.name
+            prefs[Keys.APP_LANGUAGE] = next.appLanguage
+            prefs[Keys.ADB_TARGET] = next.adbTarget
             prefs[Keys.AUTO_CHECK_UPDATES] = next.autoCheckUpdates
             prefs[Keys.WIFI_ONLY_DL] = next.wifiOnlyDownloads
             prefs[Keys.EXPOSE_LAN_API] = next.exposeLanApi
@@ -153,6 +183,7 @@ class AppSettingsStore @Inject constructor(
             prefs[Keys.DEFAULT_SPEC] = next.defaultSpeculative.name
             prefs[Keys.DEFAULT_SPEC_ID] = next.defaultSpeculativeTypeId
             prefs[Keys.MODEL_OVERRIDES] = json.encodeToString(next.modelOverrides)
+            prefs[Keys.SD_MODEL_OVERRIDES] = json.encodeToString(next.sdModelOverrides)
             prefs[Keys.FAILURE_HISTORY] = json.encodeToString(next.failureHistory.takeLast(64))
             prefs[Keys.SPEED_HISTORY] = json.encodeToString(next.speedHistory.takeLast(64))
             if (next.activeModelId != null) {
@@ -188,6 +219,14 @@ class AppSettingsStore @Inject constructor(
         githubRepo = p[Keys.GITHUB_REPO] ?: BuildConfig.DEFAULT_GITHUB_REPO,
         hfToken = p[Keys.HF_TOKEN].orEmpty(),
         dynamicColor = p[Keys.DYNAMIC_COLOR] ?: true,
+        colorTheme = p[Keys.COLOR_THEME]
+            ?.let { runCatching { AppColorTheme.valueOf(it) }.getOrNull() }
+            ?: if (p[Keys.DYNAMIC_COLOR] == false) AppColorTheme.INDIGO else AppColorTheme.DYNAMIC,
+        themeMode = p[Keys.THEME_MODE]
+            ?.let { runCatching { AppThemeMode.valueOf(it) }.getOrNull() }
+            ?: AppThemeMode.SYSTEM,
+        appLanguage = p[Keys.APP_LANGUAGE] ?: "auto",
+        adbTarget = p[Keys.ADB_TARGET].orEmpty(),
         autoCheckUpdates = p[Keys.AUTO_CHECK_UPDATES] ?: true,
         wifiOnlyDownloads = p[Keys.WIFI_ONLY_DL] ?: false,
         exposeLanApi = p[Keys.EXPOSE_LAN_API] ?: false,
@@ -205,6 +244,7 @@ class AppSettingsStore @Inject constructor(
             ?: SpeculativeMode.AUTO,
         defaultSpeculativeTypeId = p[Keys.DEFAULT_SPEC_ID] ?: "auto",
         modelOverrides = decode(p[Keys.MODEL_OVERRIDES], emptyMap()),
+        sdModelOverrides = decode(p[Keys.SD_MODEL_OVERRIDES], emptyMap()),
         failureHistory = decode(p[Keys.FAILURE_HISTORY], emptyList()),
         speedHistory = decode(p[Keys.SPEED_HISTORY], emptyList()),
         activeModelId = p[Keys.ACTIVE_MODEL_ID],

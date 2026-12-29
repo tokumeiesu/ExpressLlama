@@ -23,11 +23,21 @@ data class SystemMetrics(
     val gpuMaxClockMhz: Int? = null,
     val ramUsedBytes: Long = 0L,
     val ramTotalBytes: Long = 0L,
+    /** Process RSS bytes resident in physical RAM (llama-server child if running, else app process). */
+    val processRssBytes: Long = 0L,
+    /** Process pages spilled out to swap/zram (`VmSwap`). */
+    val processSwapBytes: Long = 0L,
+    /** System-wide swap/zram used & total from `/proc/meminfo`. */
+    val swapUsedBytes: Long = 0L,
+    val swapTotalBytes: Long = 0L,
+    val processLabel: String = "app",
     val temperatureCelsius: Float? = null,
     val timestampMs: Long = 0L,
 ) {
     val ramPercent: Int
         get() = if (ramTotalBytes > 0L) ((ramUsedBytes * 100L) / ramTotalBytes).toInt().coerceIn(0, 100) else 0
+    val swapPercent: Int
+        get() = if (swapTotalBytes > 0L) ((swapUsedBytes * 100L) / swapTotalBytes).toInt().coerceIn(0, 100) else 0
 }
 
 /**
@@ -148,6 +158,8 @@ class SystemResourceMonitor(private val context: Context) {
         }
 
         val tempC = readTemperatureCelsius()
+        val (swapUsed, swapTotal) = readSystemSwapBytes()
+        val (procRss, procSwap, procLabel) = readProcessMemoryBreakdown()
 
         return SystemMetrics(
             cpuPercent = cpuPct,
@@ -158,9 +170,70 @@ class SystemResourceMonitor(private val context: Context) {
             gpuMaxClockMhz = gpuMaxMhz,
             ramUsedBytes = usedRam,
             ramTotalBytes = totalRam,
+            processRssBytes = procRss,
+            processSwapBytes = procSwap,
+            swapUsedBytes = swapUsed,
+            swapTotalBytes = swapTotal,
+            processLabel = procLabel,
             temperatureCelsius = tempC,
             timestampMs = System.currentTimeMillis(),
         )
+    }
+
+    private fun readSystemSwapBytes(): Pair<Long, Long> {
+        var totalKb = 0L
+        var freeKb = 0L
+        runCatching {
+            File("/proc/meminfo").useLines { lines ->
+                lines.forEach { line ->
+                    when {
+                        line.startsWith("SwapTotal:") -> totalKb = line.substringAfter(':').trim().substringBefore(' ').toLongOrNull() ?: 0L
+                        line.startsWith("SwapFree:") -> freeKb = line.substringAfter(':').trim().substringBefore(' ').toLongOrNull() ?: 0L
+                    }
+                }
+            }
+        }
+        val total = totalKb * 1024L
+        val used = (totalKb - freeKb).coerceAtLeast(0L) * 1024L
+        return used to total
+    }
+
+    private fun readProcessMemoryBreakdown(): Triple<Long, Long, String> {
+        var totalRss = 0L
+        var totalSwap = 0L
+        var foundLlama = false
+        val myPid = android.os.Process.myPid()
+        runCatching {
+            File("/proc").listFiles { f -> f.isDirectory && f.name.all(Char::isDigit) }?.forEach { procDir ->
+                val pid = procDir.name.toIntOrNull() ?: return@forEach
+                val cmdline = runCatching { File(procDir, "cmdline").readText() }.getOrDefault("")
+                val isLlama = cmdline.contains("llama_server") || cmdline.contains("llama-server")
+                if (pid == myPid || isLlama) {
+                    if (isLlama) foundLlama = true
+                    val (rss, swap) = parseProcStatusRssSwap(File(procDir, "status"))
+                    totalRss += rss
+                    totalSwap += swap
+                }
+            }
+        }
+        val label = if (foundLlama) "app+llama-server" else "app"
+        return Triple(totalRss, totalSwap, label)
+    }
+
+    private fun parseProcStatusRssSwap(statusFile: File): Pair<Long, Long> {
+        var rssKb = 0L
+        var swapKb = 0L
+        runCatching {
+            statusFile.useLines { lines ->
+                lines.forEach { line ->
+                    when {
+                        line.startsWith("VmRSS:") -> rssKb = line.substringAfter(':').trim().substringBefore(' ').toLongOrNull() ?: 0L
+                        line.startsWith("VmSwap:") -> swapKb = line.substringAfter(':').trim().substringBefore(' ').toLongOrNull() ?: 0L
+                    }
+                }
+            }
+        }
+        return (rssKb * 1024L) to (swapKb * 1024L)
     }
 
     private fun readCpuPercent(): Pair<Int?, String> {

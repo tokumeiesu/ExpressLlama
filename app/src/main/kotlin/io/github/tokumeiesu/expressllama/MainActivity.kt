@@ -94,6 +94,10 @@ import io.github.tokumeiesu.expressllama.ui.screens.LibraryScreen
 import io.github.tokumeiesu.expressllama.ui.screens.LinuxDesktopScreen
 import io.github.tokumeiesu.expressllama.ui.screens.SettingsScreen
 import io.github.tokumeiesu.expressllama.ui.theme.ExpressLlamaTheme
+import io.github.tokumeiesu.expressllama.ui.i18n.LocalStrings
+import io.github.tokumeiesu.expressllama.ui.i18n.LocalizedStrings
+import io.github.tokumeiesu.expressllama.data.AppThemeMode
+import androidx.compose.runtime.CompositionLocalProvider
 import kotlinx.coroutines.launch
 
 import androidx.activity.SystemBarStyle
@@ -111,7 +115,15 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         setContent {
             val settings by viewModel.settings.collectAsState()
-            val darkTheme = isSystemInDarkTheme()
+            val systemDark = isSystemInDarkTheme()
+            val darkTheme = when (settings.themeMode) {
+                AppThemeMode.SYSTEM -> systemDark
+                AppThemeMode.LIGHT -> false
+                AppThemeMode.DARK -> true
+            }
+            val localizedStrings = remember(settings.appLanguage) {
+                LocalizedStrings.load(this@MainActivity, settings.appLanguage)
+            }
             DisposableEffect(darkTheme) {
                 enableEdgeToEdge(
                     statusBarStyle = if (darkTheme) {
@@ -127,8 +139,14 @@ class MainActivity : ComponentActivity() {
                 )
                 onDispose {}
             }
-            ExpressLlamaTheme(darkTheme = darkTheme, dynamicColor = settings.dynamicColor) {
-                ExpressLlamaRoot(viewModel)
+            CompositionLocalProvider(LocalStrings provides localizedStrings) {
+                ExpressLlamaTheme(
+                    darkTheme = darkTheme,
+                    dynamicColor = settings.dynamicColor,
+                    colorTheme = settings.colorTheme,
+                ) {
+                    ExpressLlamaRoot(viewModel)
+                }
             }
         }
     }
@@ -563,6 +581,7 @@ private fun ExpressLlamaSidebarContent(
             }
         }
 
+        val strings = LocalStrings.current
         // Everything below the header scrolls together like Google Gemini (new chat, nav, divider, history).
         LazyColumn(
             modifier = Modifier.weight(1f).fillMaxWidth(),
@@ -583,7 +602,7 @@ private fun ExpressLlamaSidebarContent(
                         Icon(Icons.Rounded.EditNote, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimaryContainer)
                         Spacer(Modifier.width(12.dp))
                         Text(
-                            text = "チャットを新規作成",
+                            text = strings["nav.new_chat"],
                             style = MaterialTheme.typography.labelLarge,
                             color = MaterialTheme.colorScheme.onPrimaryContainer,
                         )
@@ -594,7 +613,7 @@ private fun ExpressLlamaSidebarContent(
 
             item(key = "nav_explore") {
                 NavigationDrawerItem(
-                    label = { Text("モデル検索") },
+                    label = { Text(strings["nav.explore"]) },
                     selected = selectedTab == 1,
                     onClick = { onSelectTab(1) },
                     icon = { Icon(Icons.Rounded.AutoAwesome, null) },
@@ -604,7 +623,7 @@ private fun ExpressLlamaSidebarContent(
 
             item(key = "nav_linux") {
                 NavigationDrawerItem(
-                    label = { Text("Linux") },
+                    label = { Text(strings["nav.linux"]) },
                     selected = selectedTab == 3,
                     onClick = { onSelectTab(3) },
                     icon = { Icon(Icons.Rounded.DesktopWindows, null) },
@@ -615,7 +634,7 @@ private fun ExpressLlamaSidebarContent(
             item(key = "history_header") {
                 HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp))
                 Text(
-                    text = "会話履歴",
+                    text = strings["nav.history"],
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp),
@@ -625,7 +644,7 @@ private fun ExpressLlamaSidebarContent(
             if (conversations.isEmpty()) {
                 item(key = "history_empty") {
                     Text(
-                        text = "履歴はまだありません",
+                        text = strings["nav.empty_history"],
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
                         modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),

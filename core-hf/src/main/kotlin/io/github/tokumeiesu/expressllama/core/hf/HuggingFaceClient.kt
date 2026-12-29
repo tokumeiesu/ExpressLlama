@@ -243,7 +243,7 @@ class HuggingFaceClient(
 
         val apiSort = sort.apiSort ?: "downloads"
         val fetchLimit = if (sort.apiSort == null) maxOf(limit, 80) else limit
-        val url = "$baseUrl/api/models".toHttpUrl().newBuilder()
+        val primaryUrl = "$baseUrl/api/models".toHttpUrl().newBuilder()
             .addQueryParameter("filter", "gguf")
             .addQueryParameter("sort", apiSort)
             .addQueryParameter("direction", "-1")
@@ -254,9 +254,28 @@ class HuggingFaceClient(
             }
             .build()
 
-        val body = getText(url.toString())
+        val combined = linkedMapOf<String, HfModelSummary>()
+        parseModelList(getText(primaryUrl.toString())).forEach { combined[it.id] = it }
+        // Unified search box: single token with no explicit author:/slash also searches matching uploaders.
+        if (effectiveAuthor.isNullOrBlank() && cleanedQ.isNotEmpty() && !cleanedQ.contains(' ')) {
+            runCatching {
+                val authorUrl = "$baseUrl/api/models".toHttpUrl().newBuilder()
+                    .addQueryParameter("filter", "gguf")
+                    .addQueryParameter("author", cleanedQ)
+                    .addQueryParameter("sort", apiSort)
+                    .addQueryParameter("direction", "-1")
+                    .addQueryParameter("limit", minOf(fetchLimit, 20).toString())
+                    .apply { if (tok.isNotEmpty()) addQueryParameter("search", tok) }
+                    .build()
+                parseModelList(getText(authorUrl.toString())).forEach { combined.putIfAbsent(it.id, it) }
+            }
+        }
+        applyClientSort(combined.values.toList(), sort, limit)
+    }
+
+    private fun parseModelList(body: String): List<HfModelSummary> {
         val raw = json.decodeFromString<List<RawHfModel>>(body)
-        val mapped = raw.map {
+        return raw.map {
             val isGated = when (val g = it.gated) {
                 is JsonPrimitive -> g.content != "false" && g.content.isNotBlank()
                 else -> false
@@ -272,7 +291,6 @@ class HuggingFaceClient(
                 parameterCount = it.safetensors?.total ?: estimateParamsFromId(it.id),
             )
         }
-        applyClientSort(mapped, sort, limit)
     }
 
     suspend fun fetchRepoReadme(repoId: String): String? = withContext(Dispatchers.IO) {
@@ -318,7 +336,7 @@ class HuggingFaceClient(
             .let { q -> if (effectiveAuthor != null && q.contains('/') && !q.contains(' ')) q.substringAfter('/') else q }
         val apiSort = sort.apiSort ?: "downloads"
         val fetchLimit = if (sort.apiSort == null) maxOf(limit, 80) else limit
-        val url = "$baseUrl/api/models".toHttpUrl().newBuilder()
+        val primaryUrl = "$baseUrl/api/models".toHttpUrl().newBuilder()
             .addQueryParameter("filter", "text-to-image")
             .addQueryParameter("sort", apiSort)
             .addQueryParameter("direction", "-1")
@@ -328,24 +346,21 @@ class HuggingFaceClient(
                 if (cleanedQ.isNotEmpty()) addQueryParameter("search", cleanedQ)
             }
             .build()
-        val raw = json.decodeFromString<List<RawHfModel>>(getText(url.toString()))
-        val mapped = raw.map {
-            val isGated = when (val g = it.gated) {
-                is JsonPrimitive -> g.content != "false" && g.content.isNotBlank()
-                else -> false
+        val combined = linkedMapOf<String, HfModelSummary>()
+        parseModelList(getText(primaryUrl.toString())).forEach { combined[it.id] = it }
+        if (effectiveAuthor.isNullOrBlank() && cleanedQ.isNotEmpty() && !cleanedQ.contains(' ')) {
+            runCatching {
+                val authorUrl = "$baseUrl/api/models".toHttpUrl().newBuilder()
+                    .addQueryParameter("filter", "text-to-image")
+                    .addQueryParameter("author", cleanedQ)
+                    .addQueryParameter("sort", apiSort)
+                    .addQueryParameter("direction", "-1")
+                    .addQueryParameter("limit", minOf(fetchLimit, 20).toString())
+                    .build()
+                parseModelList(getText(authorUrl.toString())).forEach { combined.putIfAbsent(it.id, it) }
             }
-            HfModelSummary(
-                id = it.id,
-                author = it.author ?: it.id.substringBefore('/', ""),
-                downloads = it.downloads,
-                likes = it.likes,
-                tags = it.tags,
-                lastModified = it.lastModified,
-                gated = isGated,
-                parameterCount = it.safetensors?.total ?: estimateParamsFromId(it.id),
-            )
         }
-        applyClientSort(mapped, sort, limit)
+        applyClientSort(combined.values.toList(), sort, limit)
     }
 
     suspend fun fetchDiffusionRepoFiles(repoId: String): List<HfFileEntry> = withContext(Dispatchers.IO) {

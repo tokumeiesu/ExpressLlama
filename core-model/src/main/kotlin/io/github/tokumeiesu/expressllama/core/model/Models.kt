@@ -498,11 +498,21 @@ data class HardwareProfile(
     val isMaliOrNonQualcommGpu: Boolean
         get() = gpuVendor == GpuVendor.ARM_MALI || gpuVendor == GpuVendor.GOOGLE_TENSOR
 
-    /** Conservative budget for model + sidecar + KV cache (leaves ~3.5-4 GiB for Android OS & UI). */
+    /**
+     * Adaptive usable RAM budget for model + sidecar + KV cache.
+     * On >=14 GiB devices (e.g. 14.8 GB Snapdragon 8 Elite tablets), reserving 4 GiB unnecessarily
+     * capped resident memory at ~10.8 GB; using Mobiinfer-calibrated elastic watermarks (~2.2-2.8 GiB
+     * reserve) lets hot MoE experts and KV cache stay in RAM while leaving headroom above Android lmkd.
+     */
     val usableLlmRamBytes: Long
         get() = if (totalRamBytes > 0L) {
-            val reserve = 4L * 1024 * 1024 * 1024
-            (totalRamBytes - reserve).coerceAtLeast(1024L * 1024 * 1024)
+            val gib = 1024L * 1024L * 1024L
+            val reserve = when {
+                totalRamBytes >= 14L * gib -> (2.2 * gib).toLong()
+                totalRamBytes >= 10L * gib -> (2.5 * gib).toLong()
+                else -> (2.8 * gib).toLong()
+            }
+            (totalRamBytes - reserve).coerceAtLeast(gib)
         } else {
             4L * 1024 * 1024 * 1024
         }

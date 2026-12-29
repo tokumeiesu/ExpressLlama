@@ -25,6 +25,7 @@ import io.github.tokumeiesu.expressllama.core.agent.SkillLoader
 import io.github.tokumeiesu.expressllama.core.agent.WebTools
 import io.github.tokumeiesu.expressllama.core.model.HardwareProfile
 import io.github.tokumeiesu.expressllama.core.model.ModelAsset
+import io.github.tokumeiesu.expressllama.core.runtime.AndroidControlBridge
 import io.github.tokumeiesu.expressllama.core.runtime.InstalledEngine
 import io.github.tokumeiesu.expressllama.core.runtime.InstalledSdEngine
 import io.github.tokumeiesu.expressllama.core.runtime.LinuxRuntimeBridge
@@ -90,6 +91,7 @@ interface AgentHostCallbacks {
     val subagentHistory: List<SubagentRunSummary>
     val allowFullComputer: Boolean
     val webEnabled: Boolean
+    val adbTarget: String get() = ""
 
     fun onUpdatePlan(steps: List<AgentPlanStep>)
     suspend fun onSaveGoal(goal: AgentGoal)
@@ -111,6 +113,7 @@ class AgentToolExecutor(
 ) {
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
     private val backgroundJobs = ConcurrentHashMap<String, BackgroundJob>()
+    private val androidControl by lazy { AndroidControlBridge(context) }
 
     suspend fun execute(
         call: AgentToolCall,
@@ -383,6 +386,50 @@ class AgentToolExecutor(
                     }
                     generatedImagePath = res.outputPath
                     "画像を生成し会話へ埋め込みました（LLM RAM退避・自動復帰完了）。\npath: ${res.outputPath}\nmodel: ${res.modelName}\nsize: ${res.width}x${res.height}, steps=${res.steps}, cfg=${res.cfgScale}, seed=${res.seed}, time=${res.durationMs}ms"
+                }
+
+                // --- ARTEMIS / Shizuku / Standalone Wireless ADB Android Control ---
+                "android_device_state" -> {
+                    val st = androidControl.probeStatus(host.adbTarget)
+                    val res = androidControl.deviceState(host.adbTarget)
+                    "Backend: ${st.activeBackend.name} (${st.detail})\nRoot=${st.rootAvailable} Shizuku=${st.shizukuReady}(installed=${st.shizukuInstalled}) ADB=${st.adbConnected}(bin=${st.adbBinaryAvailable})\n${res.output}"
+                }
+                "android_ui_dump" -> {
+                    val res = androidControl.dumpUiHierarchy(host.adbTarget)
+                    "[${res.backend} exit=${res.exitCode}]\n${res.output}"
+                }
+                "android_tap" -> {
+                    val res = androidControl.tap(int("x", 0), int("y", 0), host.adbTarget)
+                    "[${res.backend} exit=${res.exitCode}] ${res.output.ifBlank { "tapped (${int("x", 0)}, ${int("y", 0)})" }}"
+                }
+                "android_swipe" -> {
+                    val res = androidControl.swipe(int("x1", 0), int("y1", 0), int("x2", 0), int("y2", 0), int("duration_ms", 300), host.adbTarget)
+                    "[${res.backend} exit=${res.exitCode}] ${res.output.ifBlank { "swiped" }}"
+                }
+                "android_type" -> {
+                    val res = androidControl.typeText(str("text"), host.adbTarget)
+                    "[${res.backend} exit=${res.exitCode}] ${res.output.ifBlank { "typed" }}"
+                }
+                "android_keyevent" -> {
+                    val res = androidControl.keyevent(str("code"), host.adbTarget)
+                    "[${res.backend} exit=${res.exitCode}] ${res.output.ifBlank { "sent key ${str("code")}" }}"
+                }
+                "android_screenshot" -> {
+                    val path = str("path").ifBlank { "/storage/emulated/0/Download/ExpressLlama/screen.png" }
+                    val res = androidControl.screenshot(path, host.adbTarget)
+                    "[${res.backend} exit=${res.exitCode}]\n${res.output}"
+                }
+                "android_launch_app" -> {
+                    val res = androidControl.launchApp(str("package"), host.adbTarget)
+                    "[${res.backend} exit=${res.exitCode}]\n${res.output}"
+                }
+                "android_list_apps" -> {
+                    val res = androidControl.listApps(str("filter"), host.adbTarget)
+                    "[${res.backend} exit=${res.exitCode}]\n${res.output}"
+                }
+                "android_adb_shell" -> {
+                    val res = androidControl.runShell(str("command"), host.adbTarget, int("timeout_seconds", 25))
+                    "[${res.backend} exit=${res.exitCode}]\n${res.output}"
                 }
 
                 else -> error("Unknown tool: ${call.name}")

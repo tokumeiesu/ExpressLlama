@@ -96,6 +96,7 @@ import io.github.tokumeiesu.expressllama.ui.ExploreMode
 import io.github.tokumeiesu.expressllama.ui.ExploreSheetState
 import io.github.tokumeiesu.expressllama.ui.MainViewModel
 import io.github.tokumeiesu.expressllama.ui.formatBytes
+import io.github.tokumeiesu.expressllama.ui.i18n.LocalStrings
 
 @Composable
 fun ExploreScreen(
@@ -121,8 +122,10 @@ fun ExploreScreen(
     viewModel: MainViewModel,
     onModelSelectedForChat: () -> Unit = {},
 ) {
+    val strings = LocalStrings.current
     val filterChips = activeFeatures.filter { it.showAsFilterChip && !it.searchQueryToken.isNullOrBlank() }
     var editingModel by remember { mutableStateOf<ModelAsset?>(null) }
+    var editingSdModel by remember { mutableStateOf<SdModelBundle?>(null) }
     var showSortMenu by remember { mutableStateOf(false) }
 
     LaunchedEffect(exploreMode) {
@@ -148,7 +151,7 @@ fun ExploreScreen(
                     }
                 }
                 Text(
-                    "Hugging Face モデル検索",
+                    strings["explore.title"],
                     style = MaterialTheme.typography.headlineSmall,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -163,12 +166,12 @@ fun ExploreScreen(
                 FilterChip(
                     selected = exploreMode == ExploreMode.LLM,
                     onClick = { viewModel.setExploreMode(ExploreMode.LLM) },
-                    label = { Text("LLM (GGUF)") },
+                    label = { Text(strings["explore.tab_llm"]) },
                 )
                 FilterChip(
                     selected = exploreMode == ExploreMode.DIFFUSION,
                     onClick = { viewModel.setExploreMode(ExploreMode.DIFFUSION) },
-                    label = { Text("Diffusion (画像生成)") },
+                    label = { Text(strings["explore.tab_diffusion"]) },
                 )
                 FilterChip(
                     selected = exploreMode == ExploreMode.DOWNLOADED,
@@ -177,31 +180,10 @@ fun ExploreScreen(
                         viewModel.scanModels()
                         viewModel.refreshSdModels()
                     },
-                    label = { Text("ダウンロード済み (${localModels.size + sdModels.size})") },
+                    label = { Text("${strings["explore.tab_downloaded"]} (${localModels.size + sdModels.size})") },
                 )
             }
             if (exploreMode != ExploreMode.DOWNLOADED) {
-                Spacer(Modifier.height(8.dp))
-                OutlinedTextField(
-                    value = query,
-                    onValueChange = { viewModel.updateHfQuery(it) },
-                    placeholder = {
-                        Text(
-                            if (exploreMode == ExploreMode.DIFFUSION) "FLUX / SDXL / Qwen-Image など"
-                            else "Qwen4 / Gemma 4 / モデル名（author:名 も可）",
-                        )
-                    },
-                    singleLine = true,
-                    shape = RoundedCornerShape(24.dp),
-                    trailingIcon = {
-                        IconButton(onClick = { viewModel.searchHuggingFace() }) {
-                            Icon(Icons.Rounded.Search, contentDescription = "検索")
-                        }
-                    },
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                    keyboardActions = KeyboardActions(onSearch = { viewModel.searchHuggingFace() }),
-                    modifier = Modifier.fillMaxWidth(),
-                )
                 Spacer(Modifier.height(8.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -209,11 +191,23 @@ fun ExploreScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     OutlinedTextField(
-                        value = authorQuery,
-                        onValueChange = { viewModel.updateHfAuthorQuery(it) },
-                        placeholder = { Text("投稿者名 (例: unsloth)") },
+                        value = query,
+                        onValueChange = { viewModel.updateHfQuery(it) },
+                        placeholder = {
+                            Text(
+                                if (exploreMode == ExploreMode.DIFFUSION) strings["explore.search_placeholder_sd"]
+                                else strings["explore.search_placeholder"],
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        },
                         singleLine = true,
-                        shape = RoundedCornerShape(20.dp),
+                        shape = RoundedCornerShape(24.dp),
+                        trailingIcon = {
+                            IconButton(onClick = { viewModel.searchHuggingFace() }) {
+                                Icon(Icons.Rounded.Search, contentDescription = "検索")
+                            }
+                        },
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                         keyboardActions = KeyboardActions(onSearch = { viewModel.searchHuggingFace() }),
                         modifier = Modifier.weight(1f),
@@ -529,6 +523,9 @@ fun ExploreScreen(
                                     viewModel.notify("画像生成モデルを選択しました: ${sd.name}")
                                 }) {
                                     Text(if (isSelected) "選択中" else "選択")
+                                }
+                                IconButton(onClick = { editingSdModel = sd }) {
+                                    Icon(Icons.Rounded.Tune, contentDescription = "設定", tint = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
                                 IconButton(onClick = { viewModel.deleteSdModel(sd) }) {
                                     Icon(Icons.Rounded.DeleteOutline, contentDescription = "削除", tint = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -901,6 +898,16 @@ fun ExploreScreen(
                 }
             }
         }
+    }
+
+    editingSdModel?.let { targetSd ->
+        DiffusionModelOptionsSheet(
+            model = targetSd,
+            initial = settings.sdModelOverrides[targetSd.primaryPath]
+                ?: io.github.tokumeiesu.expressllama.core.runtime.SdModelOverrides(),
+            onSave = { ov -> viewModel.saveSdModelOverrides(targetSd.primaryPath, ov) },
+            onDismiss = { editingSdModel = null },
+        )
     }
 }
 

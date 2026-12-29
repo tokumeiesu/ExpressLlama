@@ -64,11 +64,15 @@ import io.github.tokumeiesu.expressllama.core.runtime.InstalledWhisperEngine
 import io.github.tokumeiesu.expressllama.core.runtime.LinuxRuntimeStatus
 import io.github.tokumeiesu.expressllama.core.runtime.WhisperModelInfo
 import io.github.tokumeiesu.expressllama.core.updater.AvailableUpdate
+import io.github.tokumeiesu.expressllama.data.AppColorTheme
 import io.github.tokumeiesu.expressllama.data.AppSettings
+import io.github.tokumeiesu.expressllama.data.AppThemeMode
 import io.github.tokumeiesu.expressllama.data.LinuxInputMode
 import io.github.tokumeiesu.expressllama.data.SystemMetrics
 import io.github.tokumeiesu.expressllama.ui.MainViewModel
 import io.github.tokumeiesu.expressllama.ui.formatBytes
+import io.github.tokumeiesu.expressllama.ui.i18n.LocalStrings
+import io.github.tokumeiesu.expressllama.ui.i18n.LocalizedStrings
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -89,6 +93,10 @@ fun SettingsScreen(
     viewModel: MainViewModel,
 ) {
     val ctx = LocalContext.current
+    val strings = LocalStrings.current
+    val availableLanguages = remember(ctx) { LocalizedStrings.availableLanguages(ctx) }
+    var showAndroidControlSetup by remember { mutableStateOf(false) }
+    val activeModelLazyBytes = models.firstOrNull { it.id == settings.activeModelId }?.lazyDiskBytes ?: 0L
     @Suppress("DEPRECATION")
     val clipboard = LocalClipboardManager.current
     var modelsDirInput by remember(settings.modelsDir) { mutableStateOf(settings.modelsDir) }
@@ -108,14 +116,14 @@ fun SettingsScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         item {
-            Text("設定", style = MaterialTheme.typography.headlineSmall)
+            Text(strings["settings.title"], style = MaterialTheme.typography.headlineSmall)
         }
 
         // Live GPU / CPU / RAM / Temperature Monitor Card
         item {
             ElevatedCard(shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("リアルタイムリソースモニター", style = MaterialTheme.typography.titleMedium)
+                    Text(strings["settings.monitor"], style = MaterialTheme.typography.titleMedium)
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                         Text("RAM", style = MaterialTheme.typography.labelLarge)
                         Text(
@@ -126,6 +134,19 @@ fun SettingsScreen(
                         )
                     }
                     LinearProgressIndicator(progress = { systemMetrics.ramPercent / 100f }, modifier = Modifier.fillMaxWidth())
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text(strings["settings.ram_resident"], style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(formatBytes(systemMetrics.processRssBytes), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                    }
+                    val spilledBytes = systemMetrics.processSwapBytes + activeModelLazyBytes
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text(strings["settings.ram_overflow"], style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(
+                            "${formatBytes(spilledBytes)} (UFS ${formatBytes(activeModelLazyBytes)} / Swap ${formatBytes(systemMetrics.processSwapBytes)})",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (spilledBytes > 0L) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                         Text("CPU" + if (systemMetrics.cpuSource.isNotBlank()) " (${systemMetrics.cpuSource})" else "", style = MaterialTheme.typography.labelLarge)
                         Text(systemMetrics.cpuPercent?.let { "$it%" } ?: "取得不可", style = MaterialTheme.typography.labelMedium)
@@ -711,11 +732,83 @@ fun SettingsScreen(
             }
         }
 
-        // Hugging Face token & appearance
+        // ARTEMIS + Shizuku / Wireless Debugging Android Control Setup Card
+        item {
+            ElevatedCard(shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(strings["settings.android_control"], style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        "ワイヤレスデバッグ（ADB）・Shizuku・Root のいずれかを使って AI エージェントが画面取得・タップ・入力・アプリ起動を行えるようにします。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Button(
+                        onClick = { showAndroidControlSetup = true },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                    ) {
+                        Text(strings["settings.android_control_open"])
+                    }
+                }
+            }
+        }
+
+        // Hugging Face token, color theme, display mode & modular language selector
         item {
             ElevatedCard(shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("Hugging Face / 外観", style = MaterialTheme.typography.titleMedium)
+                    Text(strings["settings.appearance"], style = MaterialTheme.typography.titleMedium)
+                    Text(strings["settings.color_theme"], style = MaterialTheme.typography.labelLarge)
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        AppColorTheme.entries.forEach { ct ->
+                            FilterChip(
+                                selected = settings.colorTheme == ct,
+                                onClick = {
+                                    viewModel.updateSettings {
+                                        it.copy(
+                                            colorTheme = ct,
+                                            dynamicColor = (ct == AppColorTheme.DYNAMIC),
+                                        )
+                                    }
+                                },
+                                label = { Text(ct.label) },
+                            )
+                        }
+                    }
+                    Text(strings["settings.theme_mode"], style = MaterialTheme.typography.labelLarge)
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        AppThemeMode.entries.forEach { mode ->
+                            FilterChip(
+                                selected = settings.themeMode == mode,
+                                onClick = { viewModel.updateSettings { it.copy(themeMode = mode) } },
+                                label = { Text(mode.label) },
+                            )
+                        }
+                    }
+                    Text(strings["settings.language"], style = MaterialTheme.typography.labelLarge)
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        FilterChip(
+                            selected = settings.appLanguage == "auto",
+                            onClick = { viewModel.updateSettings { it.copy(appLanguage = "auto") } },
+                            label = { Text(strings["settings.language_auto"]) },
+                        )
+                        availableLanguages.forEach { opt ->
+                            FilterChip(
+                                selected = settings.appLanguage == opt.code,
+                                onClick = { viewModel.updateSettings { it.copy(appLanguage = opt.code) } },
+                                label = { Text(opt.displayName) },
+                            )
+                        }
+                    }
                     OutlinedTextField(
                         value = hfTokenInput,
                         onValueChange = { hfTokenInput = it },
@@ -727,13 +820,6 @@ fun SettingsScreen(
                         Text("トークンを保存")
                     }
                     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                        Text("Dynamic Color（壁紙色追従）", modifier = Modifier.weight(1f))
-                        Switch(
-                            checked = settings.dynamicColor,
-                            onCheckedChange = { checked -> viewModel.updateSettings { it.copy(dynamicColor = checked) } },
-                        )
-                    }
-                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                         Text("バックグラウンドで更新を定期通知", modifier = Modifier.weight(1f))
                         Switch(
                             checked = settings.autoCheckUpdates,
@@ -743,6 +829,14 @@ fun SettingsScreen(
                 }
             }
         }
+    }
+
+    if (showAndroidControlSetup) {
+        AndroidControlSetupSheet(
+            adbTarget = settings.adbTarget,
+            onSaveAdbTarget = { target -> viewModel.updateSettings { it.copy(adbTarget = target) } },
+            onDismiss = { showAndroidControlSetup = false },
+        )
     }
 }
 

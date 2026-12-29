@@ -243,9 +243,61 @@ object AgentToolRegistry {
             "LLMを一時スリープ/停止してRAMを解放し、stable-diffusion.cppで画像を生成・会話へ埋め込んだ後にLLMを再ロードして会話を再開します。",
             """{"type":"object","properties":{"prompt":{"type":"string","description":"英語推奨の詳細な画像生成プロンプト"},"negative_prompt":{"type":"string","default":""},"width":{"type":"integer","default":512},"height":{"type":"integer","default":512},"steps":{"type":"integer","default":0,"description":"0でモデル最適値を自動選択"},"cfg_scale":{"type":"number","default":0,"description":"0でモデル最適値を自動選択"},"seed":{"type":"integer","default":-1}},"required":["prompt"]}""",
         ),
+
+        // --- ARTEMIS / Shizuku / Standalone Wireless ADB Android Control (10) ---
+        tool(
+            "android_device_state", "Android状態・権限確認", ToolCategory.SYSTEM, ToolRisk.READ_ONLY,
+            "現在の画面フォーカス・解像度・バッテリーと、Android操作権限（Root / Shizuku / Wireless Debugging ADB）を確認します。",
+            """{"type":"object","properties":{}}""",
+        ),
+        tool(
+            "android_ui_dump", "画面UIツリー取得", ToolCategory.SYSTEM, ToolRisk.READ_ONLY,
+            "uiautomator dump で現在表示中のUI階層XML（テキスト・座標）を取得します。",
+            """{"type":"object","properties":{}}""",
+        ),
+        tool(
+            "android_tap", "画面タップ", ToolCategory.COMMAND, ToolRisk.HIGH,
+            "指定した画面座標 (x, y) をタップします。",
+            """{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"}},"required":["x","y"]}""",
+        ),
+        tool(
+            "android_swipe", "画面スワイプ", ToolCategory.COMMAND, ToolRisk.HIGH,
+            "座標 (x1, y1) から (x2, y2) へスワイプします。",
+            """{"type":"object","properties":{"x1":{"type":"integer"},"y1":{"type":"integer"},"x2":{"type":"integer"},"y2":{"type":"integer"},"duration_ms":{"type":"integer","default":300}},"required":["x1","y1","x2","y2"]}""",
+        ),
+        tool(
+            "android_type", "テキスト入力", ToolCategory.COMMAND, ToolRisk.HIGH,
+            "現在フォーカス中の入力欄へテキストを入力します。",
+            """{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}""",
+        ),
+        tool(
+            "android_keyevent", "キー送信", ToolCategory.COMMAND, ToolRisk.HIGH,
+            "KEYCODE_HOME / KEYCODE_BACK / KEYCODE_ENTER などのキーイベントを送信します。",
+            """{"type":"object","properties":{"code":{"type":"string"}},"required":["code"]}""",
+        ),
+        tool(
+            "android_screenshot", "スクリーンショット", ToolCategory.SYSTEM, ToolRisk.SAFE_WRITE,
+            "現在のAndroid画面をPNGとして保存します。",
+            """{"type":"object","properties":{"path":{"type":"string","default":"/storage/emulated/0/Download/ExpressLlama/screen.png"}}}""",
+        ),
+        tool(
+            "android_launch_app", "アプリ起動", ToolCategory.COMMAND, ToolRisk.SAFE_WRITE,
+            "パッケージ名を指定してAndroidアプリを起動します。",
+            """{"type":"object","properties":{"package":{"type":"string"}},"required":["package"]}""",
+        ),
+        tool(
+            "android_list_apps", "アプリ一覧", ToolCategory.SYSTEM, ToolRisk.READ_ONLY,
+            "端末にインストールされたアプリパッケージ一覧を取得します。",
+            """{"type":"object","properties":{"filter":{"type":"string","default":""}}}""",
+        ),
+        tool(
+            "android_adb_shell", "Android ADBシェル", ToolCategory.COMMAND, ToolRisk.HIGH,
+            "Root / Shizuku / ワイヤレスデバッグ ADB 経由で任意の Android シェルコマンドを実行します。",
+            """{"type":"object","properties":{"command":{"type":"string"},"timeout_seconds":{"type":"integer","default":25}},"required":["command"]}""",
+        ),
     )
 
-    // Note: 4 + 10 + 6 + 4 + 5 + 3 + 2 + 3 + 1 + 4 + 1 = 43 real tools (badge shows live enabled count!).
+    // Note: 4 + 10 + 6 + 4 + 5 + 3 + 2 + 3 + 1 + 4 + 1 + 10 = 53 real tools (badge shows live enabled count!).
     fun byId(id: String): AgentToolDefinition? = ALL_TOOLS.firstOrNull { it.id == id }
 
     fun enabledTools(
@@ -308,9 +360,13 @@ object AgentToolRegistry {
                 "端末", "スペック", "cpu", "gpu", "ram", "メモリ残量", "空き容量", "ストレージ", "バッテリー", "電池",
                 "温度", "ipアドレス", "モデル情報", "エンジン", "トークン", "何時", "何日", "日付", "時刻", "曜日",
                 "今日の日付", "今何時", "date", "time", "system info", "hardware",
+                "adb", "shizuku", "タップ", "スワイプ", "アプリ起動", "スクショ", "スクリーンショット", "画面操作", "android",
             )
         ) {
             categories += ToolCategory.SYSTEM
+            if (matchesAny(q, "adb", "shizuku", "タップ", "スワイプ", "アプリ起動", "画面操作", "キー")) {
+                categories += ToolCategory.COMMAND
+            }
         }
         if (matchesAny(q, "計画", "タスク", "手順", "目標", "ゴール", "plan", "goal", "todo")) {
             categories += ToolCategory.PLANNING

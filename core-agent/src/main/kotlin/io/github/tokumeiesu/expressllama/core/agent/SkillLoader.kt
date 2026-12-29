@@ -54,6 +54,16 @@ object SkillLoader {
             """.trimIndent(),
             source = "builtin",
         ),
+        AgentSkill(
+            name = "android-control",
+            description = "ARTEMIS+Shizuku 相当の単体 ADB / Shizuku / Root 経由で Android 端末画面の取得・タップ・スワイプ・入力・アプリ操作を行う",
+            body = """
+                1. まず `android_device_state` と `android_ui_dump` で現在の画面・フォーカス・権限経路（Root / Shizuku / Wireless Debugging ADB）を確認する。
+                2. 未接続の場合は設定画面の「Android 操作セットアップ」でワイヤレスデバッグまたは Shizuku/Root を有効化するようユーザーに案内する。
+                3. 操作時は `android_tap` / `android_swipe` / `android_type` / `android_keyevent` / `android_launch_app` を使い、重要・破壊的な操作の前には `ask_user` で確認を取る。
+            """.trimIndent(),
+            source = "builtin",
+        ),
     )
 
     fun sanitizeName(raw: String): String =

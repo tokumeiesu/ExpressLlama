@@ -217,6 +217,7 @@ fun ChatScreen(
     var questionText by remember { mutableStateOf("") }
     var showModelPicker by remember { mutableStateOf(false) }
     var showSdModelPicker by remember { mutableStateOf(false) }
+    var editingSdModel by remember { mutableStateOf<SdModelBundle?>(null) }
     var showAttachSheet by remember { mutableStateOf(false) }
     var showErrorSheet by remember { mutableStateOf(false) }
     var showEffortMenu by remember { mutableStateOf(false) }
@@ -328,8 +329,25 @@ fun ChatScreen(
         if (uri != null) viewModel.importSkillFile(uri)
     }
 
-    LaunchedEffect(messages.size, messages.lastOrNull()?.text?.length, messages.lastOrNull()?.reasoning?.length, imeBottomPx > 0) {
-        if (messages.isNotEmpty()) listState.animateScrollToItem(messages.lastIndex)
+    // Sticky-bottom auto-follow: users can freely scroll up/down during streaming;
+    // auto-follow pauses immediately when dragged away and resumes only when scrolled back to bottom.
+    val isPinnedToBottom by remember {
+        androidx.compose.runtime.derivedStateOf {
+            val info = listState.layoutInfo
+            val last = info.visibleItemsInfo.lastOrNull() ?: return@derivedStateOf true
+            last.index >= info.totalItemsCount - 1 &&
+                last.offset + last.size <= info.viewportEndOffset + 120
+        }
+    }
+    LaunchedEffect(
+        messages.size,
+        messages.lastOrNull()?.text?.length,
+        messages.lastOrNull()?.reasoning?.length,
+        imeBottomPx > 0,
+    ) {
+        if (messages.isNotEmpty() && isPinnedToBottom && !listState.isScrollInProgress) {
+            listState.scrollToItem(messages.lastIndex, scrollOffset = Int.MAX_VALUE)
+        }
     }
 
     val enabledToolCount = remember(settings.disabledToolIds, settings.webSearchEnabled, settings.agentPermissionMode) {
@@ -1061,7 +1079,18 @@ fun ChatScreen(
             metrics = systemMetrics,
             telemetry = telemetry,
             liveTokensPerSecond = liveTokensPerSecond,
+            activeModelLazyBytes = activeModel?.lazyDiskBytes ?: 0L,
             onDismiss = { showMonitorSheet = false },
+        )
+    }
+
+    editingSdModel?.let { targetSd ->
+        DiffusionModelOptionsSheet(
+            model = targetSd,
+            initial = settings.sdModelOverrides[targetSd.primaryPath]
+                ?: io.github.tokumeiesu.expressllama.core.runtime.SdModelOverrides(),
+            onSave = { ov -> viewModel.saveSdModelOverrides(targetSd.primaryPath, ov) },
+            onDismiss = { editingSdModel = null },
         )
     }
 
@@ -1135,6 +1164,9 @@ fun ChatScreen(
                                     )
                                 }
                                 if (selected) Icon(Icons.Rounded.Check, null, tint = MaterialTheme.colorScheme.primary)
+                                IconButton(onClick = { editingSdModel = m }) {
+                                    Icon(Icons.Rounded.Tune, contentDescription = "設定", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
                                 IconButton(onClick = { viewModel.deleteSdModel(m) }) {
                                     Icon(Icons.Rounded.DeleteOutline, contentDescription = "削除", tint = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
