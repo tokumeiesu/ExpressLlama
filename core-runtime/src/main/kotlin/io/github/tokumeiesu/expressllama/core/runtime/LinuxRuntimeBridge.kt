@@ -119,7 +119,7 @@ class LinuxRuntimeBridge(private val context: Context) {
     fun stageDroidDeckOverlay(force: Boolean = false) {
         val root = rootfsDir()
         if (!root.isDirectory) return
-        val stamp = File(root, ".expressllama-overlay-v12")
+        val stamp = File(root, ".expressllama-overlay-v13")
         if (!force && stamp.isFile &&
             File(root, "usr/local/bin/droiddeck-session").isFile &&
             File(root, "usr/local/bin/droiddeck-desktop").isFile
@@ -497,15 +497,20 @@ class LinuxRuntimeBridge(private val context: Context) {
     }
 
     /** Matches DroidDeck `LinuxRuntime.writeAccounts()` so root & Android storage groups match uid. */
-    private fun writeAccounts() {
+    private fun writeAccounts(fakeRoot: Boolean) {
         runCatching {
             val root = rootfsDir()
             val uid = android.os.Process.myUid()
             val passwd = File(root, "etc/passwd")
             passwd.parentFile?.mkdirs()
             val pLines = buildList {
-                add("root:x:$uid:$uid:root:/root:/bin/bash")
-                add("root:x:0:0:root:/root:/bin/bash")
+                if (fakeRoot) {
+                    add("root:x:0:0:root:/root:/bin/bash")
+                    add("root:x:$uid:$uid:root:/root:/bin/bash")
+                } else {
+                    add("root:x:$uid:$uid:root:/root:/bin/bash")
+                    add("root:x:0:0:root:/root:/bin/bash")
+                }
                 if (passwd.isFile) {
                     passwd.readLines().forEach { line ->
                         val f = line.split(':')
@@ -517,8 +522,13 @@ class LinuxRuntimeBridge(private val context: Context) {
 
             val group = File(root, "etc/group")
             val gLines = buildList {
-                add("root:x:$uid:")
-                add("root:x:0:")
+                if (fakeRoot) {
+                    add("root:x:0:")
+                    add("root:x:$uid:")
+                } else {
+                    add("root:x:$uid:")
+                    add("root:x:0:")
+                }
                 val seen = mutableSetOf<String>()
                 if (group.isFile) {
                     group.readLines().forEach { line ->
@@ -548,7 +558,11 @@ class LinuxRuntimeBridge(private val context: Context) {
         if (!status.prootReady || !status.rootfsInstalled) return null
         stageDroidDeckOverlay()
         enforceHardwareCompositor()
-        writeAccounts()
+        // Revert v0.1.22 regression: switching PRoot to `-i uid:uid` (`fakeRoot = false`) caused
+        // ksmserver/dbus/plasma permission crashes on the PRoot-managed rootfs. Keep `-0 --link2symlink`,
+        // which booted Plasma wallpaper + panel + Firefox cleanly in v0.1.20/v0.1.21.
+        val useFakeRoot = true
+        writeAccounts(fakeRoot = useFakeRoot)
         val root = rootfsDir()
         File(root, "etc/resolv.conf").apply {
             parentFile?.mkdirs()
@@ -560,7 +574,7 @@ class LinuxRuntimeBridge(private val context: Context) {
         val cmd = buildProotCommand(
             guestArgs = resolveDesktopStartCommand(displayDriverId, width, height, linuxVulkanIcdPath),
             cwd = "/root",
-            fakeRoot = false, // Match DroidDeck LinuxRuntime.java: desktop runs as host uid; privileged ops use DroidDeckRootSpawner.
+            fakeRoot = useFakeRoot,
             includeDesktopBinds = true,
         )
         val pb = ProcessBuilder(cmd).apply {
@@ -603,6 +617,12 @@ class LinuxRuntimeBridge(private val context: Context) {
             "droiddeck-login1",
             "droiddeck-pipewire",
             "droiddeck-pad-defaults",
+            "droiddeck-desktop-clipboard",
+            "droiddeck-clipboard",
+            "droiddeck-ime",
+            "droiddeck-text-input",
+            "droiddeck-root",
+            "droiddeck-bwrap",
             "startplasma-wayland",
             "plasma_session",
             "kwin_wayland",

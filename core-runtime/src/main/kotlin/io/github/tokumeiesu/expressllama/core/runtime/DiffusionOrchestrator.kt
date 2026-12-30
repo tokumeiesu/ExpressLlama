@@ -414,6 +414,7 @@ object SdParameterSelector {
         overrides: SdModelOverrides = SdModelOverrides(),
         safeFallback: Boolean = false,
         useOpenClBinary: Boolean = false,
+        memorySaver: Boolean = false,
     ): List<String> = buildList {
         val effModel = applyCompanionOverrides(model, overrides)
         if (effModel.isStandaloneDiffusion) {
@@ -452,7 +453,7 @@ object SdParameterSelector {
         }
         // Faithful copy of sdcpp-on-android-main SDActivity.java:490 & GpuCheckListener:
         // OpenCL runs clean without --vae-tiling, --mmap, --offload-to-cpu, or forced FlashAttn
-        // unless the user explicitly enabled them in per-model overrides.
+        // unless memorySaver is engaged (tight RAM / retry after OOM) or explicitly overridden.
         val wantFa = when {
             safeFallback -> false
             overrides.flashAttn != null -> overrides.flashAttn
@@ -480,19 +481,19 @@ object SdParameterSelector {
             if (capabilities.supportsVaeConvDirect) add("--vae-conv-direct")
         }
         val wantVaeTiling = when {
-            safeFallback -> true
+            safeFallback || memorySaver -> true
             overrides.vaeTiling != null -> overrides.vaeTiling
             useOpenClBinary -> false
             else -> lowRam
         }
         val wantMmap = when {
-            safeFallback -> true
+            safeFallback || memorySaver -> true
             overrides.mmap != null -> overrides.mmap
             useOpenClBinary -> false
             else -> lowRam
         }
         val wantOffload = when {
-            safeFallback -> true
+            safeFallback || memorySaver -> true
             overrides.offloadToCpu != null -> overrides.offloadToCpu
             useOpenClBinary -> false
             else -> lowRam
@@ -500,6 +501,10 @@ object SdParameterSelector {
         if (wantVaeTiling && effModel.taesdPath == null && (!capabilities.isProbed || capabilities.supportsVaeTiling)) add("--vae-tiling")
         if (wantMmap && capabilities.supportsMmap) add("--mmap")
         if (wantOffload && capabilities.supportsOffloadToCpu) add("--offload-to-cpu")
+        if (memorySaver || safeFallback) {
+            if (capabilities.supportsClipOnCpu) add("--clip-on-cpu")
+            if (capabilities.supportsVaeOnCpu && effModel.taesdPath == null) add("--vae-on-cpu")
+        }
         if (capabilities.supportsFlag("-v")) add("-v")
         add("-o"); add(outputPath)
     }
@@ -598,12 +603,7 @@ object SdParameterSelector {
             l.contains("failed to load") ||
             l.contains("invalid argument") ||
             l.contains("unknown argument") ||
-            l.contains("missing") ||
-            l.contains("exit=137") ||
-            l.contains("exit=134") ||
-            l.contains("exit=132") ||
-            l.contains("停止したため中断") ||
-            l.contains("タイムアウト")
+            l.contains("missing")
     }
 
     internal fun buildErrorSummary(exitCode: Int, args: List<String>, logLines: Collection<String>): String {
@@ -698,8 +698,8 @@ class DiffusionRunner {
                 modelName = model.name,
             )
         }
-        // Live free-RAM guard: prevent Android LMK from killing the entire app & overheating the SoC
-        // when trying to load a large DiT + text encoder bundle alongside other resident memory.
+        // NEVER abort on availableRamBytes! Calculate bundle size only to decide whether to
+        // start directly with adaptive memory-saving offload flags while keeping OpenCL active.
         val effBundle = SdParameterSelector.applyCompanionOverrides(model, overrides)
         val totalModelBytes = listOfNotNull(
             effBundle.primaryPath,
@@ -708,27 +708,22 @@ class DiffusionRunner {
             effBundle.clipLPath,
             effBundle.t5xxlPath,
         ).distinct().sumOf { p -> runCatching { File(p).length() }.getOrDefault(0L) }
-        if (availableRamBytes > 0L && totalModelBytes > (availableRamBytes * 0.90).toLong()) {
-            val needMb = totalModelBytes / (1024L * 1024L)
-            val freeMb = availableRamBytes / (1024L * 1024L)
-            return@withContext SdGenerationResult(
-                ok = false,
-                error = "空き RAM 不足のため発熱・クラッシュ防止で中断しました（モデル合計: 約 ${needMb} MB / 空き: 約 ${freeMb} MB）。Linux を OFF にするか、より軽量なモデル・TAESD を使用してください。",
-                durationMs = System.currentTimeMillis() - startMs,
-                modelName = model.name,
-            )
-        }
+        val tightRam = availableRamBytes > 0L && totalModelBytes > (availableRamBytes * 0.85).toLong()
         outputDir.mkdirs()
         val outFile = File(outputDir, "sd-${UUID.randomUUID().toString().take(8)}.png")
         val mergedParams = SdParameterSelector.applyOverrides(rawParams, overrides)
         val resolved = SdParameterSelector.resolve(mergedParams, model, hardware)
-        val lowRam = hardware.totalRamBytes < 13L * 1024 * 1024 * 1024 || model.sizeBytes > 3L * 1024 * 1024 * 1024
+        val lowRam = tightRam || hardware.totalRamBytes < 13L * 1024 * 1024 * 1024 || model.sizeBytes > 3L * 1024 * 1024 * 1024
         val preferOpenCl = !overrides.forceCpu && hasOpenCl && hardware.isSnapdragon
         val threads = if (preferOpenCl) 4 else if (hardware.isSnapdragon8Elite) 6 else (hardware.cpuCores - 2).coerceIn(2, 6)
 
         if (preferOpenCl) {
-            onProgress("Adreno OpenCL 高速モードで生成中…")
+            onProgress(
+                if (tightRam) "Adreno OpenCL 省メモリ最適化モード (mmap/offload) で生成中…"
+                else "Adreno OpenCL 高速モードで生成中…",
+            )
         }
+        val activeJob = kotlin.coroutines.coroutineContext[kotlinx.coroutines.Job]
         val firstAttempt = runSingleAttempt(
             engine = engine,
             model = model,
@@ -741,12 +736,15 @@ class DiffusionRunner {
             overrides = overrides,
             safeFallback = overrides.forceCpu,
             useOpenClBinary = preferOpenCl,
+            memorySaver = tightRam,
             openClCacheDir = openClCacheDir,
             startMs = startMs,
-            stallTimeoutSeconds = if (preferOpenCl) 90L else 90L,
+            timeoutMinutes = 15L,
+            stallTimeoutSeconds = 600L,
+            isCancelled = { activeJob?.isActive == false },
             onProgress = onProgress,
         )
-        if (firstAttempt.ok || overrides.forceCpu) {
+        if (firstAttempt.ok || overrides.forceCpu || activeJob?.isActive == false) {
             return@withContext firstAttempt
         }
 
@@ -760,9 +758,39 @@ class DiffusionRunner {
             return@withContext firstAttempt.copy(error = firstAttempt.error.orEmpty() + encoderNote)
         }
 
-        // Retry 2: GPU/Vulkan compatibility mode (disable FlashAttn + disable coopmat) before CPU.
+        // Retry 1b: OpenCL with aggressive memory-saver flags (mmap + offload-to-cpu + clip/vae-on-cpu + vae-tiling).
+        if (preferOpenCl && !tightRam) {
+            onProgress("OpenCL 省メモリモード (--mmap / --offload-to-cpu / --vae-tiling) で再試行中…")
+            runCatching { outFile.delete() }
+            val oclSaverAttempt = runSingleAttempt(
+                engine = engine,
+                model = model,
+                resolved = resolved,
+                outFile = outFile,
+                threads = threads,
+                lowRam = true,
+                hardware = hardware,
+                capabilities = capabilities,
+                overrides = overrides,
+                safeFallback = false,
+                useOpenClBinary = true,
+                memorySaver = true,
+                openClCacheDir = openClCacheDir,
+                startMs = startMs,
+                timeoutMinutes = 15L,
+                stallTimeoutSeconds = 600L,
+                isCancelled = { activeJob?.isActive == false },
+                onProgress = onProgress,
+            )
+            if (oclSaverAttempt.ok || activeJob?.isActive == false) return@withContext oclSaverAttempt
+            if (SdParameterSelector.isNonRetryableOnCpu(oclSaverAttempt.error)) {
+                return@withContext oclSaverAttempt
+            }
+        }
+
+        // Retry 2: GPU/Vulkan compatibility mode (disable FlashAttn + disable coopmat + memorySaver) before CPU.
         if (engine.cliBinary.isFile && capabilities.supportsVulkanBackend) {
-            onProgress("Vulkan 互換モード (coopmat 無効 / FlashAttn 無効) で再試行中…")
+            onProgress("Vulkan 互換モード (coopmat 無効 / FlashAttn 無効 / 省メモリ) で再試行中…")
             runCatching { outFile.delete() }
             val vkCompatAttempt = runSingleAttempt(
                 engine = engine,
@@ -776,20 +804,22 @@ class DiffusionRunner {
                 overrides = overrides.copy(flashAttn = false),
                 safeFallback = false,
                 useOpenClBinary = false,
+                memorySaver = true,
                 openClCacheDir = openClCacheDir,
                 startMs = startMs,
-                timeoutMinutes = 5L,
-                stallTimeoutSeconds = 90L,
+                timeoutMinutes = 15L,
+                stallTimeoutSeconds = 600L,
+                isCancelled = { activeJob?.isActive == false },
                 onProgress = onProgress,
             )
-            if (vkCompatAttempt.ok) return@withContext vkCompatAttempt
+            if (vkCompatAttempt.ok || activeJob?.isActive == false) return@withContext vkCompatAttempt
             if (SdParameterSelector.isNonRetryableOnCpu(vkCompatAttempt.error)) {
                 return@withContext vkCompatAttempt
             }
         }
 
-        // Retry 3: CPU safe mode with tighter 3-minute cap & 90s stall watchdog so SoC never overheats silently.
-        onProgress("GPU 実行に失敗したため安全モード (CPU/省メモリ・最大3分) で再試行中…")
+        // Retry 3: CPU safe mode (never drops out early; up to 20 min).
+        onProgress("GPU 実行に失敗したため安全モード (CPU/省メモリ・最大20分) で再試行中…")
         runCatching { outFile.delete() }
         val fallbackAttempt = runSingleAttempt(
             engine = engine,
@@ -803,10 +833,12 @@ class DiffusionRunner {
             overrides = overrides,
             safeFallback = true,
             useOpenClBinary = false,
+            memorySaver = true,
             openClCacheDir = openClCacheDir,
             startMs = startMs,
-            timeoutMinutes = 3L,
-            stallTimeoutSeconds = 120L,
+            timeoutMinutes = 20L,
+            stallTimeoutSeconds = 600L,
+            isCancelled = { activeJob?.isActive == false },
             onProgress = onProgress,
         )
         if (fallbackAttempt.ok) return@withContext fallbackAttempt
@@ -832,10 +864,12 @@ class DiffusionRunner {
         overrides: SdModelOverrides,
         safeFallback: Boolean,
         useOpenClBinary: Boolean = false,
+        memorySaver: Boolean = false,
         openClCacheDir: String? = null,
         startMs: Long,
-        timeoutMinutes: Long = 5L,
-        stallTimeoutSeconds: Long = 90L,
+        timeoutMinutes: Long = 15L,
+        stallTimeoutSeconds: Long = 600L,
+        isCancelled: () -> Boolean = { false },
         onProgress: (String) -> Unit,
     ): SdGenerationResult {
         val binary = if (useOpenClBinary && engine.openClCliBinary?.isFile == true) {
@@ -853,6 +887,7 @@ class DiffusionRunner {
             overrides = overrides,
             safeFallback = safeFallback,
             useOpenClBinary = useOpenClBinary,
+            memorySaver = memorySaver,
         )
         val libDirs = if (useOpenClBinary) {
             // Exact match to sdcpp-on-android-main SDActivity.java:530.
@@ -927,8 +962,14 @@ class DiffusionRunner {
             val deadlineMs = System.currentTimeMillis() + TimeUnit.MINUTES.toMillis(timeoutMinutes)
             var stalled = false
             var timedOut = false
+            var cancelled = false
             while (true) {
                 if (proc.waitFor(5, TimeUnit.SECONDS)) break
+                if (isCancelled() || Thread.currentThread().isInterrupted) {
+                    cancelled = true
+                    proc.destroyForcibly()
+                    break
+                }
                 val now = System.currentTimeMillis()
                 if (now - lastActivityMs.get() >= TimeUnit.SECONDS.toMillis(stallTimeoutSeconds)) {
                     stalled = true
@@ -941,12 +982,17 @@ class DiffusionRunner {
                     break
                 }
             }
-            if (stalled || timedOut) {
+            if (cancelled || stalled || timedOut) {
                 reader.join(500)
-                val reason = if (stalled) {
-                    "画像生成が停止したため中断しました（${stallTimeoutSeconds}秒無応答・発熱防止）"
-                } else {
-                    "画像生成がタイムアウトしました (${timeoutMinutes}分)"
+                val reason = when {
+                    cancelled -> "ユーザー操作により画像生成を停止しました"
+                    stalled -> "画像生成が長時間無応答でした（${stallTimeoutSeconds}秒）"
+                    else -> "画像生成がタイムアウトしました (${timeoutMinutes}分)"
+                }
+                runCatching {
+                    outFile.parentFile?.let {
+                        File(it, "sd-last.log.txt").writeText(logTail.joinToString("\n") + "\n== $reason\n")
+                    }
                 }
                 return SdGenerationResult(
                     ok = false,

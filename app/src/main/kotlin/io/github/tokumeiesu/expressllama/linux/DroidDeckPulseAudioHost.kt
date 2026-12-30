@@ -115,15 +115,12 @@ object DroidDeckPulseAudioHost {
             runCatching { Os.chmod(absolutePath, 0b111_111_001) }
         }
         val modulesDir = File(workDir, "modules")
+        val modulesArm64 = File(modulesDir, "arm64")
         val stamp = File(modulesDir, ".bundle")
         val want = "$BUNDLE_STAMP-${bundleChecksum(app)}"
         val have = runCatching { stamp.readText().trim() }.getOrNull()
         val pactl = File(workDir, "pactl")
-        if (!File(modulesDir, "arm64/module-aaudio-sink.so").isFile ||
-            !File(modulesDir, "arm64/module-directaudio-native-sink.so").isFile ||
-            !pactl.isFile ||
-            have != want
-        ) {
+        if (resolveAvailableSinks(modulesArm64).isEmpty() || !pactl.isFile || have != want) {
             Log.i(TAG, "Unpacking pulseaudio.tzst ($want)")
             runCatching { modulesDir.deleteRecursively() }
             if (extractBundle(app, workDir)) {
@@ -134,8 +131,8 @@ object DroidDeckPulseAudioHost {
                 return
             }
         }
+        val availableSinks = resolveAvailableSinks(modulesArm64)
         runCatching { if (pactl.isFile) Os.chmod(pactl.absolutePath, 0b111_111_001) }
-        val modulesArm64 = File(modulesDir, "arm64")
         runCatching {
             modulesArm64.listFiles()?.forEach { f ->
                 if (f.isFile && f.name.endsWith(".so")) {
@@ -156,11 +153,14 @@ object DroidDeckPulseAudioHost {
         }
 
         val initialPerfMode = if (preferStandardPerfMode) "0" else "1"
+        val primarySpec = availableSinks.firstOrNull()
         val paConfig = buildString {
             appendLine("load-module module-native-protocol-unix auth-anonymous=1 auth-cookie-enabled=0 socket=\"${sock.absolutePath}\"")
             appendLine(".nofail")
-            appendLine("load-module module-directaudio-native-sink sink_name=DirectAudio performance_mode=$initialPerfMode adaptive=1 decay=0 limiter=1 watchdog=1 volume=1.0 control_dir=${controlDir.absolutePath}")
-            appendLine("set-default-sink DirectAudio")
+            if (primarySpec != null) {
+                appendLine(buildLoadModuleCommand(primarySpec, initialPerfMode, controlDir))
+                appendLine("set-default-sink ${primarySpec.sinkName}")
+            }
             appendLine("load-module module-suspend-on-idle timeout=5")
             appendLine(".fail")
         }
@@ -191,7 +191,9 @@ object DroidDeckPulseAudioHost {
 
         val logFile = sharedLogDir?.let { File(it.apply { mkdirs() }, "audio.log") }
         runCatching {
-            logFile?.writeText("== PulseAudio starting (perf=$initialPerfMode, dlSearch=$useDlSearchPath) ==\n")
+            logFile?.writeText(
+                "== PulseAudio starting (perf=$initialPerfMode, dlSearch=$useDlSearchPath, sinks=${availableSinks.joinToString { it.moduleName }})\n",
+            )
         }
 
         val proc = pb.start()
@@ -250,8 +252,60 @@ object DroidDeckPulseAudioHost {
             }
         }, "dd-pulse-watch").apply { isDaemon = true; start() }
 
-        ensureSinkAndUnmute(pactl, sock, workDir, ldPath, controlDir, logFile, myGen, proc)
+        ensureSinkAndUnmute(pactl, sock, workDir, modulesArm64, ldPath, controlDir, logFile, myGen, proc)
     }
+
+    private data class SinkSpec(
+        val moduleName: String,
+        val sinkName: String,
+        val argsBuilder: (perfMode: String, controlDir: File) -> List<String>,
+    )
+
+    /**
+     * ExpressLlama's bundled `pulseaudio.tzst` ships `module-aaudio-classic-sink.so` (not
+     * `module-directaudio-native-sink.so` / `module-aaudio-sink.so`, which upstream builds in CI).
+     * Detect whichever Android sink module(s) actually exist so we only pass supported modargs.
+     */
+    private fun resolveAvailableSinks(modulesArm64: File): List<SinkSpec> = buildList {
+        if (File(modulesArm64, "module-directaudio-native-sink.so").isFile) {
+            add(
+                SinkSpec("module-directaudio-native-sink", "DirectAudio") { perf, ctrl ->
+                    listOf(
+                        "sink_name=DirectAudio", "performance_mode=$perf", "adaptive=1",
+                        "decay=0", "limiter=1", "watchdog=1", "volume=1.0",
+                        "control_dir=${ctrl.absolutePath}",
+                    )
+                },
+            )
+        }
+        if (File(modulesArm64, "module-aaudio-sink.so").isFile) {
+            add(
+                SinkSpec("module-aaudio-sink", "AAudioSink") { perf, ctrl ->
+                    listOf(
+                        "sink_name=AAudioSink", "sink_properties=module-suspend-on-idle.timeout=-1",
+                        "performance_mode=$perf", "adaptive=1", "volume=1.0",
+                        "control_dir=${ctrl.absolutePath}",
+                    )
+                },
+            )
+        }
+        if (File(modulesArm64, "module-aaudio-classic-sink.so").isFile) {
+            add(
+                SinkSpec("module-aaudio-classic-sink", "DirectAudio") { perf, _ ->
+                    listOf(
+                        "sink_name=DirectAudio",
+                        "sink_properties=device.description=Android_audio_output",
+                        "performance_mode=$perf",
+                        "adaptive=1",
+                        "volume=1.0",
+                    )
+                },
+            )
+        }
+    }
+
+    private fun buildLoadModuleCommand(spec: SinkSpec, perfMode: String, controlDir: File): String =
+        (listOf("load-module", spec.moduleName) + spec.argsBuilder(perfMode, controlDir)).joinToString(" ")
 
     private fun copyLibsFromNativeDir(app: Context, workDir: File) {
         val nativeDir = File(app.applicationInfo.nativeLibraryDir)
@@ -287,6 +341,7 @@ object DroidDeckPulseAudioHost {
         pactl: File,
         sock: File,
         workDir: File,
+        modulesArm64: File,
         ldPath: String,
         controlDir: File,
         logFile: File?,
@@ -321,56 +376,34 @@ object DroidDeckPulseAudioHost {
             }
             return
         }
+        val candidates = resolveAvailableSinks(modulesArm64)
         var activeSink: String? = when {
             sinks.contains("DirectAudio") -> "DirectAudio"
             sinks.contains("AAudioSink") -> "AAudioSink"
             else -> null
         }
-        if (activeSink == null) {
+        if (activeSink == null && candidates.isNotEmpty()) {
             for (attempt in 1..5) {
                 if (!running || myGen != generation || !proc.isAlive) return
-                runCatching { Thread.sleep(2000L) }
-                if (!running || myGen != generation || !proc.isAlive) return
-                if (attempt == 1 && !preferStandardPerfMode) {
-                    val (ok1, out1) = runPactl(
-                        pactl, sock, workDir, ldPath,
-                        "load-module", "module-directaudio-native-sink",
-                        "sink_name=DirectAudio", "performance_mode=1", "adaptive=1",
-                        "decay=0", "limiter=1", "watchdog=1", "volume=1.0",
-                        "control_dir=${controlDir.absolutePath}",
-                    )
-                    if (ok1) {
-                        activeSink = "DirectAudio"
-                        break
+                for (spec in candidates) {
+                    val modes = if (attempt == 1 && !preferStandardPerfMode) listOf("1", "0") else listOf("0")
+                    for (mode in modes) {
+                        if (!running || myGen != generation || !proc.isAlive) return
+                        runPactl(pactl, sock, workDir, ldPath, "unload-module", spec.moduleName)
+                        val cmdArgs = listOf("load-module", spec.moduleName) + spec.argsBuilder(mode, controlDir)
+                        val (ok, out) = runPactl(pactl, sock, workDir, ldPath, *cmdArgs.toTypedArray())
+                        if (ok) {
+                            activeSink = spec.sinkName
+                            if (mode == "0") preferStandardPerfMode = true
+                            note("loaded ${spec.moduleName} (perf=$mode) as ${spec.sinkName}")
+                            break
+                        }
+                        note("${spec.moduleName}(perf=$mode) attempt=$attempt failed: ${out.trim().take(200)}")
                     }
-                    note("DirectAudio(perf=1) failed: ${out1.trim().take(200)}")
-                    preferStandardPerfMode = true
+                    if (activeSink != null) break
                 }
-                runPactl(pactl, sock, workDir, ldPath, "unload-module", "module-directaudio-native-sink")
-                val (ok0, out0) = runPactl(
-                    pactl, sock, workDir, ldPath,
-                    "load-module", "module-directaudio-native-sink",
-                    "sink_name=DirectAudio", "performance_mode=0", "adaptive=1",
-                    "decay=0", "limiter=1", "watchdog=1", "volume=1.0",
-                    "control_dir=${controlDir.absolutePath}",
-                )
-                if (ok0) {
-                    activeSink = "DirectAudio"
-                    break
-                }
-                note("DirectAudio(perf=0) attempt=$attempt failed: ${out0.trim().take(200)}")
-                val (okA, outA) = runPactl(
-                    pactl, sock, workDir, ldPath,
-                    "load-module", "module-aaudio-sink",
-                    "sink_name=AAudioSink", "sink_properties=module-suspend-on-idle.timeout=-1",
-                    "performance_mode=0", "adaptive=1", "volume=1.0",
-                    "control_dir=${controlDir.absolutePath}",
-                )
-                if (okA) {
-                    activeSink = "AAudioSink"
-                    break
-                }
-                note("AAudioSink attempt=$attempt failed: ${outA.trim().take(200)}")
+                if (activeSink != null) break
+                runCatching { Thread.sleep(1500L) }
             }
         }
         if (activeSink != null) {

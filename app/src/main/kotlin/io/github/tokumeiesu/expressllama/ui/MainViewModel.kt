@@ -2527,32 +2527,76 @@ class MainViewModel @Inject constructor(
         val swapPort = activeRun?.port ?: activeServerPort
         val apiKey = activeRun?.apiKey ?: currentApiKey(settings.value)
         var slotSaved = false
+        var linuxAutoStopped = false
 
         return try {
-            // ① Save KV slot & sleep/unload LLM to free RAM (best-effort so slot errors never abort SD!)
-            if (serverState.value is ServerState.Running) {
-                _agentSwapBanner.value = "画像生成のため LLM スロットを退避・RAM 解放中…"
-                onProgress("LLM KVスロット保存・RAM解放中…")
-                if (wasMobiInfer) {
-                    runCatching { mobiInferClient.unloadAndStop() }
-                    activeEngineIsMobiInfer = false
-                    processManager.stop()
-                } else {
-                    if (engineCapabilities.value.supportsSlotSavePath) {
-                        slotSaved = runCatching { processManager.saveSlot(swapPort, apiKey, 0, "sd-swap.bin") }.getOrDefault(false)
+            // ① Cancel Whisper recording, stop Linux completely, and unload LLM/MobiInfer
+            //    so EVERY byte of RAM & GPU memory is genuinely freed before diffusion.cpp launches.
+            runCatching { whisperRecorder.cancel() }
+
+            val linuxAlive = settings.value.linuxEnabled ||
+                io.github.tokumeiesu.expressllama.ui.screens.DroidDeckDesktopHost.guestProcess?.isAlive == true ||
+                io.github.tokumeiesu.expressllama.ui.screens.DroidDeckDesktopHost.started
+            if (linuxAlive) {
+                linuxAutoStopped = true
+                _agentSwapBanner.value = "画像生成のため Linux を自動 OFF にしてメモリ解放中…"
+                onProgress("Linux デスクトップ・音声・補助プロセスを停止して RAM 解放中…")
+                settingsStore.update { it.copy(linuxEnabled = false) }
+                withContext(Dispatchers.IO) {
+                    runCatching { DroidDeckSessionClipboard.stop() }
+                    runCatching { DroidDeckPulseAudioHost.stop() }
+                    runCatching { DroidDeckDeviceControls.stop() }
+                    runCatching { DroidDeckRootSpawner.stop() }
+                    runCatching { BwrapSpawner.stop() }
+                    io.github.tokumeiesu.expressllama.ui.screens.DroidDeckDesktopHost.stopGuestAndReleaseRam {
+                        linuxBridge.killAllGuestProcesses()
                     }
-                    runCatching { processManager.sleepOrUnloadForMemory(swapPort, apiKey, savedModel?.displayName) }
                 }
             }
 
-            // ② Generate image via stable-diffusion.cpp (faithful sdcpp-on-android OpenCL, Vulkan/CPU fallback)
-            val sdAvailRam = runCatching {
+            // Always stop LLM / MobiInfer process completely (not just router unload/sleep)
+            // so mmap/OpenCL/GPU buffers are released back to Android before sd-cli starts.
+            if (serverState.value is ServerState.Running || activeEngineIsMobiInfer || wasMobiInfer) {
+                _agentSwapBanner.value = "画像生成のため LLM スロットを退避・プロセス停止して RAM 解放中…"
+                onProgress("LLM KVスロット保存・全メモリ解放中…")
+                if (wasMobiInfer || activeEngineIsMobiInfer) {
+                    runCatching { mobiInferClient.unloadAndStop() }
+                    activeEngineIsMobiInfer = false
+                } else if (engineCapabilities.value.supportsSlotSavePath && serverState.value is ServerState.Running) {
+                    slotSaved = runCatching { processManager.saveSlot(swapPort, apiKey, 0, "sd-swap.bin") }.getOrDefault(false)
+                }
+                // NOTE: call processManager.stop() (NOT stopServer() which cancels activeGenerations!)
+                runCatching { processManager.stop() }
+            }
+
+            // Keep app in foreground priority while diffusion.cpp runs so Android LMK does not kill it.
+            EngineForegroundService.start(context, "diffusion.cpp (${effectiveSdModel.name})")
+
+            // Clean stale caches, run GC, and wait briefly for kernel to reclaim freed pages.
+            cleanupCachesBeforeModelLoad()
+            val sdAvailRam = withContext(Dispatchers.IO) {
                 val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
                 val mi = android.app.ActivityManager.MemoryInfo()
-                am?.getMemoryInfo(mi)
-                mi.availMem.takeIf { it > 0L }
-            }.getOrNull() ?: _hardware.value.availableRamBytes
-            _agentSwapBanner.value = "diffusion.cpp (${effectiveSdModel.name}) で画像生成中…"
+                var lastAvail = 0L
+                val startedWait = System.currentTimeMillis()
+                while (System.currentTimeMillis() - startedWait < 3000L) {
+                    System.gc()
+                    am?.getMemoryInfo(mi)
+                    val cur = mi.availMem
+                    if (System.currentTimeMillis() - startedWait >= 600L && kotlin.math.abs(cur - lastAvail) < 64L * 1024L * 1024L) {
+                        lastAvail = cur
+                        break
+                    }
+                    lastAvail = cur
+                    kotlinx.coroutines.delay(250L)
+                }
+                lastAvail.takeIf { it > 0L } ?: _hardware.value.availableRamBytes
+            }
+
+            // ② Generate image via stable-diffusion.cpp (never aborts on availMem; faithful sdcpp-on-android OpenCL)
+            val freeMb = sdAvailRam / (1024L * 1024L)
+            _agentSwapBanner.value = "diffusion.cpp (${effectiveSdModel.name}) で画像生成中… (空き RAM: ${freeMb} MB)"
+            onProgress("RAM 確保完了 (空き ${freeMb} MB) — diffusion.cpp 起動中…")
             diffusionRunner.generate(
                 engine = sdEng,
                 model = effectiveSdModel,
@@ -2581,6 +2625,11 @@ class MainViewModel @Inject constructor(
                 if (reloaded && slotSaved) {
                     runCatching { processManager.restoreSlot(swapPort, apiKey, 0, "sd-swap.bin") }
                 }
+            } else {
+                EngineForegroundService.stop(context)
+            }
+            if (linuxAutoStopped) {
+                _statusMessage.value = "画像生成のため Linux を自動 OFF にしてメモリを確保しました（サイドバーからいつでも再起動できます）"
             }
             _agentSwapBanner.value = null
         }

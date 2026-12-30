@@ -617,19 +617,26 @@ private class DroidDeckImeBridge(
             EditorInfo.IME_FLAG_NO_FULLSCREEN or
             EditorInfo.IME_FLAG_NO_EXTRACT_UI
         return object : BaseInputConnection(this, false) {
+            // Keep composing text local (faithful to DroidDeck KeyboardHost.kt) so Gboard/Japanese
+            // IME commits cleanly via droiddeck-ime's ime-text.sock instead of sending preedit
+            // to the outer Wayland compositor that has no active text-input client.
+            private var composingText = ""
+
             override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
+                composingText = ""
                 if (!text.isNullOrEmpty()) sendTextToGuest(text.toString())
                 return true
             }
 
             override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean {
-                val s = text?.toString().orEmpty()
-                runCatching { WaylandCompositor.textInputPreedit(s, s.length) }
+                composingText = text?.toString().orEmpty()
                 return true
             }
 
             override fun finishComposingText(): Boolean {
-                runCatching { WaylandCompositor.textInputPreedit("", 0) }
+                val pending = composingText
+                composingText = ""
+                if (pending.isNotEmpty()) sendTextToGuest(pending)
                 return true
             }
 
@@ -683,13 +690,19 @@ private class DroidDeckImeBridge(
             imm.restartInput(this)
             val ok = imm.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
             if (!ok) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    runCatching { windowInsetsController?.show(WindowInsets.Type.ime()) }
+                }
                 postDelayed({
                     if (shown) {
                         requestFocus()
                         imm.restartInput(this)
-                        imm.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
+                        val retryOk = imm.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
+                        if (!retryOk && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            runCatching { windowInsetsController?.show(WindowInsets.Type.ime()) }
+                        }
                     }
-                }, 60L)
+                }, 80L)
             }
         }
     }
@@ -698,6 +711,9 @@ private class DroidDeckImeBridge(
         post {
             shown = false
             imm.hideSoftInputFromWindow(windowToken, 0)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                runCatching { windowInsetsController?.hide(WindowInsets.Type.ime()) }
+            }
             isFocusable = false
             isFocusableInTouchMode = false
             clearFocus()
@@ -863,9 +879,10 @@ fun LinuxDesktopScreen(
                             DroidDeckDesktopHost.markFirstFrame()
                         }
                         WaylandCompositor.setTextInputListener { enabled, _, _, _, _, _ ->
-                            val tappedRecently = SystemClock.uptimeMillis() - lastTouchMs < 2500L
-                            val hasHardKeyboard = viewCtx.resources.configuration.hardKeyboardHidden ==
-                                Configuration.HARDKEYBOARDHIDDEN_NO
+                            val tappedRecently = lastTouchMs > 0L && (SystemClock.uptimeMillis() - lastTouchMs < 15_000L)
+                            val cfg = viewCtx.resources.configuration
+                            val hasHardKeyboard = cfg.keyboard == Configuration.KEYBOARD_QWERTY &&
+                                cfg.hardKeyboardHidden == Configuration.HARDKEYBOARDHIDDEN_NO
                             if (enabled && !hasHardKeyboard && (tappedRecently || imeBridge.shown)) {
                                 imeBridge.show()
                             } else if (!enabled && imeBridge.shown) {
@@ -1240,9 +1257,10 @@ fun LinuxDesktopScreen(
             }.getOrNull() ?: return
             mainHandler.post {
                 val b = activeImeBridge ?: return@post
-                val hasHardKeyboard = ctx.resources.configuration.hardKeyboardHidden ==
-                    Configuration.HARDKEYBOARDHIDDEN_NO
-                val tappedRecently = SystemClock.uptimeMillis() - lastTouchMs < 2500L
+                val cfg = ctx.resources.configuration
+                val hasHardKeyboard = cfg.keyboard == Configuration.KEYBOARD_QWERTY &&
+                    cfg.hardKeyboardHidden == Configuration.HARDKEYBOARDHIDDEN_NO
+                val tappedRecently = lastTouchMs > 0L && (SystemClock.uptimeMillis() - lastTouchMs < 15_000L)
                 if (focused && !hasHardKeyboard && (tappedRecently || b.shown)) {
                     b.show()
                 } else if (!focused && b.shown) {

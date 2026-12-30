@@ -159,6 +159,7 @@ input_method=$(kreadconfig6 --file kwinrc --group Wayland --key InputMethod 2>/d
 case $input_method in
   ''|*/droiddeck-ime.desktop|*plasma-keyboard*|*maliit*) kwriteconfig6 --file kwinrc --group Wayland --key InputMethod /usr/local/share/applications/droiddeck-ime.desktop ;;
 esac
+kwriteconfig6 --file kwinrc --group Wayland --key VirtualKeyboardEnabled true 2>/dev/null || true
 # Guard plasma-keyboard against transparent QtQuick software rendering under KWin Zink compositor.
 if [ -x /usr/bin/plasma-keyboard ]; then
   cat > /usr/local/bin/plasma-keyboard <<'PKBD'
@@ -178,6 +179,8 @@ export APPIMAGE_EXTRACT_AND_RUN=1
 # Prevent GIMP 3.2 GEGL OpenCL SIGABRT crash inside PRoot/Adreno while keeping GPU rendering for desktop/Firefox.
 export GEGL_USE_OPENCL=no
 export QT_X11_NO_MITSHM=1
+export NO_AT_BRIDGE=1
+export GSK_RENDERER=cairo
 [ -e /etc/xdg/kiorc ] || printf '[Executable scripts]\nbehaviourOnLaunch=execute\n' >/etc/xdg/kiorc 2>/dev/null
 desktop_dir=$(xdg-user-dir DESKTOP 2>/dev/null); [ -n "$desktop_dir" ] && [ "$desktop_dir" != "$HOME" ] || desktop_dir=$HOME/Desktop
 mkdir -p "$desktop_dir" "$HOME/.config"
@@ -332,6 +335,9 @@ if [ -S /run/dbus/system_bus_socket ]; then
   export DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket
 fi
 echo "== droiddeck-desktop: Plasma on $WAYLAND_DISPLAY"
+if [ -x /usr/local/bin/droiddeck-desktop-clipboard ]; then
+  /usr/local/bin/droiddeck-desktop-clipboard >/dev/null 2>&1 &
+fi
 # Apply default 200% HiDPI scale once per profile (users can still override in System Settings).
 if [ ! -e "$HOME/.config/expressllama-scale-200-done" ]; then
   if command -v kscreen-doctor >/dev/null 2>&1; then

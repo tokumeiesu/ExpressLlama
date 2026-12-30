@@ -210,9 +210,32 @@ class V14DiffusionAndAdbTest {
         assertTrue("--vae-conv-direct" in openClArgs)
         assertTrue("-v" in openClArgs)
         assertFalse("--backend" in openClArgs)
-        assertTrue(SdParameterSelector.isNonRetryableOnCpu("exit=137"))
-        assertTrue(SdParameterSelector.isNonRetryableOnCpu("exit=134"))
+        assertFalse(SdParameterSelector.isNonRetryableOnCpu("exit=137"))
+        assertFalse(SdParameterSelector.isNonRetryableOnCpu("exit=134"))
         assertEquals("step 4/4", SdParameterSelector.stripAnsi("\u001B[2K\u001B[32mstep 4/4\u001B[0m\r"))
+
+        val capsWithOnCpu = DiffusionCapabilities.parseHelpOutput(
+            helpText = "--taesd PATH --auto-fit MODE --clip-on-cpu --vae-on-cpu --vae-tiling --mmap --offload-to-cpu -v",
+            backends = setOf("opencl", "vulkan", "cpu"),
+            hardwareVulkanOk = true,
+            hardwareOpenClOk = true,
+        )
+        val saverArgs = SdParameterSelector.buildCliArgs(
+            model = model.copy(taesdPath = null, vaePath = "/sd/ae.safetensors"),
+            params = resolved,
+            outputPath = "/out.png",
+            threads = 4,
+            lowRam = true,
+            capabilities = capsWithOnCpu,
+            safeFallback = false,
+            useOpenClBinary = true,
+            memorySaver = true,
+        )
+        assertTrue("--offload-to-cpu" in saverArgs)
+        assertTrue("--mmap" in saverArgs)
+        assertTrue("--vae-tiling" in saverArgs)
+        assertTrue("--clip-on-cpu" in saverArgs)
+        assertTrue("--vae-on-cpu" in saverArgs)
     }
 
     @Test
