@@ -165,6 +165,13 @@ class MainActivity : ComponentActivity() {
         viewModel.onActivityResumed()
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            viewModel.onWindowFocusGained()
+        }
+    }
+
     override fun onDestroy() {
         if (isFinishing) {
             viewModel.unloadActiveModel(silent = true)

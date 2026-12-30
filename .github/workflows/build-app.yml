@@ -250,6 +250,9 @@ jobs:
           mkdir -p app/src/main/jniLibs/arm64-v8a app/src/main/assets
           cp -f dist/native-in/embedded-linux-jnilibs/*.so app/src/main/jniLibs/arm64-v8a/
           cp -f dist/native-in/embedded-sd-native/sd-jnilibs/*.so app/src/main/jniLibs/arm64-v8a/
+          # Use the user-provided sdcpp-on-android libsdopenCL.so + libchkopenCL.so + libsd.so directly
+          # instead of shipping a duplicate CI-built libsd_opencl_cli.so alongside it.
+          rm -f app/src/main/jniLibs/arm64-v8a/libsd_opencl_cli.so
           cp -f dist/native-in/embedded-sd-native/sd-assets/sd-engine-meta.json app/src/main/assets/
           cp -f dist/native-in/embedded-whisper-native/whisper-jnilibs/*.so app/src/main/jniLibs/arm64-v8a/
           cp -f dist/native-in/embedded-whisper-native/whisper-assets/whisper-engine-meta.json app/src/main/assets/
@@ -309,7 +312,7 @@ jobs:
             --manifest dist/manifest.json --kind app --apk "dist/${APK_NAME}" \
             --version-name "$VERSION" --version-code "${GITHUB_RUN_NUMBER}" \
             --download-url "$URL" --signer-sha256 "$SIGNER_SHA" --channel stable \
-            --notes "ExpressLlama ${VERSION} (DroidDeck Linux Audio/Store + MobiInfer 内蔵 + stable-diffusion.cpp + whisper.cpp 完全内蔵)"
+            --notes "ExpressLlama ${VERSION} (sdcpp-on-android OpenCL 内蔵 + DroidDeck Flatpak/IME/クリップボード完全実装 + Linux 音声対応)"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "dist/${APK_NAME}" "dist/manifest.json" --clobber
           else

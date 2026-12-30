@@ -88,6 +88,8 @@ data class InstalledSdEngine(
     val cliBinary: File,
     val serverBinary: File?,
     val openClCliBinary: File? = null,
+    val openClProbeBinary: File? = null,
+    val cpuCliBinary: File? = null,
     val isEmbedded: Boolean = true,
 )
 
@@ -165,22 +167,32 @@ object SdEngineLocator {
     fun find(context: Context): InstalledSdEngine? = runCatching {
         val libDir = context.applicationInfo.nativeLibraryDir ?: return@runCatching null
         val cli = File(libDir, "libsd_cli.so")
-        val openClCli = File(libDir, "libsd_opencl_cli.so").takeIf { it.exists() }
-        if (!cli.exists() && openClCli == null) return@runCatching null
-        val primaryCli = cli.takeIf { it.exists() } ?: openClCli!!
+        // Prefer user-provided sdcpp-on-android libsdopenCL.so (built with Adreno OpenCL 3.0 kernels),
+        // falling back to CI-built libsd_opencl_cli.so if absent.
+        val openClCli = File(libDir, "libsdopenCL.so").takeIf { it.exists() }
+            ?: File(libDir, "libsd_opencl_cli.so").takeIf { it.exists() }
+        val openClProbe = File(libDir, "libchkopenCL.so").takeIf { it.exists() }
+        val cpuCli = File(libDir, "libsd.so").takeIf { it.exists() }
+        if (!cli.exists() && openClCli == null && cpuCli == null) return@runCatching null
+        val primaryCli = cli.takeIf { it.exists() } ?: openClCli ?: cpuCli!!
         val server = File(libDir, "libsd_server.so").takeIf { it.exists() }
         var tag = "embedded"
-        var backends = buildSet {
-            if (openClCli != null) add("opencl")
-            add("vulkan")
-            add("cpu")
-        }
+        val metaBackends = mutableSetOf<String>()
         runCatching {
             val raw = context.assets.open("sd-engine-meta.json").bufferedReader().use { it.readText() }
             val obj = json.parseToJsonElement(raw).jsonObject
             obj["versionTag"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }?.let { tag = it }
             obj["backends"]?.jsonArray?.mapNotNull { it.jsonPrimitive.content.trim().lowercase().takeIf(String::isNotEmpty) }
-                ?.toSet()?.takeIf { it.isNotEmpty() }?.let { backends = it }
+                ?.forEach { metaBackends += it }
+        }
+        val backends = buildSet {
+            addAll(metaBackends)
+            if (openClCli != null) add("opencl")
+            if (cli.exists() && "vulkan" !in metaBackends) add("vulkan")
+            add("cpu")
+        }
+        if (openClCli?.name == "libsdopenCL.so" && !tag.contains("sdcpp")) {
+            tag = "sdcpp-opencl ($tag)"
         }
         InstalledSdEngine(
             packageName = context.packageName,
@@ -190,6 +202,8 @@ object SdEngineLocator {
             cliBinary = primaryCli,
             serverBinary = server,
             openClCliBinary = openClCli,
+            openClProbeBinary = openClProbe,
+            cpuCliBinary = cpuCli,
             isEmbedded = true,
         )
     }.getOrNull()
@@ -624,13 +638,35 @@ object SdParameterSelector {
 }
 
 class DiffusionRunner {
+    /** Exact port of `sdcpp-on-android-main`'s `SDActivity.checkOpenCLdriver()` using `libchkopenCL.so`. */
+    private fun checkOpenClDriver(engine: InstalledSdEngine, hardware: HardwareProfile): Boolean {
+        val probe = engine.openClProbeBinary
+        if (probe != null && probe.isFile) {
+            val passed = runCatching {
+                val pb = ProcessBuilder(listOf(probe.absolutePath)).apply {
+                    redirectErrorStream(true)
+                    environment()["LD_LIBRARY_PATH"] = "/vendor/lib64"
+                }
+                val proc = pb.start()
+                if (!proc.waitFor(5, TimeUnit.SECONDS)) {
+                    proc.destroyForcibly()
+                    false
+                } else {
+                    proc.exitValue() == 0
+                }
+            }.getOrDefault(false)
+            if (passed) return true
+        }
+        return hardware.openClProbeOk || File("/vendor/lib64/libOpenCL.so").isFile
+    }
+
     suspend fun probeCapabilities(
         engine: InstalledSdEngine,
         hardware: HardwareProfile,
     ): DiffusionCapabilities = withContext(Dispatchers.IO) {
         val openClReady = ("opencl" in engine.backends) &&
             engine.openClCliBinary != null &&
-            (hardware.openClProbeOk || File("/vendor/lib64/libOpenCL.so").isFile)
+            checkOpenClDriver(engine, hardware)
         runCatching {
             val probeBin = engine.openClCliBinary?.takeIf { openClReady } ?: engine.cliBinary
             val pb = ProcessBuilder(listOf(probeBin.absolutePath, "--help")).apply {
@@ -680,12 +716,11 @@ class DiffusionRunner {
         onProgress: (String) -> Unit = {},
     ): SdGenerationResult = withContext(Dispatchers.IO) {
         val startMs = System.currentTimeMillis()
-        val hasOpenCl = engine.openClCliBinary?.isFile == true &&
-            (hardware.openClProbeOk || File("/vendor/lib64/libOpenCL.so").isFile)
-        if (!engine.cliBinary.isFile && !hasOpenCl) {
+        val hasOpenCl = engine.openClCliBinary?.isFile == true && checkOpenClDriver(engine, hardware)
+        if (!engine.cliBinary.isFile && !hasOpenCl && engine.cpuCliBinary?.isFile != true) {
             return@withContext SdGenerationResult(
                 ok = false,
-                error = "libsd_cli.so / libsd_opencl_cli.so が見つかりません: ${engine.cliBinary.absolutePath}",
+                error = "libsdopenCL.so / libsd_cli.so / libsd.so が見つかりません: ${engine.cliBinary.absolutePath}",
                 durationMs = System.currentTimeMillis() - startMs,
                 modelName = model.name,
             )
@@ -872,10 +907,10 @@ class DiffusionRunner {
         isCancelled: () -> Boolean = { false },
         onProgress: (String) -> Unit,
     ): SdGenerationResult {
-        val binary = if (useOpenClBinary && engine.openClCliBinary?.isFile == true) {
-            engine.openClCliBinary
-        } else {
-            engine.cliBinary
+        val binary = when {
+            useOpenClBinary && engine.openClCliBinary?.isFile == true -> engine.openClCliBinary
+            safeFallback && !model.isStandaloneDiffusion && engine.cpuCliBinary?.isFile == true -> engine.cpuCliBinary
+            else -> engine.cliBinary
         }
         val args = SdParameterSelector.buildCliArgs(
             model = model,
@@ -908,9 +943,10 @@ class DiffusionRunner {
                 // Clear GGML_VK_VISIBLE_DEVICES (never "-1", which ggml-vulkan parses as UINT64_MAX!).
                 environment()["GGML_VK_VISIBLE_DEVICES"] = ""
             } else if (useOpenClBinary) {
-                // Exact match to sdcpp-on-android-main sdIOThread.java:32 (no forced large-buffer flag).
+                // Exact match to sdcpp-on-android-main sdIOThread.java + enable Adreno-optimized kernels.
                 val cachePath = openClCacheDir?.takeIf { it.isNotBlank() }?.also { File(it).mkdirs() }
                 if (cachePath != null) environment()["GGML_OPENCL_KERNEL_CACHE_DIR"] = cachePath
+                environment()["GGML_OPENCL_USE_ADRENO_KERNELS"] = "1"
             } else {
                 if (capabilities.supportsVulkanBackend) {
                     environment()["GGML_VK_VISIBLE_DEVICES"] = "0"

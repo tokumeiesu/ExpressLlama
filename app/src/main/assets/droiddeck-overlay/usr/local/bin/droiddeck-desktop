@@ -1,5 +1,7 @@
 #!/bin/bash
 set -u
+# Android reserves SIGRTMIN+4 (36) for platform profilers; ignore it across the desktop tree.
+trap '' 36
 export XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=KDE XDG_SESSION_DESKTOP=KDE DESKTOP_SESSION=plasma
 export KDE_FULL_SESSION=true KDE_SESSION_VERSION=6 KDE_APPLICATIONS_AS_SCOPE=0
 export QT_QPA_PLATFORM="wayland;xcb" GDK_BACKEND=wayland,x11 SDL_VIDEODRIVER=wayland,x11
@@ -176,11 +178,17 @@ PKBD
 fi
 python3 /usr/local/bin/droiddeck-open --install 2>&1 | sed 's/^/[open] /'
 export APPIMAGE_EXTRACT_AND_RUN=1
-# Prevent GIMP 3.2 GEGL OpenCL SIGABRT crash inside PRoot/Adreno while keeping GPU rendering for desktop/Firefox.
+# Prevent GIMP 3.2 / GTK4 / GEGL / OpenMP SIGABRT crashes inside PRoot/Adreno while keeping desktop/Firefox GPU acceleration.
 export GEGL_USE_OPENCL=no
+export GEGL_THREADS=2
+export OMP_WAIT_POLICY=PASSIVE
+export OMP_NUM_THREADS=4
 export QT_X11_NO_MITSHM=1
 export NO_AT_BRIDGE=1
 export GSK_RENDERER=cairo
+export GDK_GL=disable
+export GDK_DISABLE=vulkan
+export GLIBC_TUNABLES="${GLIBC_TUNABLES:-glibc.pthread.rseq=0:glibc.malloc.top_pad=16777216}"
 [ -e /etc/xdg/kiorc ] || printf '[Executable scripts]\nbehaviourOnLaunch=execute\n' >/etc/xdg/kiorc 2>/dev/null
 desktop_dir=$(xdg-user-dir DESKTOP 2>/dev/null); [ -n "$desktop_dir" ] && [ "$desktop_dir" != "$HOME" ] || desktop_dir=$HOME/Desktop
 mkdir -p "$desktop_dir" "$HOME/.config"
@@ -336,7 +344,7 @@ if [ -S /run/dbus/system_bus_socket ]; then
 fi
 echo "== droiddeck-desktop: Plasma on $WAYLAND_DISPLAY"
 if [ -x /usr/local/bin/droiddeck-desktop-clipboard ]; then
-  /usr/local/bin/droiddeck-desktop-clipboard >/dev/null 2>&1 &
+  /usr/local/bin/droiddeck-desktop-clipboard >>"${DD_DEBUG_DIR:-/tmp}/clipboard.log" 2>&1 &
 fi
 # Apply default 200% HiDPI scale once per profile (users can still override in System Settings).
 if [ ! -e "$HOME/.config/expressllama-scale-200-done" ]; then

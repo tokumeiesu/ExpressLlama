@@ -3437,6 +3437,12 @@ class MainViewModel @Inject constructor(
         }
     }
 
+    fun onWindowFocusGained() {
+        if (settings.value.linuxEnabled) {
+            runCatching { DroidDeckSessionClipboard.refresh(changed = false) }
+        }
+    }
+
     fun rollbackEnginePlugin(variant: EngineVariant) {
         val current = pluginLocator.find(variant)
         if (current?.isInApp == true) {

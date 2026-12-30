@@ -366,7 +366,7 @@ internal object DroidDeckDesktopHost {
             appendLine("--- bootError ---")
             appendLine(it)
         }
-        listOf("audio.log", "desktop.log", "desktop-console.log", "session.log", "wayland.log").forEach { name ->
+        listOf("audio.log", "clipboard.log", "desktop.log", "desktop-console.log", "session.log", "wayland.log").forEach { name ->
             val tail = readLogTail(File(sharedDir, name), maxLines = 60)
             if (tail.isNotBlank()) {
                 appendLine("--- $name ---")
@@ -549,9 +549,40 @@ private class DroidDeckImeBridge(
     }
 
     /**
-     * Delivers committed UTF-8 text straight to `droiddeck-ime`'s `ime-text.sock`
-     * (KWin `zwp_input_method_v1`), falling back to outer `WaylandCompositor.textInputCommit`.
+     * Faithful port of DroidDeck's `SessionTextInput` delivery pipeline:
+     * 1) Sends UTF-8 text to `droiddeck-text-input`'s `text-input.sock`, which tries KWin
+     *    `zwp_input_method_v1` (`ime-text.sock`) first and automatically falls back to
+     *    X11 `XTest` / `xclip` Ctrl+V for Xwayland apps (Firefox X11, GIMP, Electron, etc.).
+     * 2) Falls back to `ime-text.sock` directly if `text-input.sock` is not listening.
+     * 3) Falls back to outer `WaylandCompositor.textInputCommit` as last resort.
      */
+    private fun sendTextToSocket(sockFile: File, utf8: ByteArray, timeoutMs: Int): Boolean {
+        if (!sockFile.exists()) return false
+        return runCatching {
+            android.net.LocalSocket().use { sock ->
+                sock.connect(
+                    android.net.LocalSocketAddress(
+                        sockFile.absolutePath,
+                        android.net.LocalSocketAddress.Namespace.FILESYSTEM,
+                    ),
+                )
+                sock.soTimeout = timeoutMs
+                val out = sock.outputStream
+                val header = byteArrayOf(
+                    ((utf8.size ushr 24) and 0xFF).toByte(),
+                    ((utf8.size ushr 16) and 0xFF).toByte(),
+                    ((utf8.size ushr 8) and 0xFF).toByte(),
+                    (utf8.size and 0xFF).toByte(),
+                )
+                out.write(header)
+                out.write(utf8)
+                out.flush()
+                val ack = sock.inputStream.read()
+                ack == 1
+            }
+        }.getOrDefault(false)
+    }
+
     private fun sendTextToGuest(text: String) {
         if (text.isEmpty()) return
         sendExecutor.execute {
@@ -561,33 +592,10 @@ private class DroidDeckImeBridge(
                 if (chunk.isEmpty()) return
                 val payloadStr = chunk.toString()
                 chunk.setLength(0)
-                val delivered = runCatching {
-                    val sockFile = File(runtimeDir, "ime-text.sock")
-                    if (!sockFile.exists()) return@runCatching false
-                    val utf8 = payloadStr.toByteArray(Charsets.UTF_8)
-                    if (utf8.isEmpty() || utf8.size > 65536) return@runCatching false
-                    android.net.LocalSocket().use { sock ->
-                        sock.connect(
-                            android.net.LocalSocketAddress(
-                                sockFile.absolutePath,
-                                android.net.LocalSocketAddress.Namespace.FILESYSTEM,
-                            ),
-                        )
-                        sock.soTimeout = 1000
-                        val out = sock.outputStream
-                        val header = byteArrayOf(
-                            ((utf8.size ushr 24) and 0xFF).toByte(),
-                            ((utf8.size ushr 16) and 0xFF).toByte(),
-                            ((utf8.size ushr 8) and 0xFF).toByte(),
-                            (utf8.size and 0xFF).toByte(),
-                        )
-                        out.write(header)
-                        out.write(utf8)
-                        out.flush()
-                        val ack = sock.inputStream.read()
-                        ack == 1
-                    }
-                }.getOrDefault(false)
+                val utf8 = payloadStr.toByteArray(Charsets.UTF_8)
+                if (utf8.isEmpty() || utf8.size > 65536) return
+                val delivered = sendTextToSocket(File(runtimeDir, "text-input.sock"), utf8, 3000) ||
+                    sendTextToSocket(File(runtimeDir, "ime-text.sock"), utf8, 1200)
                 if (!delivered) {
                     runCatching { WaylandCompositor.textInputCommit(payloadStr) }
                 }
@@ -606,6 +614,10 @@ private class DroidDeckImeBridge(
             }
             flushChunk()
         }
+    }
+
+    fun toggle() {
+        if (shown) hide() else show()
     }
 
     override fun onCheckIsTextEditor(): Boolean = shown
@@ -984,6 +996,12 @@ fun LinuxDesktopScreen(
                         }
 
                         if (latestInputMode.value == LinuxInputMode.DIRECT_TOUCH) {
+                            // 3-finger tap toggles the Android soft keyboard anytime (DroidDeck BottomDesktopPanel parity).
+                            if (event.actionMasked == MotionEvent.ACTION_POINTER_DOWN && event.pointerCount == 3) {
+                                runCatching { WaylandCompositor.nativeSendTouch(3, -1, 0, 0) }
+                                imeBridge.toggle()
+                                return@setOnTouchListener true
+                            }
                             val action = when (event.actionMasked) {
                                 MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> 0
                                 MotionEvent.ACTION_MOVE -> 1
@@ -1018,6 +1036,11 @@ fun LinuxDesktopScreen(
                                     moved = false; twoFingerDrag = false
                                 }
                                 MotionEvent.ACTION_POINTER_DOWN -> {
+                                    if (event.pointerCount == 3) {
+                                        twoFingerDrag = false
+                                        imeBridge.toggle()
+                                        return@setOnTouchListener true
+                                    }
                                     if (event.pointerCount >= 2) twoFingerDrag = true
                                 }
                                 MotionEvent.ACTION_MOVE -> {

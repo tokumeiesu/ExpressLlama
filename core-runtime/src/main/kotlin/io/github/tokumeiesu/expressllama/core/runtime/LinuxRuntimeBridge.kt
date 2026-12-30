@@ -119,7 +119,7 @@ class LinuxRuntimeBridge(private val context: Context) {
     fun stageDroidDeckOverlay(force: Boolean = false) {
         val root = rootfsDir()
         if (!root.isDirectory) return
-        val stamp = File(root, ".expressllama-overlay-v13")
+        val stamp = File(root, ".expressllama-overlay-v14")
         if (!force && stamp.isFile &&
             File(root, "usr/local/bin/droiddeck-session").isFile &&
             File(root, "usr/local/bin/droiddeck-desktop").isFile
@@ -136,8 +136,7 @@ class LinuxRuntimeBridge(private val context: Context) {
                         dst.outputStream().use { out -> input.copyTo(out) }
                     }
                     val executable = rel.startsWith("usr/local/bin/") ||
-                        rel.startsWith("usr/local/libexec/") ||
-                        rel.endsWith(".desktop")
+                        rel.startsWith("usr/local/libexec/")
                     Os.chmod(dst.path, if (executable) 0b111_101_101 else 0b110_100_100)
                 }
             } else {
@@ -344,6 +343,14 @@ class LinuxRuntimeBridge(private val context: Context) {
         cmd.addAll(guestArgs)
         return cmd
     }
+
+    /**
+     * Exposes the active desktop's bind mounts (GPU render-node stand-in, `/sys/dev/char`,
+     * Android fonts, shared storage, etc.) to `BwrapSpawner` so Flatpak / Discover apps see
+     * the exact same hardware & paths as the main KDE Plasma desktop.
+     */
+    fun desktopBindsForSandbox(): List<String> =
+        lastDesktopBinds.filterNot { it.startsWith("/proc/self/fd/") }
 
     /**
      * Builds an isolated PRoot `-0 --link2symlink` command for `DroidDeckRootSpawner`

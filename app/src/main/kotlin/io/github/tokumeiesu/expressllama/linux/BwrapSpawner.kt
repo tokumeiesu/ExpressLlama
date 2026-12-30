@@ -138,18 +138,30 @@ object BwrapSpawner {
         val rt = bridge.guestRuntimeDir().absolutePath
         val shared = bridge.sharedLinuxDir().absolutePath
         val sessionBinds = buildList {
-            add(Bind("/dev", "/dev"))
-            add(Bind("/proc", "/proc"))
-            add(Bind("/sys", "/sys"))
-            add(Bind(rt, "/run/droiddeck"))
-            add(Bind(File(rt, "shm").path, "/dev/shm"))
-            add(Bind(context.filesDir.absolutePath, context.filesDir.absolutePath))
-            add(Bind(context.cacheDir.absolutePath, context.cacheDir.absolutePath))
-            add(Bind(shared, "/root/Shared"))
-            add(Bind(shared, "/root/Downloads"))
-            if (File("/storage/emulated/0").isDirectory) {
-                add(Bind("/storage/emulated/0", "/storage/emulated/0"))
-                add(Bind("/storage/emulated/0", "/sdcard"))
+            val fromDesktop = bridge.desktopBindsForSandbox()
+            if (fromDesktop.isNotEmpty()) {
+                fromDesktop.forEach { spec ->
+                    val parts = spec.split(':', limit = 2)
+                    if (parts.size == 2) add(Bind(parts[0], parts[1]))
+                    else add(Bind(spec, spec))
+                }
+            } else {
+                add(Bind("/dev", "/dev"))
+                add(Bind("/proc", "/proc"))
+                add(Bind("/sys", "/sys"))
+                add(Bind(rt, "/run/droiddeck"))
+                add(Bind(File(rt, "shm").path, "/dev/shm"))
+                add(Bind(context.filesDir.absolutePath, context.filesDir.absolutePath))
+                add(Bind(context.cacheDir.absolutePath, context.cacheDir.absolutePath))
+                add(Bind(shared, "/root/Shared"))
+                add(Bind(shared, "/root/Downloads"))
+                if (File("/system/fonts").isDirectory) {
+                    add(Bind("/system/fonts", "/usr/local/share/fonts/android"))
+                }
+                if (File("/storage/emulated/0").isDirectory) {
+                    add(Bind("/storage/emulated/0", "/storage/emulated/0"))
+                    add(Bind("/storage/emulated/0", "/sdcard"))
+                }
             }
         }
         val root = File(dir, "root").apply { mkdirs() }
@@ -214,7 +226,7 @@ object BwrapSpawner {
         val argv = request.getJSONArray("argv").let { a -> (0 until a.length()).map { a.getString(it) } }
         val env = LinkedHashMap<String, String>()
         request.optJSONObject("env")?.let { e -> e.keys().forEach { k -> env[k] = e.getString(k) } }
-        // Disable nested browser sandboxes inside PRoot Flatpak apps.
+        // Disable nested browser sandboxes and unstable GPU/GEGL/OpenMP paths inside PRoot Flatpak apps.
         env["MOZ_DISABLE_CONTENT_SANDBOX"] = "1"
         env["MOZ_DISABLE_GMP_SANDBOX"] = "1"
         env["MOZ_DISABLE_RDD_SANDBOX"] = "1"
@@ -222,6 +234,16 @@ object BwrapSpawner {
         env["MOZ_DISABLE_UTILITY_SANDBOX"] = "1"
         env["MOZ_SHM_NO_SEALS"] = "1"
         env["ZYPAK_ZYGOTE_STRATEGY_SPAWN"] = "0"
+        env.putIfAbsent("GEGL_USE_OPENCL", "no")
+        env.putIfAbsent("GEGL_THREADS", "2")
+        env.putIfAbsent("GSK_RENDERER", "cairo")
+        env.putIfAbsent("GDK_GL", "disable")
+        env.putIfAbsent("GDK_DISABLE", "vulkan")
+        env.putIfAbsent("NO_AT_BRIDGE", "1")
+        env.putIfAbsent("QT_X11_NO_MITSHM", "1")
+        env.putIfAbsent("OMP_WAIT_POLICY", "PASSIVE")
+        env.putIfAbsent("GLIBC_TUNABLES", "glibc.pthread.rseq=0:glibc.malloc.top_pad=16777216")
+        env.putIfAbsent("PULSE_SERVER", "unix:${File(context.filesDir, "pulseaudio/PS0").absolutePath}")
         val cwd = request.optString("cwd", "/").ifEmpty { "/" }
 
         val cmd = mutableListOf<String>()

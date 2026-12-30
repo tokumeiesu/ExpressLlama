@@ -4,6 +4,10 @@ lock_file="${XDG_RUNTIME_DIR:-/tmp}/droiddeck-clipboard.lock"
 exec 9>"$lock_file" 2>/dev/null || exit 0
 flock -n 9 || exit 0
 
+echo "== droiddeck-desktop-clipboard starting ($(date -u '+%H:%M:%S'))" >&2
+echo "== android_clip=${DD_ANDROID_CLIPBOARD:-} guest_clip=${DD_GUEST_CLIPBOARD:-} launch_dir=${DD_LAUNCH_DIR:-}" >&2
+
+echo_marker="${XDG_RUNTIME_DIR:-/tmp}/droiddeck-last-android-clip"
 children=()
 cleanup() {
   for pid in "${children[@]}"; do
@@ -13,11 +17,12 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 0' TERM INT
 
-# Start X11 clipboard & text-input helpers as soon as Xwayland exposes DISPLAY (wait up to 30s).
+# Start X11 clipboard (droiddeck-clipboard) & DroidDeck text-input bridge (ime-text.sock -> XTest/xclip fallback)
+# as soon as Xwayland exposes DISPLAY (wait up to 60s).
 start_x11_helpers() {
   local disp="${DISPLAY:-}"
   if [ -z "$disp" ]; then
-    for _w in $(seq 1 60); do
+    for _w in $(seq 1 120); do
       for sock in /tmp/.X11-unix/X*; do
         if [ -S "$sock" ]; then
           disp=":${sock##*/X}"
@@ -27,24 +32,66 @@ start_x11_helpers() {
       sleep 0.5
     done
   fi
-  [ -n "$disp" ] || return 0
+  if [ -z "$disp" ]; then
+    echo "== clipboard: Xwayland DISPLAY never appeared" >&2
+    return 0
+  fi
   export DISPLAY="$disp"
+  echo "== clipboard: X11 helpers starting on DISPLAY=$DISPLAY" >&2
   if [ -n "${DD_ANDROID_CLIPBOARD:-}" ] && [ -x /usr/local/bin/droiddeck-clipboard ]; then
-    /usr/local/bin/droiddeck-clipboard "$DD_ANDROID_CLIPBOARD" &
+    /usr/local/bin/droiddeck-clipboard "$DD_ANDROID_CLIPBOARD" >&2 &
+    echo "== clipboard: started droiddeck-clipboard pid=$!" >&2
+  else
+    echo "== clipboard: droiddeck-clipboard unavailable; relying on Klipper sync" >&2
   fi
   if [ -n "${DD_LAUNCH_DIR:-}" ] && [ -x /usr/local/bin/droiddeck-text-input ]; then
-    DD_TEXT_INPUT_IME="$DD_LAUNCH_DIR/ime-text.sock" /usr/local/bin/droiddeck-text-input "$DD_LAUNCH_DIR/text-input.sock" &
+    DD_TEXT_INPUT_IME="$DD_LAUNCH_DIR/ime-text.sock" /usr/local/bin/droiddeck-text-input "$DD_LAUNCH_DIR/text-input.sock" >&2 &
+    echo "== clipboard: started droiddeck-text-input pid=$!" >&2
+  else
+    echo "== clipboard: droiddeck-text-input unavailable" >&2
   fi
   wait
+}
+
+# Android -> KDE Plasma Klipper sync (works for Wayland + Xwayland + KDE apps even without libX11 helper).
+sync_android_to_klipper() {
+  [ -n "${DD_ANDROID_CLIPBOARD:-}" ] || return 0
+  command -v qdbus6 >/dev/null 2>&1 || return 0
+  local last_ino=""
+  while :; do
+    if [ -f "$DD_ANDROID_CLIPBOARD" ]; then
+      local cur_ino
+      cur_ino=$(stat -c '%i:%Y:%s' "$DD_ANDROID_CLIPBOARD" 2>/dev/null || echo "")
+      if [ -n "$cur_ino" ] && [ "$cur_ino" != "$last_ino" ]; then
+        local text
+        text=$(head -c 262144 "$DD_ANDROID_CLIPBOARD" 2>/dev/null && printf x)
+        text=${text%x}
+        if [ -n "$text" ]; then
+          printf %s "$text" > "$echo_marker.tmp" && mv -f "$echo_marker.tmp" "$echo_marker"
+          if qdbus6 org.kde.klipper /klipper org.kde.klipper.klipper.setClipboardContents "$text" >/dev/null 2>&1; then
+            echo "== clipboard: Android -> Klipper synced (${#text} chars)" >&2
+            last_ino="$cur_ino"
+          fi
+        else
+          last_ino="$cur_ino"
+        fi
+      fi
+    fi
+    sleep 0.5
+  done
 }
 
 if [ -n "${DD_ANDROID_CLIPBOARD:-}" ] || [ -n "${DD_LAUNCH_DIR:-}" ]; then
   start_x11_helpers &
   children+=("$!")
 fi
+if [ -n "${DD_ANDROID_CLIPBOARD:-}" ]; then
+  sync_android_to_klipper &
+  children+=("$!")
+fi
 
 # Start Linux -> Android clipboard bridge via KDE Klipper immediately (no DISPLAY required).
-if [ -n "${DD_GUEST_CLIPBOARD:-}" ]; then
+if [ -n "${DD_GUEST_CLIPBOARD:-}" ] && command -v qdbus6 >/dev/null 2>&1; then
   umask 077
   mkdir -p "${DD_GUEST_CLIPBOARD%/*}"
   sequence=0
@@ -62,6 +109,7 @@ if [ -n "${DD_GUEST_CLIPBOARD:-}" ]; then
     item=${item%$'\n'}
   }
   until history_item 0; do sleep 1; done
+  echo "== clipboard: Klipper watcher attached" >&2
   last=$item
   collect() {
     while :; do
@@ -81,9 +129,14 @@ if [ -n "${DD_GUEST_CLIPBOARD:-}" ]; then
   flush() {
     collect || return
     [ "${#fresh[@]}" -gt 0 ] || return 0
+    local android_echo=""
+    if [ -f "$echo_marker" ]; then
+      android_echo=$(cat "$echo_marker" 2>/dev/null && printf x)
+      android_echo=${android_echo%x}
+    fi
     for ((index = ${#fresh[@]} - 1; index >= 0; index--)); do
       text=${fresh[index]}
-      if [ "${#text}" -le 262144 ]; then
+      if [ "$text" != "$android_echo" ] && [ "${#text}" -le 262144 ]; then
         next=$((sequence + 1))
         stem="$DD_GUEST_CLIPBOARD.queue.$(printf '%020d' "$next").$BASHPID"
         if ! { printf %s "$text" > "$stem.pending" && mv -f "$stem.pending" "$stem.ready"; }; then
@@ -91,6 +144,7 @@ if [ -n "${DD_GUEST_CLIPBOARD:-}" ]; then
           return 1
         fi
         sequence=$next
+        echo "== clipboard: Klipper -> Android queued (${#text} chars)" >&2
       fi
       last=$text
     done
