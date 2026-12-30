@@ -120,6 +120,8 @@ import io.github.tokumeiesu.expressllama.linux.DroidDeckDesktopInstaller
 import io.github.tokumeiesu.expressllama.linux.DroidDeckDeviceControls
 import io.github.tokumeiesu.expressllama.linux.DroidDeckDriverManager
 import io.github.tokumeiesu.expressllama.linux.DroidDeckPulseAudioHost
+import io.github.tokumeiesu.expressllama.linux.DroidDeckRootSpawner
+import io.github.tokumeiesu.expressllama.linux.DroidDeckSessionClipboard
 import io.github.tokumeiesu.expressllama.linux.LinuxInstallProgress
 import io.github.tokumeiesu.expressllama.mobiinfer.MobiInferEngineInfo
 import io.github.tokumeiesu.expressllama.mobiinfer.MobiInferProcessClient
@@ -678,8 +680,11 @@ class MainViewModel @Inject constructor(
         onLog: (String) -> Unit,
     ): Process? {
         runCatching { BwrapSpawner.start(context, linuxBridge) }
+        runCatching { DroidDeckRootSpawner.start(context, linuxBridge) }
         runCatching { DroidDeckDeviceControls.start(context, linuxBridge.rootfsDir()) }
         runCatching { DroidDeckPulseAudioHost.start(context, linuxBridge.rootfsDir(), linuxBridge.sharedLinuxDir()) }
+        runCatching { DroidDeckPulseAudioHost.awaitSocket(context, 2500L) }
+        runCatching { DroidDeckSessionClipboard.start(context) }
         return linuxBridge.startDesktopProcess(
             displayDriverId = displayDriverId,
             width = width,
@@ -728,8 +733,10 @@ class MainViewModel @Inject constructor(
             settingsStore.update { it.copy(linuxEnabled = enabled) }
             if (!enabled) {
                 val killed = withContext(Dispatchers.IO) {
+                    runCatching { DroidDeckSessionClipboard.stop() }
                     runCatching { DroidDeckPulseAudioHost.stop() }
                     runCatching { DroidDeckDeviceControls.stop() }
+                    runCatching { DroidDeckRootSpawner.stop() }
                     runCatching { BwrapSpawner.stop() }
                     var count = 0
                     io.github.tokumeiesu.expressllama.ui.screens.DroidDeckDesktopHost.stopGuestAndReleaseRam {
@@ -2538,7 +2545,13 @@ class MainViewModel @Inject constructor(
                 }
             }
 
-            // ② Generate image via stable-diffusion.cpp (Adreno OpenCL preferred, Vulkan/CPU fallback)
+            // ② Generate image via stable-diffusion.cpp (faithful sdcpp-on-android OpenCL, Vulkan/CPU fallback)
+            val sdAvailRam = runCatching {
+                val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
+                val mi = android.app.ActivityManager.MemoryInfo()
+                am?.getMemoryInfo(mi)
+                mi.availMem.takeIf { it > 0L }
+            }.getOrNull() ?: _hardware.value.availableRamBytes
             _agentSwapBanner.value = "diffusion.cpp (${effectiveSdModel.name}) で画像生成中…"
             diffusionRunner.generate(
                 engine = sdEng,
@@ -2549,6 +2562,7 @@ class MainViewModel @Inject constructor(
                 capabilities = _diffusionCapabilities.value,
                 overrides = sdOverrides,
                 openClCacheDir = openClSdCacheDir(),
+                availableRamBytes = sdAvailRam,
                 onProgress = { line ->
                     _agentSwapBanner.value = "画像生成中: $line"
                     onProgress(line)
@@ -3362,6 +3376,9 @@ class MainViewModel @Inject constructor(
         scanModels()
         refreshSdModels()
         refreshModelDirObserver(settings.value.modelsDir)
+        if (settings.value.linuxEnabled) {
+            runCatching { DroidDeckSessionClipboard.refresh(changed = false) }
+        }
         val apk = downloadedApkPendingInstall
         if (apk != null && apk.exists() && updater.canRequestPackageInstalls()) {
             downloadedApkPendingInstall = null
@@ -3510,7 +3527,7 @@ class MainViewModel @Inject constructor(
     fun buildLinuxDiagnosticReport(maxLinesPerFile: Int = 80): String {
         val dir = linuxBridge.sharedLinuxDir()
         val linux = _linuxStatus.value
-        val files = listOf("desktop.log", "desktop-console.log", "session.log", "wayland.log")
+        val files = listOf("audio.log", "desktop.log", "desktop-console.log", "session.log", "wayland.log")
         return buildString {
             appendLine("=== ExpressLlama DroidDeck Linux Diagnostics ===")
             appendLine("proot=${linux.prootReady} wayland=${linux.waylandReady} rootfs=${linux.rootfsInstalled} desktop=${linux.desktopInstalled} ver=${linux.installedVersion ?: "-"}")

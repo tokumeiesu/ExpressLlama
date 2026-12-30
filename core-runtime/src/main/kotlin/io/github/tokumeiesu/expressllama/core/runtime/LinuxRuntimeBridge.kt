@@ -45,6 +45,8 @@ data class ShellExecutionResult(
  */
 class LinuxRuntimeBridge(private val context: Context) {
 
+    @Volatile private var lastDesktopBinds: List<String> = emptyList()
+
     fun rootfsDir(): File = File(context.filesDir, "linuxfs")
 
     fun sharedLinuxDir(): File = File(StoragePaths.DEFAULT_LINUX_DIR).apply { runCatching { mkdirs() } }
@@ -117,7 +119,7 @@ class LinuxRuntimeBridge(private val context: Context) {
     fun stageDroidDeckOverlay(force: Boolean = false) {
         val root = rootfsDir()
         if (!root.isDirectory) return
-        val stamp = File(root, ".expressllama-overlay-v11")
+        val stamp = File(root, ".expressllama-overlay-v12")
         if (!force && stamp.isFile &&
             File(root, "usr/local/bin/droiddeck-session").isFile &&
             File(root, "usr/local/bin/droiddeck-desktop").isFile
@@ -149,6 +151,9 @@ class LinuxRuntimeBridge(private val context: Context) {
             val bwrapFile = File(root, "etc/droiddeck/bwrap-socket")
             bwrapFile.parentFile?.mkdirs()
             bwrapFile.writeText("${context.packageName}.bwrap")
+            val rootFile = File(root, "etc/droiddeck/root-socket")
+            rootFile.parentFile?.mkdirs()
+            rootFile.writeText("${context.packageName}.root")
             stamp.writeText("ok\n")
         }
     }
@@ -282,6 +287,10 @@ class LinuxRuntimeBridge(private val context: Context) {
         if (fakeRoot) {
             cmd.add("-0")
             cmd.add("--link2symlink")
+        } else {
+            val uid = android.os.Process.myUid()
+            cmd.add("-i")
+            cmd.add("$uid:$uid")
         }
         cmd.add("-r"); cmd.add(root.absolutePath)
         cmd.add("-w"); cmd.add(cwd)
@@ -319,8 +328,55 @@ class LinuxRuntimeBridge(private val context: Context) {
         if (includeDesktopBinds) {
             seedFakeProc(cmd, root)
             bindGpuNode(cmd)
+            val specs = mutableListOf<String>()
+            var idx = 0
+            while (idx + 1 < cmd.size) {
+                if (cmd[idx] == "-b") {
+                    specs += cmd[idx + 1]
+                    idx += 2
+                } else {
+                    idx++
+                }
+            }
+            lastDesktopBinds = specs
         }
 
+        cmd.addAll(guestArgs)
+        return cmd
+    }
+
+    /**
+     * Builds an isolated PRoot `-0 --link2symlink` command for `DroidDeckRootSpawner`
+     * (matching DroidDeck `RootSpawner.kt` + `LinuxRuntime.rootPrefix`).
+     */
+    fun buildRootHelperProotCommand(guestArgs: List<String>, cwd: String = "/root"): List<String> {
+        val root = rootfsDir()
+        val cmd = mutableListOf<String>()
+        cmd.add(prootBinary().absolutePath)
+        cmd.add("--kill-on-exit")
+        val hostUname = runCatching { Os.uname() }.getOrNull()
+        val kernelRel = if (hostUname != null) {
+            "\\${hostUname.sysname}\\localhost\\${hostUname.release}\\${hostUname.version}\\${hostUname.machine}\\localdomain\\-1\\"
+        } else {
+            "6.8.0-droiddeck"
+        }
+        cmd.add("--kernel-release=$kernelRel")
+        cmd.add("-0")
+        cmd.add("--link2symlink")
+        cmd.add("-r"); cmd.add(root.absolutePath)
+        cmd.add("-w"); cmd.add(cwd)
+        val binds = lastDesktopBinds.filterNot { it.startsWith("/proc/self/fd/") }
+        if (binds.isNotEmpty()) {
+            binds.forEach { appendBind(cmd, it) }
+        } else {
+            appendBind(cmd, "/dev")
+            appendBind(cmd, "/proc")
+            appendBind(cmd, "/sys")
+            appendBind(cmd, context.filesDir.absolutePath)
+            appendBind(cmd, context.cacheDir.absolutePath)
+            appendBind(cmd, guestRuntimeDir().absolutePath)
+            appendBind(cmd, "${guestRuntimeDir().absolutePath}:$GUEST_RUNTIME_DIR")
+        }
         cmd.addAll(guestArgs)
         return cmd
     }
@@ -387,6 +443,8 @@ class LinuxRuntimeBridge(private val context: Context) {
             add("MESA_DISK_CACHE_DATABASE=1")
             add("GLIBC_TUNABLES=glibc.pthread.rseq=0:glibc.malloc.top_pad=16777216")
             add("DD_ANDROID_CLIPBOARD=${clipFile.absolutePath}")
+            val guestClipFile = File(context.filesDir, "session/guest-clipboard/active/text").apply { parentFile?.mkdirs() }
+            add("DD_GUEST_CLIPBOARD=${guestClipFile.absolutePath}")
             add("DROIDDECK_DISPLAY_DRIVER=${displayDriverId.ifBlank { "system" }}")
             add("DD_OPEN_DRIVER=1")
             add("DD_SYNC=1")
@@ -502,7 +560,7 @@ class LinuxRuntimeBridge(private val context: Context) {
         val cmd = buildProotCommand(
             guestArgs = resolveDesktopStartCommand(displayDriverId, width, height, linuxVulkanIcdPath),
             cwd = "/root",
-            fakeRoot = true,
+            fakeRoot = false, // Match DroidDeck LinuxRuntime.java: desktop runs as host uid; privileged ops use DroidDeckRootSpawner.
             includeDesktopBinds = true,
         )
         val pb = ProcessBuilder(cmd).apply {

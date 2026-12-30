@@ -18,16 +18,20 @@ import java.util.concurrent.TimeUnit
 import java.util.zip.CRC32
 
 /**
- * Port of DroidDeck's `PulseAudioComponent` (GPL-3.0-or-later):
- * runs PulseAudio 13.0 with `module-directaudio-native-sink` (and `module-aaudio-sink` fallback),
- * invoking binaries in `filesDir` through `/system/bin/linker64` (matching DroidDeck `HostProcess.dataExecutable`)
- * because Android 10–17 (`targetSdk >= 29`) rejects direct `execve()` from app data directories with `EACCES`.
+ * Faithful port of DroidDeck's `PulseAudioComponent.java` (GPL-3.0-or-later):
+ * - Runs PulseAudio 13.0 via `/system/bin/linker64` (Android 10-17 `targetSdk >= 29`).
+ * - Matches DroidDeck's `LD_LIBRARY_PATH=/system/lib64:<modules>:<workingDir>` and `default.pa` verbatim.
+ * - Includes `HostLifecycle` crash-restart backoff (switching from `performance_mode=1` to `0`)
+ *   and bounded `pactl` fallback (`DirectAudio(perf=1)` -> `DirectAudio(perf=0)` -> `AAudioSink(perf=0)`).
+ * - Tries `--dl-search-path=<modules/arm64>` first, and retries cleanly without it if needed.
  */
 object DroidDeckPulseAudioHost {
     private const val TAG = "DDPulseAudio"
     private const val LINKER = "/system/bin/linker64"
     private const val SOCKET_NAME = "PS0"
     private const val BUNDLE_STAMP = "2026-10-08-pa13-directaudio-native"
+    private const val MAX_STARTUP_RESTARTS = 4
+    private val RESTART_DELAYS_MS = longArrayOf(250L, 1000L, 2000L, 4000L)
 
     private val PA_LIBS = listOf(
         "libltdl.so",
@@ -42,6 +46,10 @@ object DroidDeckPulseAudioHost {
     @Volatile private var process: Process? = null
     @Volatile private var running = false
     @Volatile private var generation = 0L
+    @Volatile private var preferStandardPerfMode = false
+    @Volatile private var useDlSearchPath = true
+    @Volatile private var sinkReady = false
+    @Volatile private var crashRestarts = 0
     @Volatile var lastDiagnosticSummary: String = ""
         private set
 
@@ -49,7 +57,6 @@ object DroidDeckPulseAudioHost {
 
     fun socketFile(context: Context): File = File(workingDir(context), SOCKET_NAME)
 
-    /** Matches DroidDeck `HostProcess.dataExecutable()`: required on API 29+ for binaries under `filesDir`. */
     private fun dataExecutable(path: String): List<String> =
         if (Build.VERSION.SDK_INT >= 29 && File(LINKER).isFile) listOf(LINKER, path) else listOf(path)
 
@@ -60,19 +67,39 @@ object DroidDeckPulseAudioHost {
         stop()
         val myGen = ++generation
         running = true
+        preferStandardPerfMode = false
+        useDlSearchPath = true
+        sinkReady = false
+        crashRestarts = 0
         Thread({
             runCatching { launchDaemon(app, rootfsDir, sharedLogDir, myGen) }
-                .onFailure { Log.e(TAG, "Failed starting PulseAudio host", it) }
+                .onFailure {
+                    lastDiagnosticSummary = "launch_exception: ${it.message}"
+                    Log.e(TAG, "Failed starting PulseAudio host", it)
+                }
         }, "dd-pulseaudio").apply {
             isDaemon = true
             start()
         }
     }
 
+    /** Waits briefly for `PS0` to appear so Plasma / `plasma-pa` see PulseAudio on startup. */
+    fun awaitSocket(context: Context, timeoutMs: Long = 2500L): Boolean {
+        val sock = socketFile(context)
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (sock.exists()) return true
+            if (!running) return false
+            runCatching { Thread.sleep(80L) }
+        }
+        return sock.exists()
+    }
+
     @Synchronized
     fun stop() {
         running = false
         ++generation
+        sinkReady = false
         val proc = process
         process = null
         if (proc != null) {
@@ -82,6 +109,7 @@ object DroidDeckPulseAudioHost {
     }
 
     private fun launchDaemon(app: Context, rootfsDir: File, sharedLogDir: File?, myGen: Long) {
+        if (!running || myGen != generation) return
         val workDir = workingDir(app).apply {
             mkdirs()
             runCatching { Os.chmod(absolutePath, 0b111_111_001) }
@@ -101,8 +129,8 @@ object DroidDeckPulseAudioHost {
             if (extractBundle(app, workDir)) {
                 runCatching { stamp.writeText(want) }
             } else {
-                Log.e(TAG, "Could not unpack pulseaudio.tzst")
                 lastDiagnosticSummary = "unpack_failed"
+                Log.e(TAG, "Could not unpack pulseaudio.tzst")
                 return
             }
         }
@@ -111,7 +139,7 @@ object DroidDeckPulseAudioHost {
         runCatching {
             modulesArm64.listFiles()?.forEach { f ->
                 if (f.isFile && f.name.endsWith(".so")) {
-                    runCatching { Os.chmod(f.absolutePath, 0b111_101_101) }
+                    f.setExecutable(true, false)
                 }
             }
         }
@@ -120,54 +148,51 @@ object DroidDeckPulseAudioHost {
         val sock = socketFile(app)
         runCatching { sock.delete() }
         val controlDir = DroidDeckDeviceControls.directory(rootfsDir).apply { mkdirs() }
-        val daemonPath = File(workDir, "libpulseaudio.so").takeIf { it.isFile }
-            ?: File(app.applicationInfo.nativeLibraryDir, "libpulseaudio.so")
+        val daemonPath = File(workDir, "libpulseaudio.so")
         if (!daemonPath.isFile) {
-            Log.e(TAG, "libpulseaudio.so missing at ${daemonPath.absolutePath}")
             lastDiagnosticSummary = "libpulseaudio_missing"
+            Log.e(TAG, "libpulseaudio.so missing at ${daemonPath.absolutePath}")
             return
         }
 
-        val directMod = File(modulesDir, "arm64/module-directaudio-native-sink.so").absolutePath
-        val aaudioMod = File(modulesDir, "arm64/module-aaudio-sink.so").absolutePath
-        // Write default.pa matching DroidDeck PulseAudioComponent verbatim (plus dl-search-path).
+        val initialPerfMode = if (preferStandardPerfMode) "0" else "1"
         val paConfig = buildString {
             appendLine("load-module module-native-protocol-unix auth-anonymous=1 auth-cookie-enabled=0 socket=\"${sock.absolutePath}\"")
             appendLine(".nofail")
-            appendLine("load-module module-directaudio-native-sink sink_name=DirectAudio performance_mode=1 adaptive=1 decay=0 limiter=1 watchdog=1 volume=1.0 control_dir=${controlDir.absolutePath}")
+            appendLine("load-module module-directaudio-native-sink sink_name=DirectAudio performance_mode=$initialPerfMode adaptive=1 decay=0 limiter=1 watchdog=1 volume=1.0 control_dir=${controlDir.absolutePath}")
             appendLine("set-default-sink DirectAudio")
             appendLine("load-module module-suspend-on-idle timeout=5")
             appendLine(".fail")
         }
         File(workDir, "default.pa").writeText(paConfig)
-        Log.i(TAG, "DirectAudio module path: $directMod, AAudio: $aaudioMod")
 
-        val ldPath = "/system/lib64:${modulesArm64.absolutePath}:${workDir.absolutePath}:${app.applicationInfo.nativeLibraryDir}"
-        val cmd = dataExecutable(daemonPath.absolutePath) + listOf(
-            "--system=false",
-            "--disable-shm=true",
-            "--fail=false",
-            "-n",
-            "--file=default.pa",
-            "--dl-search-path=${modulesArm64.absolutePath}",
-            "--daemonize=false",
-            "--use-pid-file=false",
-            "--exit-idle-time=-1",
-            "--log-level=info",
-        )
+        // Exact DroidDeck PulseAudioComponent.java:233 LD_LIBRARY_PATH order.
+        val ldPath = "/system/lib64:${modulesArm64.absolutePath}:${workDir.absolutePath}"
+        val extraArgs = buildList {
+            add("--system=false")
+            add("--disable-shm=true")
+            add("--fail=false")
+            add("-n")
+            add("--file=default.pa")
+            if (useDlSearchPath) add("--dl-search-path=${modulesArm64.absolutePath}")
+            add("--daemonize=false")
+            add("--use-pid-file=false")
+            add("--exit-idle-time=-1")
+            add("--log-level=info")
+        }
+        val cmd = dataExecutable(daemonPath.absolutePath) + extraArgs
         val pb = ProcessBuilder(cmd).apply {
             directory(workDir)
             redirectErrorStream(true)
             environment()["LD_LIBRARY_PATH"] = ldPath
             environment()["HOME"] = workDir.absolutePath
             environment()["TMPDIR"] = workDir.absolutePath
-            environment()["ANDROID_ROOT"] = "/system"
-            environment()["ANDROID_DATA"] = "/data"
-            environment()["PULSE_DL_SEARCH_PATH"] = modulesArm64.absolutePath
         }
 
         val logFile = sharedLogDir?.let { File(it.apply { mkdirs() }, "audio.log") }
-        runCatching { logFile?.writeText("== ExpressLlama DroidDeck PulseAudio starting (via ${cmd.first()}) ==\n") }
+        runCatching {
+            logFile?.writeText("== PulseAudio starting (perf=$initialPerfMode, dlSearch=$useDlSearchPath) ==\n")
+        }
 
         val proc = pb.start()
         synchronized(this) {
@@ -191,7 +216,41 @@ object DroidDeckPulseAudioHost {
             }
         }, "dd-pulse-log").apply { isDaemon = true; start() }
 
-        ensureSinkAndUnmute(pactl, sock, workDir, ldPath, controlDir, logFile, myGen)
+        // Watch daemon exit & restart cleanly matching DroidDeck HostLifecycle.
+        Thread({
+            val status = runCatching { proc.waitFor() }.getOrDefault(-1)
+            if (!running || myGen != generation) return@Thread
+            synchronized(this) {
+                if (!running || myGen != generation || process !== proc) return@Thread
+                process = null
+            }
+            val delayMs = if (sinkReady) {
+                sinkReady = false
+                crashRestarts = 0
+                0L
+            } else {
+                if (useDlSearchPath && !sock.exists()) {
+                    // Retry once without --dl-search-path if the binary rejected it.
+                    useDlSearchPath = false
+                } else {
+                    preferStandardPerfMode = true
+                }
+                if (crashRestarts >= MAX_STARTUP_RESTARTS) {
+                    val tail = readLogTail(logFile)
+                    lastDiagnosticSummary = "exited($status) after $MAX_STARTUP_RESTARTS retries${if (tail.isNotBlank()) ": $tail" else ""}"
+                    runCatching { logFile?.appendText("== $lastDiagnosticSummary\n") }
+                    return@Thread
+                }
+                RESTART_DELAYS_MS[crashRestarts.coerceAtMost(RESTART_DELAYS_MS.lastIndex)].also { crashRestarts++ }
+            }
+            Log.w(TAG, "PulseAudio exited ($status); restarting in ${delayMs}ms (perf=${if (preferStandardPerfMode) 0 else 1}, dlSearch=$useDlSearchPath)")
+            if (delayMs > 0L) runCatching { Thread.sleep(delayMs) }
+            if (running && myGen == generation) {
+                runCatching { launchDaemon(app, rootfsDir, sharedLogDir, myGen) }
+            }
+        }, "dd-pulse-watch").apply { isDaemon = true; start() }
+
+        ensureSinkAndUnmute(pactl, sock, workDir, ldPath, controlDir, logFile, myGen, proc)
     }
 
     private fun copyLibsFromNativeDir(app: Context, workDir: File) {
@@ -232,15 +291,19 @@ object DroidDeckPulseAudioHost {
         controlDir: File,
         logFile: File?,
         myGen: Long,
+        proc: Process,
     ) {
         fun note(msg: String) {
             Log.i(TAG, msg)
             runCatching { logFile?.appendText("== $msg\n") }
         }
-        val deadline = System.currentTimeMillis() + 25_000L
+        val started = System.currentTimeMillis()
+        val deadline = started + 30_000L
         var sinks: String? = null
-        while (running && myGen == generation && System.currentTimeMillis() < deadline) {
+        var socketSeen = false
+        while (running && myGen == generation && proc.isAlive && System.currentTimeMillis() < deadline) {
             if (sock.exists()) {
+                socketSeen = true
                 val (ok, out) = runPactl(pactl, sock, workDir, ldPath, "list", "short", "sinks")
                 if (ok) {
                     sinks = out
@@ -249,11 +312,13 @@ object DroidDeckPulseAudioHost {
                     note("pactl probe: ${out.trim().take(200)}")
                 }
             }
-            runCatching { Thread.sleep(300L) }
+            runCatching { Thread.sleep(250L) }
         }
+        note("daemon ${if (sinks != null) "answered" else "did not answer"} in ${System.currentTimeMillis() - started}ms (socket=$socketSeen, pactl=${pactl.isFile})")
         if (sinks == null) {
-            lastDiagnosticSummary = "daemon_no_response_25s"
-            note("PulseAudio daemon did not answer pactl in 25s")
+            if (proc.isAlive) {
+                lastDiagnosticSummary = "daemon_no_response_30s (socket=$socketSeen): ${readLogTail(logFile)}"
+            }
             return
         }
         var activeSink: String? = when {
@@ -263,8 +328,10 @@ object DroidDeckPulseAudioHost {
         }
         if (activeSink == null) {
             for (attempt in 1..5) {
-                if (!running || myGen != generation) return
-                if (attempt == 1) {
+                if (!running || myGen != generation || !proc.isAlive) return
+                runCatching { Thread.sleep(2000L) }
+                if (!running || myGen != generation || !proc.isAlive) return
+                if (attempt == 1 && !preferStandardPerfMode) {
                     val (ok1, out1) = runPactl(
                         pactl, sock, workDir, ldPath,
                         "load-module", "module-directaudio-native-sink",
@@ -277,6 +344,7 @@ object DroidDeckPulseAudioHost {
                         break
                     }
                     note("DirectAudio(perf=1) failed: ${out1.trim().take(200)}")
+                    preferStandardPerfMode = true
                 }
                 runPactl(pactl, sock, workDir, ldPath, "unload-module", "module-directaudio-native-sink")
                 val (ok0, out0) = runPactl(
@@ -303,20 +371,26 @@ object DroidDeckPulseAudioHost {
                     break
                 }
                 note("AAudioSink attempt=$attempt failed: ${outA.trim().take(200)}")
-                runCatching { Thread.sleep(1500L) }
             }
         }
         if (activeSink != null) {
+            sinkReady = true
+            crashRestarts = 0
             runPactl(pactl, sock, workDir, ldPath, "set-default-sink", activeSink)
             runPactl(pactl, sock, workDir, ldPath, "set-sink-mute", activeSink, "0")
             runPactl(pactl, sock, workDir, ldPath, "set-sink-volume", activeSink, "100%")
-            lastDiagnosticSummary = "sink=$activeSink (unmuted 100%)"
+            lastDiagnosticSummary = "sink=$activeSink (unmuted 100%, perf=${if (preferStandardPerfMode) 0 else 1}, dlSearch=$useDlSearchPath)"
             note("Audio sink ready & unmuted: $activeSink")
         } else {
-            lastDiagnosticSummary = "no_sink_after_5_retries"
+            lastDiagnosticSummary = "no_sink_after_5_retries: ${readLogTail(logFile)}"
             note("No audio sink could be initialized after 5 retries")
         }
     }
+
+    private fun readLogTail(logFile: File?): String = runCatching {
+        if (logFile == null || !logFile.isFile) return ""
+        logFile.readLines().takeLast(6).joinToString(" | ").take(320)
+    }.getOrDefault("")
 
     private fun runPactl(
         pactl: File,
@@ -332,8 +406,6 @@ object DroidDeckPulseAudioHost {
             environment()["LD_LIBRARY_PATH"] = ldPath
             environment()["HOME"] = workDir.absolutePath
             environment()["TMPDIR"] = workDir.absolutePath
-            environment()["ANDROID_ROOT"] = "/system"
-            environment()["ANDROID_DATA"] = "/data"
             environment()["PULSE_SERVER"] = "unix:${sock.absolutePath}"
         }
         val p = pb.start()
@@ -374,11 +446,12 @@ object DroidDeckPulseAudioHost {
                             out.parentFile?.mkdirs()
                             runCatching { out.delete() }
                             runCatching { Os.symlink(entry.linkName, out.absolutePath) }
-                        } else {
+                        } else if (entry.isFile) {
                             out.parentFile?.mkdirs()
                             FileOutputStream(out).use { fos -> tar.copyTo(fos) }
-                            val mode = entry.mode and 0b111_111_111
-                            if (mode != 0) runCatching { Os.chmod(out.absolutePath, mode) }
+                            if ((entry.mode and 0b001_001_001) != 0) {
+                                out.setExecutable(true, false)
+                            }
                         }
                     }
                 }

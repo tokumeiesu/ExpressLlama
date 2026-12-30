@@ -366,7 +366,7 @@ internal object DroidDeckDesktopHost {
             appendLine("--- bootError ---")
             appendLine(it)
         }
-        listOf("desktop.log", "desktop-console.log", "session.log", "wayland.log").forEach { name ->
+        listOf("audio.log", "desktop.log", "desktop-console.log", "session.log", "wayland.log").forEach { name ->
             val tail = readLogTail(File(sharedDir, name), maxLines = 60)
             if (tail.isNotBlank()) {
                 appendLine("--- $name ---")
@@ -792,6 +792,9 @@ fun LinuxDesktopScreen(
     var resolvedPair by remember { mutableStateOf(DroidDeckDesktopHost.activeDriverPair) }
     var driverPrepDone by remember { mutableStateOf(DroidDeckDesktopHost.activeDriverPair != null || DroidDeckDesktopHost.started) }
     LaunchedEffect(linuxEnabled, linuxStatus.rootfsInstalled, linuxStatus.desktopInstalled, linuxStatus.prootReady, linuxStatus.waylandReady) {
+        if (linuxEnabled) {
+            runCatching { io.github.tokumeiesu.expressllama.linux.DroidDeckSessionClipboard.refresh(changed = false) }
+        }
         if (linuxStatus.rootfsInstalled && linuxStatus.prootReady && linuxStatus.waylandReady) {
             if (!driverPrepDone) {
                 resolvedPair = DroidDeckDesktopHost.ensureDriverPairReady(ctx, viewModel.hardware.value.gpuName)

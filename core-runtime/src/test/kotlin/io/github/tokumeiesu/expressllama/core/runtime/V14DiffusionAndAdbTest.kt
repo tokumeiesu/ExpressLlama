@@ -180,7 +180,7 @@ class V14DiffusionAndAdbTest {
             sizeBytes = 6L * 1024 * 1024 * 1024,
         )
         val caps = DiffusionCapabilities.parseHelpOutput(
-            helpText = "--taesd PATH --auto-fit MODE --diffusion-conv-direct --vae-conv-direct --backend NAME --vae-tiling --mmap",
+            helpText = "--taesd PATH --auto-fit MODE --attn-type MODE --diffusion-conv-direct --vae-conv-direct --backend NAME --vae-tiling --mmap --offload-to-cpu -v",
             backends = setOf("opencl", "vulkan", "cpu"),
             hardwareVulkanOk = true,
             hardwareOpenClOk = true,
@@ -202,10 +202,16 @@ class V14DiffusionAndAdbTest {
         assertTrue("--taesd" in openClArgs)
         assertFalse("--vae" in openClArgs)
         assertFalse("--vae-tiling" in openClArgs)
+        assertFalse("--mmap" in openClArgs)
+        assertFalse("--offload-to-cpu" in openClArgs)
+        assertFalse("--attn-type" in openClArgs)
         assertTrue("--auto-fit" in openClArgs && "off" in openClArgs)
         assertTrue("--diffusion-conv-direct" in openClArgs)
         assertTrue("--vae-conv-direct" in openClArgs)
+        assertTrue("-v" in openClArgs)
         assertFalse("--backend" in openClArgs)
+        assertTrue(SdParameterSelector.isNonRetryableOnCpu("exit=137"))
+        assertTrue(SdParameterSelector.isNonRetryableOnCpu("exit=134"))
         assertEquals("step 4/4", SdParameterSelector.stripAnsi("\u001B[2K\u001B[32mstep 4/4\u001B[0m\r"))
     }
 

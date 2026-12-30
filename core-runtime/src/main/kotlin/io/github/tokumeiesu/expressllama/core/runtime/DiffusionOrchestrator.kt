@@ -446,11 +446,19 @@ object SdParameterSelector {
         if (params.seed >= 0L) {
             add("-s"); add(params.seed.toString())
         }
-        add("-t"); add(threads.coerceIn(2, 8).toString())
+        add("-t"); add(if (useOpenClBinary) threads.coerceIn(2, 4).toString() else threads.coerceIn(2, 6).toString())
         if (capabilities.supportsAutoFit) {
             add("--auto-fit"); add("off")
         }
-        val wantFa = if (safeFallback) false else (overrides.flashAttn ?: true)
+        // Faithful copy of sdcpp-on-android-main SDActivity.java:490 & GpuCheckListener:
+        // OpenCL runs clean without --vae-tiling, --mmap, --offload-to-cpu, or forced FlashAttn
+        // unless the user explicitly enabled them in per-model overrides.
+        val wantFa = when {
+            safeFallback -> false
+            overrides.flashAttn != null -> overrides.flashAttn
+            useOpenClBinary -> false
+            else -> true
+        }
         if (wantFa) {
             when {
                 capabilities.supportsAttnType -> {
@@ -471,12 +479,28 @@ object SdParameterSelector {
             if (capabilities.supportsDiffusionConvDirect) add("--diffusion-conv-direct")
             if (capabilities.supportsVaeConvDirect) add("--vae-conv-direct")
         }
-        val wantVaeTiling = if (safeFallback) true else (overrides.vaeTiling ?: lowRam)
-        val wantMmap = if (safeFallback) true else (overrides.mmap ?: lowRam)
-        val wantOffload = if (safeFallback) true else (overrides.offloadToCpu ?: lowRam)
+        val wantVaeTiling = when {
+            safeFallback -> true
+            overrides.vaeTiling != null -> overrides.vaeTiling
+            useOpenClBinary -> false
+            else -> lowRam
+        }
+        val wantMmap = when {
+            safeFallback -> true
+            overrides.mmap != null -> overrides.mmap
+            useOpenClBinary -> false
+            else -> lowRam
+        }
+        val wantOffload = when {
+            safeFallback -> true
+            overrides.offloadToCpu != null -> overrides.offloadToCpu
+            useOpenClBinary -> false
+            else -> lowRam
+        }
         if (wantVaeTiling && effModel.taesdPath == null && (!capabilities.isProbed || capabilities.supportsVaeTiling)) add("--vae-tiling")
         if (wantMmap && capabilities.supportsMmap) add("--mmap")
         if (wantOffload && capabilities.supportsOffloadToCpu) add("--offload-to-cpu")
+        if (capabilities.supportsFlag("-v")) add("-v")
         add("-o"); add(outputPath)
     }
 
@@ -574,7 +598,12 @@ object SdParameterSelector {
             l.contains("failed to load") ||
             l.contains("invalid argument") ||
             l.contains("unknown argument") ||
-            l.contains("missing")
+            l.contains("missing") ||
+            l.contains("exit=137") ||
+            l.contains("exit=134") ||
+            l.contains("exit=132") ||
+            l.contains("停止したため中断") ||
+            l.contains("タイムアウト")
     }
 
     internal fun buildErrorSummary(exitCode: Int, args: List<String>, logLines: Collection<String>): String {
@@ -647,6 +676,7 @@ class DiffusionRunner {
         capabilities: DiffusionCapabilities = DiffusionCapabilities.DEFAULT,
         overrides: SdModelOverrides = SdModelOverrides(),
         openClCacheDir: String? = null,
+        availableRamBytes: Long = 0L,
         onProgress: (String) -> Unit = {},
     ): SdGenerationResult = withContext(Dispatchers.IO) {
         val startMs = System.currentTimeMillis()
@@ -668,13 +698,33 @@ class DiffusionRunner {
                 modelName = model.name,
             )
         }
+        // Live free-RAM guard: prevent Android LMK from killing the entire app & overheating the SoC
+        // when trying to load a large DiT + text encoder bundle alongside other resident memory.
+        val effBundle = SdParameterSelector.applyCompanionOverrides(model, overrides)
+        val totalModelBytes = listOfNotNull(
+            effBundle.primaryPath,
+            effBundle.llmPath,
+            effBundle.taesdPath ?: effBundle.vaePath,
+            effBundle.clipLPath,
+            effBundle.t5xxlPath,
+        ).distinct().sumOf { p -> runCatching { File(p).length() }.getOrDefault(0L) }
+        if (availableRamBytes > 0L && totalModelBytes > (availableRamBytes * 0.90).toLong()) {
+            val needMb = totalModelBytes / (1024L * 1024L)
+            val freeMb = availableRamBytes / (1024L * 1024L)
+            return@withContext SdGenerationResult(
+                ok = false,
+                error = "空き RAM 不足のため発熱・クラッシュ防止で中断しました（モデル合計: 約 ${needMb} MB / 空き: 約 ${freeMb} MB）。Linux を OFF にするか、より軽量なモデル・TAESD を使用してください。",
+                durationMs = System.currentTimeMillis() - startMs,
+                modelName = model.name,
+            )
+        }
         outputDir.mkdirs()
         val outFile = File(outputDir, "sd-${UUID.randomUUID().toString().take(8)}.png")
         val mergedParams = SdParameterSelector.applyOverrides(rawParams, overrides)
         val resolved = SdParameterSelector.resolve(mergedParams, model, hardware)
         val lowRam = hardware.totalRamBytes < 13L * 1024 * 1024 * 1024 || model.sizeBytes > 3L * 1024 * 1024 * 1024
-        val threads = if (hardware.isSnapdragon8Elite) 6 else (hardware.cpuCores - 2).coerceIn(2, 6)
         val preferOpenCl = !overrides.forceCpu && hasOpenCl && hardware.isSnapdragon
+        val threads = if (preferOpenCl) 4 else if (hardware.isSnapdragon8Elite) 6 else (hardware.cpuCores - 2).coerceIn(2, 6)
 
         if (preferOpenCl) {
             onProgress("Adreno OpenCL 高速モードで生成中…")
@@ -804,24 +854,28 @@ class DiffusionRunner {
             safeFallback = safeFallback,
             useOpenClBinary = useOpenClBinary,
         )
-        val libDirs = buildList {
-            add(engine.nativeLibDir)
-            hardware.extraLibDirs.forEach { if (it.isNotBlank() && it != engine.nativeLibDir) add(it) }
-            listOf("/vendor/lib64", "/system/lib64").forEach { if (File(it).isDirectory && it !in this) add(it) }
-        }.distinct()
+        val libDirs = if (useOpenClBinary) {
+            // Exact match to sdcpp-on-android-main SDActivity.java:530.
+            listOf(engine.nativeLibDir, "/vendor/lib64").filter { it.isNotBlank() }.distinct()
+        } else {
+            buildList {
+                add(engine.nativeLibDir)
+                hardware.extraLibDirs.forEach { if (it.isNotBlank() && it != engine.nativeLibDir) add(it) }
+                listOf("/vendor/lib64", "/system/lib64").forEach { if (File(it).isDirectory && it !in this) add(it) }
+            }.distinct()
+        }
 
         val pb = ProcessBuilder(listOf(binary.absolutePath) + args).apply {
+            directory(outFile.parentFile)
             redirectErrorStream(true)
             environment()["LD_LIBRARY_PATH"] = libDirs.joinToString(":")
             if (safeFallback) {
                 // Clear GGML_VK_VISIBLE_DEVICES (never "-1", which ggml-vulkan parses as UINT64_MAX!).
                 environment()["GGML_VK_VISIBLE_DEVICES"] = ""
             } else if (useOpenClBinary) {
-                // Adreno OpenCL kernel cache & large buffer (from sdcpp-on-android-main).
+                // Exact match to sdcpp-on-android-main sdIOThread.java:32 (no forced large-buffer flag).
                 val cachePath = openClCacheDir?.takeIf { it.isNotBlank() }?.also { File(it).mkdirs() }
                 if (cachePath != null) environment()["GGML_OPENCL_KERNEL_CACHE_DIR"] = cachePath
-                environment()["GGML_OPENCL_ADRENO_USE_LARGE_BUFFER"] = "1"
-                hardware.extraEnv.forEach { (k, v) -> if (k.isNotBlank() && v.isNotBlank()) environment()[k] = v }
             } else {
                 if (capabilities.supportsVulkanBackend) {
                     environment()["GGML_VK_VISIBLE_DEVICES"] = "0"
@@ -830,6 +884,20 @@ class DiffusionRunner {
                     environment()["GGML_VK_DISABLE_COOPMAT"] = "1"
                 }
                 hardware.extraEnv.forEach { (k, v) -> if (k.isNotBlank() && v.isNotBlank()) environment()[k] = v }
+            }
+        }
+        // Save exact invocation matching sdcpp-on-android-main SDActivity.java (.sh).
+        runCatching {
+            val outDir = outFile.parentFile
+            if (outDir != null) {
+                val envPrefix = if (useOpenClBinary) "LD_LIBRARY_PATH=${libDirs.joinToString(":")}" else ""
+                File(outDir, "sd-last.sh").writeText(
+                    buildString {
+                        if (envPrefix.isNotBlank()) append(envPrefix).append(' ')
+                        append(binary.name).append(' ')
+                        appendLine(args.joinToString(" ") { if (it.contains(' ')) "\"$it\"" else it })
+                    },
+                )
             }
         }
 
@@ -888,6 +956,9 @@ class DiffusionRunner {
                 )
             }
             reader.join(1000)
+            runCatching {
+                outFile.parentFile?.let { File(it, "sd-last.log.txt").writeText(logTail.joinToString("\n") + "\n") }
+            }
             val exitCode = proc.exitValue()
             val ok = exitCode == 0 && outFile.isFile && outFile.length() > 0L
             SdGenerationResult(
