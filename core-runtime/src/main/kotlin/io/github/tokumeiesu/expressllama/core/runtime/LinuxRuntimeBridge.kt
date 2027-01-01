@@ -119,7 +119,7 @@ class LinuxRuntimeBridge(private val context: Context) {
     fun stageDroidDeckOverlay(force: Boolean = false) {
         val root = rootfsDir()
         if (!root.isDirectory) return
-        val stamp = File(root, ".expressllama-overlay-v14")
+        val stamp = File(root, ".expressllama-overlay-v15")
         if (!force && stamp.isFile &&
             File(root, "usr/local/bin/droiddeck-session").isFile &&
             File(root, "usr/local/bin/droiddeck-desktop").isFile

@@ -141,6 +141,7 @@ data class SdGenerationParams(
     val steps: Int = 0, // 0 = auto
     val cfgScale: Float = 0f, // 0 = auto
     val sampler: String = "",
+    val scheduler: String = "",
     val seed: Long = -1L,
 )
 
@@ -392,20 +393,33 @@ object SdParameterSelector {
 
     fun resolve(params: SdGenerationParams, model: SdModelBundle, hardware: HardwareProfile): SdGenerationParams {
         val lower = model.name.lowercase()
+        val isSdxs = lower.contains("sdxs")
+        val isStarOrNitro = lower.contains("star") || lower.contains("nitro")
+        val isLcm = params.sampler.contains("lcm", ignoreCase = true) || lower.contains("lcm")
         val isFlux = lower.contains("flux") || lower.contains("z-image") || lower.contains("z_image")
-        val isTurbo = lower.contains("schnell") || lower.contains("turbo") || lower.contains("lightning") || lower.contains("lcm")
+        val isTurbo = lower.contains("schnell") || lower.contains("turbo") || lower.contains("lightning") || isLcm
+        // Match sdcpp-on-android-main SDActivity.java:1159-1184 defaults.
         val autoSteps = when {
             params.steps > 0 -> params.steps.coerceIn(1, 50)
+            isSdxs || isStarOrNitro -> 1
             isTurbo -> 4
             isFlux -> 12
             else -> 18
         }
         val autoCfg = when {
             params.cfgScale > 0f -> params.cfgScale
+            isSdxs || isStarOrNitro -> 1.0f
             isFlux && isTurbo -> 1.0f
             isTurbo -> 1.8f
             isFlux -> 3.5f
             else -> 6.5f
+        }
+        val autoScheduler = params.scheduler.ifBlank {
+            when {
+                isSdxs -> "discrete"
+                isStarOrNitro -> "sgm_uniform"
+                else -> ""
+            }
         }
         val maxDim = if (hardware.totalRamBytes >= 11L * 1024 * 1024 * 1024) 768 else 512
         val w = (params.width.coerceIn(256, maxDim) / 64) * 64
@@ -415,6 +429,7 @@ object SdParameterSelector {
             height = h.coerceAtLeast(256),
             steps = autoSteps,
             cfgScale = autoCfg,
+            scheduler = autoScheduler,
         )
     }
 
@@ -458,12 +473,24 @@ object SdParameterSelector {
         if (params.sampler.isNotBlank() && !safeFallback && capabilities.supportsFlag("--sampling-method")) {
             add("--sampling-method"); add(params.sampler)
         }
+        if (params.scheduler.isNotBlank() && !safeFallback && capabilities.supportsFlag("--scheduler")) {
+            add("--scheduler"); add(params.scheduler)
+        }
         if (params.seed >= 0L) {
             add("-s"); add(params.seed.toString())
         }
         add("-t"); add(if (useOpenClBinary) threads.coerceIn(2, 4).toString() else threads.coerceIn(2, 6).toString())
-        if (capabilities.supportsAutoFit) {
-            add("--auto-fit"); add("off")
+        // Faithful copy of sdcpp-on-android-main SDActivity.java:473: ONLY disable --auto-fit on
+        // NitroSD-Real / Diff-InstructSTAR; let all other models (Qwen-Image, FLUX, SDXL, etc.) use
+        // sd.cpp's built-in automatic Adreno GPU + RAM fitting for maximum hardware utilization.
+        val upperName = effModel.name.uppercase()
+        if (upperName.contains("NITROSD-REAL") || upperName.contains("DIFF-INSTRUCTSTAR")) {
+            if (capabilities.supportsFlag("--timestep-shift")) {
+                add("--timestep-shift"); add(if (upperName.contains("NITRO")) "250" else "400")
+            }
+            if (capabilities.supportsAutoFit) {
+                add("--auto-fit"); add("off")
+            }
         }
         // Faithful copy of sdcpp-on-android-main SDActivity.java:490 & GpuCheckListener:
         // OpenCL runs clean without --vae-tiling, --mmap, --offload-to-cpu, or forced FlashAttn
@@ -733,30 +760,19 @@ class DiffusionRunner {
                 modelName = model.name,
             )
         }
-        // NEVER abort on availableRamBytes! Calculate bundle size only to decide whether to
-        // start directly with adaptive memory-saving offload flags while keeping OpenCL active.
-        val effBundle = SdParameterSelector.applyCompanionOverrides(model, overrides)
-        val totalModelBytes = listOfNotNull(
-            effBundle.primaryPath,
-            effBundle.llmPath,
-            effBundle.taesdPath ?: effBundle.vaePath,
-            effBundle.clipLPath,
-            effBundle.t5xxlPath,
-        ).distinct().sumOf { p -> runCatching { File(p).length() }.getOrDefault(0L) }
-        val tightRam = availableRamBytes > 0L && totalModelBytes > (availableRamBytes * 0.85).toLong()
+        // NEVER abort on availableRamBytes and NEVER pre-cripple attempt 0 with --offload-to-cpu!
+        // Match sdcpp-on-android-main SDActivity.java + sd.cpp's built-in --auto-fit on attempt 0
+        // for full Adreno OpenCL utilization, then retry with memorySaver=true only if needed.
         outputDir.mkdirs()
         val outFile = File(outputDir, "sd-${UUID.randomUUID().toString().take(8)}.png")
         val mergedParams = SdParameterSelector.applyOverrides(rawParams, overrides)
         val resolved = SdParameterSelector.resolve(mergedParams, model, hardware)
-        val lowRam = tightRam || hardware.totalRamBytes < 13L * 1024 * 1024 * 1024 || model.sizeBytes > 3L * 1024 * 1024 * 1024
+        val lowRam = hardware.totalRamBytes < 13L * 1024 * 1024 * 1024 || model.sizeBytes > 3L * 1024 * 1024 * 1024
         val preferOpenCl = !overrides.forceCpu && hasOpenCl && hardware.isSnapdragon
         val threads = if (preferOpenCl) 4 else if (hardware.isSnapdragon8Elite) 6 else (hardware.cpuCores - 2).coerceIn(2, 6)
 
         if (preferOpenCl) {
-            onProgress(
-                if (tightRam) "Adreno OpenCL 省メモリ最適化モード (mmap/offload) で生成中…"
-                else "Adreno OpenCL 高速モードで生成中…",
-            )
+            onProgress("Adreno OpenCL 高速モード (${engine.openClCliBinary?.name ?: "opencl"}) で生成中…")
         }
         val activeJob = kotlin.coroutines.coroutineContext[kotlinx.coroutines.Job]
         val firstAttempt = runSingleAttempt(
@@ -771,7 +787,7 @@ class DiffusionRunner {
             overrides = overrides,
             safeFallback = overrides.forceCpu,
             useOpenClBinary = preferOpenCl,
-            memorySaver = tightRam,
+            memorySaver = false,
             openClCacheDir = openClCacheDir,
             startMs = startMs,
             timeoutMinutes = 15L,
@@ -794,7 +810,7 @@ class DiffusionRunner {
         }
 
         // Retry 1b: OpenCL with aggressive memory-saver flags (mmap + offload-to-cpu + clip/vae-on-cpu + vae-tiling).
-        if (preferOpenCl && !tightRam) {
+        if (preferOpenCl) {
             onProgress("OpenCL 省メモリモード (--mmap / --offload-to-cpu / --vae-tiling) で再試行中…")
             runCatching { outFile.delete() }
             val oclSaverAttempt = runSingleAttempt(

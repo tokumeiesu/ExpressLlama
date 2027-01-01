@@ -1173,7 +1173,7 @@ class MainViewModel @Inject constructor(
      */
     private suspend fun cleanupCachesBeforeModelLoad(): Long = withContext(Dispatchers.IO) {
         var freedBytes = 0L
-        val protectedNames = setOf("opencl-cache", "llama-slots", "guest-runtime", "linker-shim")
+        val protectedNames = setOf("opencl-cache", "opencl-sd-cache", "llama-slots", "guest-runtime", "linker-shim")
         fun sweepDir(dir: File, removeEmptySubdirs: Boolean, deleteFile: (File) -> Boolean) {
             if (!dir.isDirectory) return
             dir.listFiles()?.forEach { f ->
@@ -2593,6 +2593,10 @@ class MainViewModel @Inject constructor(
                 lastAvail.takeIf { it > 0L } ?: _hardware.value.availableRamBytes
             }
 
+            // Ensure diffusion.cpp capabilities (including libsdopenCL.so flags) are probed before launch.
+            val sdCaps = _diffusionCapabilities.value.takeIf { it.isProbed }
+                ?: diffusionRunner.probeCapabilities(sdEng, _hardware.value).also { _diffusionCapabilities.value = it }
+
             // ② Generate image via stable-diffusion.cpp (never aborts on availMem; faithful sdcpp-on-android OpenCL)
             val freeMb = sdAvailRam / (1024L * 1024L)
             _agentSwapBanner.value = "diffusion.cpp (${effectiveSdModel.name}) で画像生成中… (空き RAM: ${freeMb} MB)"
@@ -2603,7 +2607,7 @@ class MainViewModel @Inject constructor(
                 rawParams = params,
                 hardware = _hardware.value,
                 outputDir = activeGeneratedDir(),
-                capabilities = _diffusionCapabilities.value,
+                capabilities = sdCaps,
                 overrides = sdOverrides,
                 openClCacheDir = openClSdCacheDir(),
                 availableRamBytes = sdAvailRam,

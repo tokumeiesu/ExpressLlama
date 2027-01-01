@@ -205,11 +205,37 @@ class V14DiffusionAndAdbTest {
         assertFalse("--mmap" in openClArgs)
         assertFalse("--offload-to-cpu" in openClArgs)
         assertFalse("--attn-type" in openClArgs)
-        assertTrue("--auto-fit" in openClArgs && "off" in openClArgs)
+        // Non-Nitro models must keep sd.cpp's built-in --auto-fit ON (SDActivity.java:473).
+        assertFalse("--auto-fit" in openClArgs)
         assertTrue("--diffusion-conv-direct" in openClArgs)
         assertTrue("--vae-conv-direct" in openClArgs)
         assertTrue("-v" in openClArgs)
         assertFalse("--backend" in openClArgs)
+
+        val nitroModel = model.copy(name = "NitroSD-Realism-Q4_0")
+        val capsWithShift = DiffusionCapabilities.parseHelpOutput(
+            helpText = "--taesd PATH --auto-fit MODE --timestep-shift N --scheduler NAME -v",
+            backends = setOf("opencl", "vulkan", "cpu"),
+            hardwareVulkanOk = true,
+            hardwareOpenClOk = true,
+        )
+        val nitroResolved = SdParameterSelector.resolve(SdGenerationParams(prompt = "fox"), nitroModel, hw)
+        assertEquals(1, nitroResolved.steps)
+        assertEquals(1.0f, nitroResolved.cfgScale)
+        assertEquals("sgm_uniform", nitroResolved.scheduler)
+        val nitroArgs = SdParameterSelector.buildCliArgs(
+            model = nitroModel,
+            params = nitroResolved,
+            outputPath = "/out.png",
+            threads = 4,
+            lowRam = true,
+            capabilities = capsWithShift,
+            safeFallback = false,
+            useOpenClBinary = true,
+        )
+        assertTrue("--timestep-shift" in nitroArgs && "250" in nitroArgs)
+        assertTrue("--auto-fit" in nitroArgs && "off" in nitroArgs)
+        assertTrue("--scheduler" in nitroArgs && "sgm_uniform" in nitroArgs)
         assertFalse(SdParameterSelector.isNonRetryableOnCpu("exit=137"))
         assertFalse(SdParameterSelector.isNonRetryableOnCpu("exit=134"))
         assertEquals("step 4/4", SdParameterSelector.stripAnsi("\u001B[2K\u001B[32mstep 4/4\u001B[0m\r"))
